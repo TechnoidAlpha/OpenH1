@@ -26,8 +26,9 @@ void sh9_finish(uint p,vec3 base,vec4 orm,uint code,vec3 cc,vec3 si,float gain,
         diffuse=(vec3(.017,.019,.029)+.158*c)*orm.r;
         f0=(z==1u?vec3(.26,.278,.319):vec3(.14,.147,.176))*(.6+.46*level);
     }else if(z==4u){
-        diffuse=.004+.33*c;f0=vec3(.042);
-        emission=(.026+.87*c)*mask*clamp(si,0.,1.)*clamp(gain,0.,1.);
+        float bmx=max(base.r,max(base.g,base.b));
+        diffuse=.002+.33*c;f0=vec3(.042);
+        emission=smoothstep(.015,.075,bmx)*(.90*c)*mask*clamp(si,0.,1.)*clamp(gain,0.,1.);
     }else if(z==5u){
         diffuse=.004+.68*c;f0=vec3(.026);
     }else{

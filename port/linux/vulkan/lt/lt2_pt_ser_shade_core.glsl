@@ -421,9 +421,14 @@ void sec_shade_vertex_b2_terminal(PtVertex v, vec3 emission_if_delta, vec3 prima
     bool need_direct_spec = glossy_surface && v.roughness < 0.36 && f0_peak >= 0.15;
 
     // Fast SHaRC check FIRST: diffuse/rough terminal hits early-out immediately with ZERO shadow rays!
+    // Never short-circuit undenoised post-RR glass/water fallback hits (LT2_SER_PAY_FLAG_NO_MEDIA)
+    // back into raw nearest-neighbor SHaRC — those callers already tried bilinear SHaRC and
+    // explicitly invoked .rchit with a fixed zero-jitter seed for exact live lighting.
+    uint b2_sf = payload.ser_flags;
+    bool b2_undenoised = (b2_sf & LT2_SER_PAY_FLAG_NO_MEDIA) != 0u;
     vec3 cached2 = vec3(0.0);
     bool b2_sharc_hit = false;
-    if (b2_can_sharc && !v.foliage && (own.seed.w & WF_FLAG_SHARC) != 0u && hit_t >= 0.06)
+    if (b2_can_sharc && !b2_undenoised && !v.foliage && (own.seed.w & WF_FLAG_SHARC) != 0u && hit_t >= 0.06)
     {
         vec3 qp2 = sharc_jitter_pos(v.p, v.face, pass.camera[0].xyz, wf_random_pair(h));
         if (sharc_query(qp2, v.face, pass.camera[0].xyz, cached2) ||
@@ -466,7 +471,6 @@ void sec_shade_vertex_b2_terminal(PtVertex v, vec3 emission_if_delta, vec3 prima
         }
     }
 
-    uint b2_sf = payload.ser_flags;
     bool b2_glossy = (b2_sf & SER_PAY_FLAG_B2_GLOSSY) != 0u;
     bool b2_defer_init = (b2_sf & SER_PAY_FLAG_B2_DEFER_INIT) != 0u;
     bool b2_sharc_acc = (b2_sf & SER_PAY_FLAG_B2_SHARC_ACC) != 0u;
@@ -499,11 +503,11 @@ void sec_shade_vertex_b2_terminal(PtVertex v, vec3 emission_if_delta, vec3 prima
 // ROLE 1: Bounce-1 Specular/Glossy (Zero Inline rayQueryEXT, Zero is_bounce2)
 // ============================================================================
 #define SER_TRY_SHARC_EARLY_OUT_OR_RETURN(v_in, em_in, can_sharc_in, sharc_elig_in, delta_in, spec_cap_in, ray_px_in, ro_in, dir_in, hit_t_in, cone_in, ray_idx_in, wf_in, tf_in, h_io) \
-    if ((can_sharc_in) && !(sharc_elig_in) && !(delta_in) && !(v_in).foliage && (cone_in).y >= 0.036 && (v_in).roughness >= 0.45 && \
+    if ((can_sharc_in) && !(sharc_elig_in) && !(delta_in) && !(v_in).foliage && (cone_in).y >= 0.10 && (v_in).roughness >= 0.45 && \
         max((v_in).f0.r, max((v_in).f0.g, (v_in).f0.b)) < 0.20 && all(lessThanEqual((em_in), vec3(0.0))) && \
         (own.seed.w & WF_FLAG_SHARC) != 0u) { \
         float _ser_csz = sharc_cell_size((v_in).p, pass.camera[0].xyz); \
-        if ((hit_t_in) > 0.55 * _ser_csz && ((cone_in).x + 2.0 * (cone_in).y * (hit_t_in)) >= _ser_csz) { \
+        if ((hit_t_in) > 1.5 * _ser_csz && ((cone_in).x + 2.0 * (cone_in).y * (hit_t_in)) >= 1.5 * _ser_csz) { \
             vec3 _ser_qp = sharc_jitter_pos((v_in).p, (v_in).face, pass.camera[0].xyz, wf_random_pair(h_io)); \
             vec3 _ser_cr; \
             if (sharc_query_min(_ser_qp, (v_in).face, pass.camera[0].xyz, SHARC_MIN_SAMPLES, _ser_cr) || \

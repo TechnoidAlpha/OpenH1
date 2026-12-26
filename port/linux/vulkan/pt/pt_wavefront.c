@@ -914,7 +914,7 @@ int pt_wf_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_t groups[3], i
 		{
 			if (adaptive_cfg >= 0)
 				adaptive_mode = adaptive_cfg;
-			else if (use_ser_inline_raygen && ((uint64_t)rect_w * (uint64_t)rect_h >= 4000000u || use_checker_di))
+			else if (use_ser_inline_raygen && use_checker_di)
 				adaptive_mode = 2;
 			else if (!use_ser_inline_raygen && (uint64_t)rect_w * (uint64_t)rect_h >= 800000u)
 				adaptive_mode = 1;

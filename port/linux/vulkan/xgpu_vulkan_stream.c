@@ -3030,10 +3030,13 @@ static void stream_category(void *context, uint32_t category)
 		vkstream_hud_batch_flush();
 	coalesced_draw_flush();
 	/* (the decals' categories ended: compose once after all decal layers, skipping
-	XGPU_STREAM_CATEGORY_NONE between decal layers; flush before traced_glass so glass
-	composites over decals) */
+	XGPU_STREAM_CATEGORY_NONE between decal layers and pre-decal walk categories
+	2=models, 3=lightmaps, 4=shadows, 5=diffuse_lights so bullet holes in
+	environment_decals_primary are drawn into the G-buffer BEFORE PT + volumetric fog;
+	flush before traced_glass so glass composites over decals) */
 	if (material.pt_deferred && category != XGPU_STREAM_CATEGORY_NONE && !vkstream_decal_categories(category) &&
-		(decal.pending || (category != LENS_FLARE_OCCLUSION_SUBMIT_CATEGORY && category != 4u && category != 5u)))
+		(decal.pending || (category != LENS_FLARE_OCCLUSION_SUBMIT_CATEGORY &&
+			category != 2u && category != 3u && category != 4u && category != 5u)))
 		pt_deferred_flush();
 	else if (decal.pending && category != XGPU_STREAM_CATEGORY_NONE && !vkstream_decal_categories(category))
 		vkstream_decal_compose_again();

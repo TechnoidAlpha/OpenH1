@@ -4526,7 +4526,8 @@ static int decal_mode(const struct xgpu_stream_pipeline_key *key, int under)
 
 	if (!key->blend)
 		return XGPU_SPIRV_DECAL_NONE;
-	if (operation == XGPU_BLEND_ADD && source == XGPU_BLEND_DESTINATION_COLOR && destination == XGPU_BLEND_ZERO)
+	if ((operation == XGPU_BLEND_ADD && source == XGPU_BLEND_DESTINATION_COLOR && destination == XGPU_BLEND_ZERO) ||
+		operation == XGPU_BLEND_MIN)
 		return XGPU_SPIRV_DECAL_MULTIPLY;
 	if (operation == XGPU_BLEND_ADD && source == XGPU_BLEND_DESTINATION_COLOR &&
 		destination == XGPU_BLEND_SOURCE_COLOR)

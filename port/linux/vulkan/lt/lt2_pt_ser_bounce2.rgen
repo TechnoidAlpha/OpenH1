@@ -426,11 +426,11 @@ void main()
             vec3 b2_rel = b2_origin - eye2;
             bool b2_far = dot(b2_rel, b2_rel) > 1600.0;
             bool b2_sharc_ok = !b2_glossy;
-            if (b2_glossy)
+            if (b2_glossy && b2_cone.y >= 0.06)
             {
                 float ggx_diam2 = b2_cone.x + 2.0 * b2_cone.y * hit2_t;
-                float min_t2 = (playable && b2_far) ? (0.35 * cell2) : (0.55 * cell2);
-                if (hit2_t > min_t2 && (ggx_diam2 >= cell2 || (playable && b2_far && b2_cone.y >= 0.04)))
+                float min_t2 = (playable && b2_far) ? (0.55 * cell2) : (1.0 * cell2);
+                if (hit2_t > min_t2 && (ggx_diam2 >= 1.25 * cell2 || (playable && b2_far && b2_cone.y >= 0.09)))
                 {
                     uint m2w = table.words[mats2 + (prim2 >> 1u)];
                     uint m2 = (m2w >> ((prim2 & 1u) << 4u)) & 0xFFFFu;

@@ -386,13 +386,13 @@ bool reflect_bsp_sharc_bilinear(vec3 p, vec3 face, vec3 eye, uint min_samples, u
     uint alt_bin = norm_bin;
     bool has_alt = sharc_alt_normal_bin(face, alt_bin);
 
-    if (reflect_bsp_sharc_eval_lod(p, face, lod, norm_bin, has_alt, alt_bin, min_samples, max_age, true, rad, cell_sz))
+    if (reflect_bsp_sharc_eval_lod(p, face, lod, norm_bin, has_alt, alt_bin, max(min_samples, 6u), max_age, true, rad, cell_sz))
         return true;
     if (lod < SHARC_MAX_LOD &&
-        reflect_bsp_sharc_eval_lod(p, face, lod + 1, norm_bin, has_alt, alt_bin, 2u, max_age, false, rad, cell_sz))
+        reflect_bsp_sharc_eval_lod(p, face, lod + 1, norm_bin, has_alt, alt_bin, 6u, max_age, false, rad, cell_sz))
         return true;
     if (allow_lod2 && lod + 1 < SHARC_MAX_LOD &&
-        reflect_bsp_sharc_eval_lod(p, face, lod + 2, norm_bin, has_alt, alt_bin, 2u, max_age, false, rad, cell_sz))
+        reflect_bsp_sharc_eval_lod(p, face, lod + 2, norm_bin, has_alt, alt_bin, 4u, max_age, false, rad, cell_sz))
         return true;
     return false;
 }
@@ -727,19 +727,18 @@ vec3 reflect_bsp_shade(vec3 origin, vec3 ray_dir, vec2 cone, uint refl_flags, fl
             has_em = (ev_bits & EVAL_SELF_ILLUMINATION) != 0u;
         }
 
-        // Fast Path 0: zero-vertex, zero-texture single-cell SHaRC for rough/distant non-emissive hits.
+        // Fast Path 0: zero-vertex, zero-texture single-cell SHaRC for rough/distant non-emissive hits
+        // ONLY when the ray cone genuinely covers > 1.25x a SHaRC cell (never magnify raw voxels).
         if (!has_em && (!cfg.fp0_require_footprint || wide >= SHARC_BASE_CELL || alpha >= cfg.fp0_alpha_min))
         {
             float cell_sz = sharc_cell_size(p, pass.camera[0].xyz);
             bool a_hit = alpha >= cfg.fp0_alpha_min;
-            bool t_fp0 = c.t >= cfg.fp0_dist_min;
-            bool w_ratio = wide >= cfg.fp0_wide_ratio * cell_sz;
-            bool fp0_ok = cfg.fp0_require_footprint
-                ? (a_hit && ((c.t > cell_sz && wide >= cell_sz) || (t_fp0 && w_ratio)))
-                : (t_fp0 || w_ratio || a_hit);
+            bool t_fp0 = c.t >= max(cfg.fp0_dist_min, 1.5 * cell_sz);
+            bool w_ratio = wide >= max(cfg.fp0_wide_ratio, 1.25) * cell_sz;
+            bool fp0_ok = t_fp0 && w_ratio && (!cfg.fp0_require_footprint || a_hit);
             if (fp0_ok)
             {
-                uint min_n = cfg.fp0_require_footprint ? 16u : 4u;
+                uint min_n = cfg.fp0_require_footprint ? 16u : 12u;
                 vec3 cached_rad;
                 if (reflect_bsp_sharc_single(p, n, pass.camera[0].xyz, min_n, cfg.sharc_max_age,
                         c.t >= cfg.lod2_dist_min, cached_rad))

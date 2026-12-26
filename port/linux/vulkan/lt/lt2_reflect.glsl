@@ -1273,7 +1273,6 @@ vec3 lt2_reflect_glow(vec3 origin, vec3 d, float t_hit, vec2 cone)
     return sum;
 }
 
-#ifdef LT2_REFLECT_GLASS_FAST
 // Query a specific SHaRC integer grid cell (grid, norm_bin, ulod) for static converged radiance.
 // Rejects under-converged (< min_samples), stale (> max_age), or dynamic-light cells so
 // flashlights/plasma/explosions fall back to live shading with 0-frame latency.
@@ -1284,7 +1283,7 @@ bool lt2_glass_sharc_probe_cell(ivec3 grid, uint norm_bin, uint ulod, uint min_s
     return sharc_probe_cell_ro(grid, norm_bin, ulod, min_samples, max_age, true, radiance, unused_n);
 }
 
-// Deterministic slope-aware 2x2 tangent-plane bilinear SHaRC lookup for undenoised 1x1 glass:
+// Deterministic slope-aware 2x2 tangent-plane bilinear SHaRC lookup for undenoised reflections:
 // C0-continuous across 0.30m voxel boundaries (zero stair-steps, zero temporal noise), tracks
 // 45-degree sloped Forerunner struts, and tries LOD+1 once on medium/distant misses.
 bool lt2_glass_sharc_bilinear(vec3 p, vec3 face, vec3 cam_pos, float t_hit, uint min_samples, uint max_age,
@@ -1295,7 +1294,7 @@ bool lt2_glass_sharc_bilinear(vec3 p, vec3 face, vec3 cam_pos, float t_hit, uint
     if (any(isnan(p)) || any(isinf(p)) || any(isnan(cam_pos)) || any(isinf(cam_pos)))
         return false;
 
-    float dist = length(p - cam_pos);
+    float dist = length(p - cam_pos) * sharc_fov_scale();
     float target_cell = max(SHARC_BASE_CELL, dist * SHARC_DIST_SCALE);
     int lod = clamp(int(floor(log2(target_cell / SHARC_BASE_CELL))), 0, SHARC_MAX_LOD);
     uint norm_bin = sharc_normal_bin(face);
@@ -1318,7 +1317,7 @@ bool lt2_glass_sharc_bilinear(vec3 p, vec3 face, vec3 cam_pos, float t_hit, uint
 
     cell_sz = cell;
     uint ulod = uint(lod) & 0x7u;
-    uint nbr_min = max(min_samples >> 1u, 4u);
+    uint nbr_min = max(min_samples >> 1u, 6u);
     vec3 f = pf - vec3(g0);
 
     int su, sv;
@@ -1412,6 +1411,7 @@ bool lt2_glass_sharc_bilinear(vec3 p, vec3 face, vec3 cam_pos, float t_hit, uint
     return true;
 }
 
+#ifdef LT2_REFLECT_GLASS_FAST
 #ifndef PBR_MAT_VALID
 #define PBR_MAT_VALID (1u << 0u)
 #endif
@@ -1662,25 +1662,15 @@ vec3 lt2_reflect_shade_committed(vec3 origin, vec3 d, uint mask, vec2 cone, uint
                 )
             {
                 float cell_sz = sharc_cell_size(p, pass.camera[0].xyz);
-#ifdef LT2_REFLECT_WATER_FAST
-                bool footprint_ok = (c.t > cell_sz && wide >= cell_sz) ||
-                    (c.t >= 3.0 && (wide >= 0.35 * cell_sz || lt2_reflect_alpha >= 0.04));
-#else
-                bool footprint_ok = (c.t > cell_sz && wide >= cell_sz) ||
-                    (lt2_reflect_alpha >= 0.06 && c.t >= 4.0 && wide >= 0.55 * cell_sz);
-#endif
-                if (footprint_ok)
+                // Undenoised reflection contract: only take the pre-material SHaRC fast path
+                // when the ray cone genuinely covers > 1.25x a SHaRC cell, and always read
+                // C0-continuous bilinear SHaRC (never raw nearest-neighbor voxels, which stamp
+                // sharp world-space checkerboards across smooth mirrors and reflections).
+                if (c.t > 1.5 * cell_sz && wide >= 1.25 * cell_sz)
                 {
                     vec3 cached_rad;
-#ifdef LT2_REFLECT_WATER_FAST
-                    bool sharc_hit = sharc_query_min(p, n, pass.camera[0].xyz, 8u, cached_rad) ||
-                        (c.t >= 4.0 && sharc_query_lod_min(p, n, pass.camera[0].xyz, 1, 8u, cached_rad));
-#else
-                    uint min_samples = lt2_reflect_alpha >= 0.06 ? 4u : 8u;
-                    bool sharc_hit = sharc_query_min(p, n, pass.camera[0].xyz, min_samples, cached_rad) ||
-                        (lt2_reflect_alpha >= 0.12 && c.t >= 6.0 && sharc_query_lod(p, n, pass.camera[0].xyz, 1, cached_rad));
-#endif
-                    if (sharc_hit)
+                    float used_cell;
+                    if (lt2_glass_sharc_bilinear(p, n, pass.camera[0].xyz, c.t, 12u, 16u, cached_rad, used_cell))
                     {
                         lt2_reflect_kind = vec3(0.0, 0.85, 1.0);
                         vec3 radiance = max(cached_rad, vec3(0.0)) * through;
@@ -1872,65 +1862,36 @@ vec3 lt2_reflect_shade_committed(vec3 origin, vec3 d, uint mask, vec2 cone, uint
         }
         had_gi = true;
 #elif defined(LT2_REFLECT_WATER_FAST)
-        if (sharc_gi_ok && c.t >= 3.0)
+        lamp_e = lt2_pt_static_lamps_at(p, n, shaded, bsp_tri, is_bsp, wide, shadow_mask,
+            (flags & (LT2_REFLECT_INTEGRATED | LT2_REFLECT_GLASS_TEMPORAL)) != 0u, lamp_fill);
+        if (sharc_gi_ok)
         {
             vec3 cached_rad;
-            if (sharc_query(p, n, pass.camera[0].xyz, cached_rad) ||
-                sharc_query_lod(p, n, pass.camera[0].xyz, 1, cached_rad))
+            float sharc_cell;
+            if (lt2_glass_sharc_bilinear(p, n, pass.camera[0].xyz, c.t, 12u, 32u, cached_rad, sharc_cell))
             {
+                vec3 indirect_rad = max(cached_rad - albedo * lamp_e, vec3(0.0));
                 vec3 safe_albedo = max(albedo, vec3(0.18));
-                gi_e = min(max(cached_rad, vec3(0.0)) / safe_albedo, vec3(4.0));
+                gi_e = min(indirect_rad / safe_albedo, vec3(4.0));
                 had_gi = true;
-                baked = true;
-                sharc_total = true;
-            }
-        }
-        if (!had_gi)
-        {
-            lamp_e = lt2_pt_static_lamps_at(p, n, shaded, bsp_tri, is_bsp, wide, shadow_mask,
-            (flags & (LT2_REFLECT_INTEGRATED | LT2_REFLECT_GLASS_TEMPORAL)) != 0u, lamp_fill);
-            if (sharc_gi_ok)
-            {
-                vec3 cached_rad;
-                if (sharc_query(p, n, pass.camera[0].xyz, cached_rad) ||
-                    sharc_query_lod(p, n, pass.camera[0].xyz, 1, cached_rad))
-                {
-                    vec3 indirect_rad = max(cached_rad - albedo * lamp_e, vec3(0.0));
-                    vec3 safe_albedo = max(albedo, vec3(0.18));
-                    gi_e = min(indirect_rad / safe_albedo, vec3(4.0));
-                    had_gi = true;
-                }
             }
         }
 #else
-        if (sharc_gi_ok && c.t >= 1.5)
+        // Undenoised mirrors & reflection trace: never replace direct lighting with raw
+        // single-voxel SHaRC (causes ~1m voxel checkerboards in reflective rooms like carousel).
+        // Always evaluate exact static lamps and add C0-smooth bilinear SHaRC indirect bounce.
+        lamp_e = lt2_pt_static_lamps_at(p, n, shaded, bsp_tri, is_bsp, wide, shadow_mask,
+            (flags & (LT2_REFLECT_INTEGRATED | LT2_REFLECT_GLASS_TEMPORAL)) != 0u, lamp_fill);
+        if (sharc_gi_ok)
         {
             vec3 cached_rad;
-            if (sharc_query_min(p, n, pass.camera[0].xyz, 2u, cached_rad) ||
-                (c.t >= 3.0 && sharc_query_lod(p, n, pass.camera[0].xyz, 1, cached_rad)))
+            float sharc_cell;
+            if (lt2_glass_sharc_bilinear(p, n, pass.camera[0].xyz, c.t, 12u, 32u, cached_rad, sharc_cell))
             {
+                vec3 indirect_rad = max(cached_rad - albedo * lamp_e, vec3(0.0));
                 vec3 safe_albedo = max(albedo, vec3(0.18));
-                gi_e = min(max(cached_rad, vec3(0.0)) / safe_albedo, vec3(6.0));
+                gi_e = min(indirect_rad / safe_albedo, vec3(4.0));
                 had_gi = true;
-                baked = true;
-                sharc_total = true;
-            }
-        }
-        if (!had_gi)
-        {
-            lamp_e = lt2_pt_static_lamps_at(p, n, shaded, bsp_tri, is_bsp, wide, shadow_mask,
-            (flags & (LT2_REFLECT_INTEGRATED | LT2_REFLECT_GLASS_TEMPORAL)) != 0u, lamp_fill);
-            if (sharc_gi_ok)
-            {
-                vec3 cached_rad;
-                if (sharc_query(p, n, pass.camera[0].xyz, cached_rad) ||
-                    sharc_query_lod(p, n, pass.camera[0].xyz, 1, cached_rad))
-                {
-                    vec3 indirect_rad = max(cached_rad - albedo * lamp_e, vec3(0.0));
-                    vec3 safe_albedo = max(albedo, vec3(0.18));
-                    gi_e = min(indirect_rad / safe_albedo, vec3(4.0));
-                    had_gi = true;
-                }
             }
         }
 #endif

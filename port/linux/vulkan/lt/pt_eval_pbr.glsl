@@ -1115,8 +1115,7 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
         // (zero 10% black-floor washout and zero chroma clamping on consoles/NAV screens), while
         // keeping high-power architectural ceiling lamps matching their calibrated radiosity radiance.
         vec3 tex_lin_em = pow(texture_result, vec3(2.2));
-        vec3 illum_tex = has_si_color ? mix(vec3(0.55), texture_result, 0.55) : texture_result;
-        vec3 emission = pow(illum * illum_tex, vec3(2.2));
+        vec3 emission = pow(illum * texture_result, vec3(2.2));
         if (has_rad)
         {
             vec3 rad = max(cold.emit_rad, vec3(0.0));
@@ -1132,7 +1131,10 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
                     float si_peak = max(illum.r, max(illum.g, illum.b));
                     float si_mn = min(illum.r, min(illum.g, illum.b));
                     float si_sat = si_peak > 1.0e-3 ? (si_peak - si_mn) / si_peak : 0.0;
-                    float si_mask = pow(clamp(si_peak * mix(0.65, 1.18, tex_g), 0.0, 1.25), 1.25);
+                    // Gate by base texture luminance (NV2A combiner multiplies illum * texture_result)
+                    // so dark bezels/rack housings around colored LEDs never lift to solid glowing panels.
+                    float si_mask = smoothstep(0.015, 0.075, tex_mx) *
+                        pow(clamp(si_peak * mix(0.10, 1.18, max(tex_g, tex_mx * 0.5)), 0.0, 1.25), 1.45);
                     float chroma_keep = clamp(max(tex_sat, si_sat) * 1.4, 0.0, 1.0);
                     vec3 si_col = emission / max(dot(emission, vec3(0.2126, 0.7152, 0.0722)), 1.0e-4);
                     vec3 rad_dir = rad / rad_lum;
@@ -1849,7 +1851,11 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
         float glow_cov = clamp(max(glow.r, max(glow.g, glow.b)), 0.0, 1.0);
         diffuse *= (1.0 - glow_cov * 0.90);
         if ((hot.flags & PBR_MAT_HAS_RADIOSITY_EMIT) != 0u && any(greaterThan(cold.emit_rad, vec3(0.0))))
-            emission = max(cold.emit_rad, vec3(0.0));
+        {
+            float base_mx = max(base_c.r, max(base_c.g, base_c.b));
+            float em_pat = smoothstep(0.015, 0.075, base_mx) * (has_multi ? glow_cov : 1.0);
+            emission = max(cold.emit_rad, vec3(0.0)) * em_pat;
+        }
         else
             emission = max(emission * 2.2 * max(cold.emission_scale, 0.0), vec3(0.0));
 

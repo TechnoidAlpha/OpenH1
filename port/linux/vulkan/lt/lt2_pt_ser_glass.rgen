@@ -420,6 +420,28 @@ vec3 glass_ser_sharc_stabilize(ivec3 g0, int lod, uint norm_bin, bool has_alt, u
     return mix(cp, c0, smoothstep(2.0, 12.0, float(n0)));
 }
 
+bool glass_ser_sharc_probe_corner(ivec3 g, int lod, uint norm_bin, bool has_alt, uint alt_bin,
+    uint min_samples, uint max_age, out vec3 col, out uint out_n)
+{
+    uint ulod = uint(lod) & 0x7u;
+    if (glass_ser_sharc_probe_cell_alt(g, norm_bin, has_alt, alt_bin, ulod, min_samples, max_age, col, out_n))
+    {
+        col = glass_ser_sharc_stabilize(g, lod, norm_bin, has_alt, alt_bin, max_age, col, out_n);
+        return true;
+    }
+    if (lod < SHARC_MAX_LOD)
+    {
+        ivec3 gp = g >> 1;
+        uint p_min = max(min_samples >> 1u, 4u);
+        if (glass_ser_sharc_probe_cell_alt(gp, norm_bin, has_alt, alt_bin, uint(lod + 1) & 0x7u, p_min, max_age, col, out_n))
+        {
+            col = glass_ser_sharc_stabilize(gp, lod + 1, norm_bin, has_alt, alt_bin, max_age, col, out_n);
+            return true;
+        }
+    }
+    return false;
+}
+
 bool glass_ser_sharc_bilinear(vec3 p, vec3 face, vec3 eye, out vec3 rad, out float cell_sz)
 {
     rad = vec3(0.0);
@@ -435,19 +457,24 @@ bool glass_ser_sharc_bilinear(vec3 p, vec3 face, vec3 eye, out vec3 rad, out flo
     uint alt_bin = norm_bin;
     bool has_alt = sharc_alt_normal_bin(face, alt_bin);
 
+    // Require converged SHaRC cells (>=8 samples at LOD0, >=6 at LOD+1, >=4 at LOD+2) for
+    // undenoised post-RR glass reflections/refractions so sparse 2-sample bright/dark cells in
+    // dark multi-emitter rooms (carousel #37, c40 #39) never expose raw flickering voxel cubes.
     float cell = SHARC_BASE_CELL * exp2(float(lod));
     vec3 pf = p / cell;
     ivec3 g0 = ivec3(floor(pf));
     vec3 c0;
     uint n0 = 0u;
-    bool hit = glass_ser_sharc_probe_cell_alt(g0, norm_bin, has_alt, alt_bin, uint(lod) & 0x7u, 2u, max_age, c0, n0);
+    uint min_s = 8u;
+    bool hit = glass_ser_sharc_probe_cell_alt(g0, norm_bin, has_alt, alt_bin, uint(lod) & 0x7u, min_s, max_age, c0, n0);
     if (!hit && lod < SHARC_MAX_LOD)
     {
         lod += 1;
         cell *= 2.0;
         pf = p / cell;
         g0 = ivec3(floor(pf));
-        hit = glass_ser_sharc_probe_cell_alt(g0, norm_bin, has_alt, alt_bin, uint(lod) & 0x7u, 2u, max_age, c0, n0);
+        min_s = 6u;
+        hit = glass_ser_sharc_probe_cell_alt(g0, norm_bin, has_alt, alt_bin, uint(lod) & 0x7u, min_s, max_age, c0, n0);
     }
     if (!hit && lod < SHARC_MAX_LOD)
     {
@@ -455,14 +482,14 @@ bool glass_ser_sharc_bilinear(vec3 p, vec3 face, vec3 eye, out vec3 rad, out flo
         cell *= 2.0;
         pf = p / cell;
         g0 = ivec3(floor(pf));
-        hit = glass_ser_sharc_probe_cell_alt(g0, norm_bin, has_alt, alt_bin, uint(lod) & 0x7u, 2u, max_age, c0, n0);
+        min_s = 4u;
+        hit = glass_ser_sharc_probe_cell_alt(g0, norm_bin, has_alt, alt_bin, uint(lod) & 0x7u, min_s, max_age, c0, n0);
     }
     if (!hit)
         return false;
 
     c0 = glass_ser_sharc_stabilize(g0, lod, norm_bin, has_alt, alt_bin, max_age, c0, n0);
     cell_sz = cell;
-    uint ulod = uint(lod) & 0x7u;
     vec3 f = pf - vec3(g0);
 
     int su, sv;
@@ -516,44 +543,63 @@ bool glass_ser_sharc_bilinear(vec3 p, vec3 face, vec3 eye, out vec3 rad, out flo
     float w10 = wu * (1.0 - wv);
     float w01 = (1.0 - wu) * wv;
     float w11 = wu * wv;
-    vec3 rad_sum = c0 * w00;
-    float w_sum = w00;
+    vec3 c10 = c0, c01 = c0, c11 = c0;
+    uint n10 = 0u, n01 = 0u, n11 = 0u;
+    bool h10 = false, h01 = false, h11 = false;
 
-    if (w10 > 0.05)
+    if (w10 > 0.02)
     {
         int dom_off = int(floor(p_dom + float(su) * slope_u)) - g0_dom;
-        vec3 c10;
-        uint n10;
-        if (glass_ser_sharc_probe_cell_alt(g0 + du_vec + ddom_vec * dom_off, norm_bin, has_alt, alt_bin, ulod, 2u, max_age, c10, n10))
-        {
-            float w_eff = w10 * smoothstep(1.0, 8.0, float(n10));
-            rad_sum += c10 * w_eff;
-            w_sum += w_eff;
-        }
+        h10 = glass_ser_sharc_probe_corner(g0 + du_vec + ddom_vec * dom_off, lod, norm_bin, has_alt, alt_bin, min_s, max_age, c10, n10);
     }
-    if (w01 > 0.05)
+    if (w01 > 0.02)
     {
         int dom_off = int(floor(p_dom + float(sv) * slope_v)) - g0_dom;
-        vec3 c01;
-        uint n01;
-        if (glass_ser_sharc_probe_cell_alt(g0 + dv_vec + ddom_vec * dom_off, norm_bin, has_alt, alt_bin, ulod, 2u, max_age, c01, n01))
-        {
-            float w_eff = w01 * smoothstep(1.0, 8.0, float(n01));
-            rad_sum += c01 * w_eff;
-            w_sum += w_eff;
-        }
+        h01 = glass_ser_sharc_probe_corner(g0 + dv_vec + ddom_vec * dom_off, lod, norm_bin, has_alt, alt_bin, min_s, max_age, c01, n01);
     }
-    if (w11 > 0.05)
+    if (w11 > 0.02)
     {
         int dom_off = int(floor(p_dom + float(su) * slope_u + float(sv) * slope_v)) - g0_dom;
-        vec3 c11;
-        uint n11;
-        if (glass_ser_sharc_probe_cell_alt(g0 + du_vec + dv_vec + ddom_vec * dom_off, norm_bin, has_alt, alt_bin, ulod, 2u, max_age, c11, n11))
-        {
-            float w_eff = w11 * smoothstep(1.0, 8.0, float(n11));
-            rad_sum += c11 * w_eff;
-            w_sum += w_eff;
-        }
+        h11 = glass_ser_sharc_probe_corner(g0 + du_vec + dv_vec + ddom_vec * dom_off, lod, norm_bin, has_alt, alt_bin, min_s, max_age, c11, n11);
+    }
+
+    // Clamp single-voxel bright outliers against converged tangent neighbors so sparse voxels
+    // never flash into blue/black checkerboards in undenoised glass.
+    vec3 nbr_sum = vec3(0.0);
+    float nbr_w = 0.0;
+    if (h10 && n10 >= 12u) { nbr_sum += c10; nbr_w += 1.0; }
+    if (h01 && n01 >= 12u) { nbr_sum += c01; nbr_w += 1.0; }
+    if (h11 && n11 >= 12u) { nbr_sum += c11; nbr_w += 1.0; }
+    if (n0 < 16u && nbr_w > 0.0)
+    {
+        vec3 nbr_avg = nbr_sum / nbr_w;
+        float n_lum = wf_luminance(nbr_avg);
+        float c_lum = wf_luminance(c0);
+        float cap = max(n_lum * 2.0, 0.04);
+        if (c_lum > cap)
+            c0 *= cap / c_lum;
+        c0 = mix(nbr_avg, c0, smoothstep(6.0, 16.0, float(n0)));
+    }
+
+    vec3 rad_sum = c0 * w00;
+    float w_sum = w00;
+    if (h10)
+    {
+        float w_eff = w10 * smoothstep(2.0, 12.0, float(n10));
+        rad_sum += c10 * w_eff;
+        w_sum += w_eff;
+    }
+    if (h01)
+    {
+        float w_eff = w01 * smoothstep(2.0, 12.0, float(n01));
+        rad_sum += c01 * w_eff;
+        w_sum += w_eff;
+    }
+    if (h11)
+    {
+        float w_eff = w11 * smoothstep(2.0, 12.0, float(n11));
+        rad_sum += c11 * w_eff;
+        w_sum += w_eff;
     }
 
     rad = rad_sum / w_sum;

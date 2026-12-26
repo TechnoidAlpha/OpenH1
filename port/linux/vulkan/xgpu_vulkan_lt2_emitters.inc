@@ -2318,7 +2318,9 @@ static void lt2_bake_volume_spot_accum(struct xgpu_vulkan_lt2_volume_spot *spots
 		float dx = cx - px, dy = cy - py, dz = cz - pz;
 		float ax = spots[i].axis[0], ay = spots[i].axis[1], az = spots[i].axis[2];
 		float alen = sqrtf(ax * ax + ay * ay + az * az);
-		if (dx * dx + dy * dy + dz * dz < 2.25f && alen > 1.0e-6f &&
+		/* Cluster only triangles belonging to the same physical fixture (<= 0.60 wu = 1.8 m);
+		 * wider radii merge distinct ceiling lamps into an offset mid-air midpoint (c20 #29). */
+		if (dx * dx + dy * dy + dz * dz < 0.36f && alen > 1.0e-6f &&
 			(ax * nx + ay * ny + az * nz) / alen > 0.65f)
 		{
 			spots[i].pos[0] += cx * flux;

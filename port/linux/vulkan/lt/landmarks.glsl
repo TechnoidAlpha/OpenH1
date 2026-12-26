@@ -23,9 +23,10 @@ void lm8_finish(uint p,vec3 base,vec4 orm,uint code,vec3 cc,vec3 si,float gain,
     if(z==3u || z==6u){
         vec3 tint=z==3u?clamp(cc,0.,1.):vec3(1.);
         float gainScale=p==2u?.57:p==10u?.81:.94;
-        diffuse=(.006+.34*c)*tint;
+        float bmx=max(base.r,max(base.g,base.b));
+        diffuse=(.002+.34*c)*tint;
         f0=vec3(.039);
-        emission=(.024+.83*c)*gainScale*mask*tint*clamp(si,0.,1.)*clamp(gain,0.,1.);
+        emission=smoothstep(.015,.075,bmx)*(.85*c)*gainScale*mask*tint*clamp(si,0.,1.)*clamp(gain,0.,1.);
     }else if(z==0u){
         vec3 tint=p==3u?mix(vec3(1.),clamp(cc,0.,1.),mask):vec3(1.);
         diffuse=(.009+.74*c)*orm.r*tint;

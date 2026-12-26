@@ -783,7 +783,7 @@ void main()
                     bool hard_refresh = refresh && (refresh_phase & hard_refresh_mask) == 0u;
                     bool try_sharc = sharc_eligible && (own.seed.w & WF_FLAG_SHARC) != 0u;
                     bool try_glossy_sharc = (is_bsp || is_still_scenery) && !sharc_eligible && !delta &&
-                        cone.y >= 0.015 && (own.seed.w & WF_FLAG_SHARC) != 0u;
+                        cone.y >= 0.10 && (own.seed.w & WF_FLAG_SHARC) != 0u;
 
                     uint record = out_mesh << 2;
                     uint attributes = table.words[record + 1u];
@@ -847,7 +847,7 @@ void main()
                             else if (try_glossy_sharc)
                             {
                                 float ggx_diam = cone.x + 2.0 * cone.y * hit_t;
-                                if (hit_t > 0.55 * cell_sz && ggx_diam >= cell_sz)
+                                if (hit_t > 1.5 * cell_sz && ggx_diam >= 1.5 * cell_sz)
                                 {
                                     uint mat_word = table.words[materials + (prim >> 1u)];
                                     mat_id = (mat_word >> ((prim & 1u) << 4u)) & 0xFFFFu;

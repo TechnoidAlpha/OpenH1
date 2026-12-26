@@ -1255,12 +1255,11 @@ void main()
                     bool hard_refresh = refresh && (refresh_phase & hard_refresh_mask) == 0u;
                     bool try_sharc = sharc_eligible && (own.seed.w & WF_FLAG_SHARC) != 0u;
                     bool silent_sharc_refresh = false;
-                    // Keep sharp mirror reflections (r < 0.122, cone.y < 0.015) and delta rays on full
-                    // rchit(spec); brushed floors (e.g. c40 r=0.15 metal plate) use glossy SHaRC ONLY
-                    // when the physical GGX cone footprint covers a SHaRC voxel (ggx_diam >= cell_sz)
-                    // on non-emissive static matte geometry (close/door/emissive hits stay 100% rchit).
+                    // Keep crisp and brushed metal floor reflections (r < 0.316, cone.y < 0.10, e.g.
+                    // c40 & b30 metal plates) on full shading instead of jittered diffuse SHaRC voxels
+                    // (which otherwise cause severe specular floor boiling into DLSS-RR).
                     bool try_glossy_sharc = (is_bsp || is_still_scenery) && !sharc_eligible && !delta &&
-                        cone.y >= 0.015 && (own.seed.w & WF_FLAG_SHARC) != 0u;
+                        cone.y >= 0.10 && (own.seed.w & WF_FLAG_SHARC) != 0u;
                     uint record = mesh << 2;
                     uint attributes = table.words[record + 1u];
                     uint mat_id = 0u;
@@ -1347,7 +1346,7 @@ void main()
                                 }
                                 // cone.y stores GGX alpha = r^2; physical GGX lobe footprint diameter is ~2 * alpha * hit_t.
                                 float ggx_diam = cone.x + 2.0 * cone.y * hit_t;
-                                if (hit_t > 0.55 * cell_sz && ggx_diam >= cell_sz)
+                                if (hit_t > 1.5 * cell_sz && ggx_diam >= 1.5 * cell_sz)
                                 {
                                     uint mat_word = table.words[materials + (prim >> 1u)];
                                     mat_id = (mat_word >> ((prim & 1u) << 4u)) & 0xFFFFu;
@@ -1738,7 +1737,7 @@ void main()
                         bool b2_cached = false;
 
                         bool try_sharc2 = (is_bsp2 || is_still2) && !b2_delta &&
-                            (!b2_glossy || b2_cone.y >= 0.015) &&
+                            (!b2_glossy || b2_cone.y >= 0.06) &&
                             (own.seed.w & WF_FLAG_SHARC) != 0u && attrs2 != 0u;
 
                         if ((is_bsp2 || try_sharc2) && attrs2 != 0u)

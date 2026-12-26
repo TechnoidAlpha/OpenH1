@@ -365,7 +365,7 @@ void main()
             bool try_sharc = sharc_eligible && (own.seed.w & WF_FLAG_SHARC) != 0u &&
                 (!refresh || (refresh_phase & 127u) != 0u);
             bool try_glossy_sharc = (is_bsp || is_still_scenery) && !sharc_eligible && !delta &&
-                cone.y >= 0.02 && (own.seed.w & WF_FLAG_SHARC) != 0u;
+                cone.y >= 0.10 && (own.seed.w & WF_FLAG_SHARC) != 0u;
             bool need_spec_pre = spec_capture && (is_bsp || is_still_scenery) &&
                 cone.y >= 0.09 && cone.y < 0.25 && (own.seed.w & WF_FLAG_SHARC) != 0u;
             uint record = mesh << 2;
@@ -461,7 +461,7 @@ void main()
                     vec3 hit_p = origin + dir * hit_t;
                     float cell_sz = sharc_cell_size(hit_p, pass.camera[0].xyz);
                     float wide = cone.x + cone.y * hit_t;
-                    float glossy_sharc_min = integrated ? (0.70 * cell_sz) : cell_sz;
+                    float glossy_sharc_min = integrated ? (1.25 * cell_sz) : (1.5 * cell_sz);
                     if (hit_t > glossy_sharc_min && wide >= glossy_sharc_min)
                     {
                         uint mat_word = table.words[table.words[record + 2u] + (prim >> 1u)];

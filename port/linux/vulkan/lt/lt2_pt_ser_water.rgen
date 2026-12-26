@@ -922,13 +922,13 @@ void main()
                     vec3 hit_p = r_origin + l * hit_t;
                     float cell_sz = sharc_cell_size(hit_p, eye);
                     float wide = r_cone.x + r_cone.y * hit_t;
-                    bool footprint_ok = (hit_t > cell_sz && wide >= cell_sz) ||
-                        (hit_t >= 3.0 && (wide >= 0.35 * cell_sz || blk_alpha >= 0.04));
+                    // Never magnify a raw SHaRC voxel on sharp water reflections when wide < cell_sz.
+                    bool footprint_ok = (hit_t > 1.5 * cell_sz && wide >= 1.25 * cell_sz);
                     if (footprint_ok)
                     {
                         vec3 cached_rad;
-                        if (sharc_query_min(hit_p, hit_face, eye, 8u, cached_rad) ||
-                            (hit_t >= 4.0 && sharc_query_lod_min(hit_p, hit_face, eye, 1, 8u, cached_rad)))
+                        if (sharc_query_min(hit_p, hit_face, eye, 12u, cached_rad) ||
+                            (hit_t >= 6.0 && wide >= 2.5 * cell_sz && sharc_query_lod_min(hit_p, hit_face, eye, 1, 12u, cached_rad)))
                         {
                             r_behind = max(cached_rad, vec3(0.0)) * h_through;
                             if (any(isnan(r_behind)) || any(isinf(r_behind)))
