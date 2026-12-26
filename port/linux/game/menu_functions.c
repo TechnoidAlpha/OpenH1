@@ -16595,13 +16595,16 @@ static short gametype_option_shown(struct gametype_option const *option, short o
 	return index >= offered ? 0 : index;
 }
 
-/* whether OK keeps the option's value as it was: one the spinner does not
-offer (Glassed's MODE, a value a file or a server wrote), its spinner left
-where it showed it */
+/* whether OK keeps the option's value as it was: a MODE the spinner does not
+offer (Glassed's or Duel's, Royale's with its setting off), its spinner left
+where it showed it. MODE's alone: another row writes the item it shows, which
+the player saw as they pressed OK */
 static boolean gametype_option_kept(struct gametype_option const *option, short offered, short selected, long value)
 {
 	short index;
 
+	if (strncmp(option->spinner, "oce_mode_spinner", WIDGET_NAME_LENGTH))
+		return FALSE;
 	for (index = 0; index < offered; index++)
 	{
 		if (option->values[index] == value)
