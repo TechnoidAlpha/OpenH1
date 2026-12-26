@@ -76,6 +76,10 @@ far, and round each loot spot in this many directions, at half the steady
 reach and at all of it */
 #define INSERTION_GROUND_SEARCH 200.0f
 #define INSERTION_STEADY_DIRECTIONS 8
+/* (Glassed's drop) the last land of a ride looked for back from where the
+Pelican leaves the play area, a look each this many of its ticks (1.5 world
+units at b30's speed) */
+#define INSERTION_LAND_STEP_TICKS 5
 
 /* the head of game globals' falling damage block (bipeds.c's
 struct game_globals_falling_damage) */
@@ -177,6 +181,7 @@ static struct
 
 static void insertion_log_area(char const *from);
 static void insertion_bounds_from_players(long const *players, short player_count);
+static void insertion_leave_over_land(struct insertion_pelican *pelican);
 
 /* ---------- the rules (pure) */
 
@@ -611,6 +616,20 @@ boolean royale_insertion_spot_steady(real ground, real const *around, short coun
 	return TRUE;
 }
 
+boolean royale_insertion_spot_dry(real ground, real const *around, short count)
+{
+	short index;
+
+	if (!(ground > ROYALE_INSERTION_SEA_LEVEL))
+		return FALSE;
+	for (index = 0; index < count; index++)
+	{
+		if (!(around[index] > ROYALE_INSERTION_SEA_LEVEL))
+			return FALSE;
+	}
+	return royale_insertion_spot_steady(ground, around, count);
+}
+
 /* ---------- the game */
 
 static boolean insertion_authority(void)
@@ -752,6 +771,21 @@ static void insertion_jump(long player_index, struct insertion_pelican *pelican)
 		object_get(unit_index)->object.translational_velocity.k = 0.0f;
 	}
 	insertion_fall_begin(player_index, unit_index);
+}
+
+/* a rider who never jumped, put out where the ride ends. In a Glassed game
+straight down: that is the last of the land, and the Pelican's speed, kept
+all the way down with nobody steering, would carry them out to sea */
+static void insertion_put_out(long player_index, struct insertion_pelican *pelican)
+{
+	long unit_index = insertion_player_unit(player_index);
+
+	insertion_jump(player_index, pelican);
+	if (royale_glassed() && unit_index != NONE)
+	{
+		object_get(unit_index)->object.translational_velocity.i = 0.0f;
+		object_get(unit_index)->object.translational_velocity.j = 0.0f;
+	}
 }
 
 /* a player into a Pelican's seat. In a free-for-all every rider is every
@@ -909,6 +943,8 @@ static void insertion_board(void)
 			pelican->enter_ticks = 0;
 			pelican->leave_ticks = 0;
 		}
+		if (royale_glassed())
+			insertion_leave_over_land(pelican);
 		pelican->start_tick = index * ROYALE_INSERTION_STAGGER_TICKS;
 		royale_insertion_path_point(&pelican->path, 0, &position, &velocity);
 		object_placement_data_new(&placement, tag_index, NONE);
@@ -1030,7 +1066,7 @@ static void insertion_fly(void)
 		}
 		else if (ticks >= pelican->leave_ticks || pelican->done || pelican->object_index == NONE)
 		{
-			insertion_jump(iterator.datum_index, pelican);
+			insertion_put_out(iterator.datum_index, pelican);
 		}
 		else if (ticks >= pelican->enter_ticks && ((jump_down && !state->jump_was_down) || state->jump_requested))
 		{
@@ -1311,6 +1347,55 @@ static real insertion_ground_top(real x, real y)
 	return -REAL_MAX;
 }
 
+/* (Glassed's) the level's ground round x, y, at half the steady reach and at
+all of it in each direction: 2 * INSERTION_STEADY_DIRECTIONS heights */
+static void insertion_ground_around(real x, real y, real *around)
+{
+	short direction;
+
+	for (direction = 0; direction < INSERTION_STEADY_DIRECTIONS; direction++)
+	{
+		real angle = (real)direction * (2.0f * _pi / INSERTION_STEADY_DIRECTIONS);
+		real dx = cosf(angle) * ROYALE_INSERTION_STEADY_REACH;
+		real dy = sinf(angle) * ROYALE_INSERTION_STEADY_REACH;
+
+		around[2 * direction] = insertion_ground_top(x + 0.5f * dx, y + 0.5f * dy);
+		around[2 * direction + 1] = insertion_ground_top(x + dx, y + dy);
+	}
+}
+
+/* (Glassed's drop) the jump window's end moved back from the play area's edge,
+which is out at sea, to the last point of the ride over dry, steady land
+(whoever is put out there comes down on it: the look round takes in the
+squad's outer seats); with none, over the last ground above the sea; with none
+of that either, as it was. No draw, so a seed's match stays the same */
+static void insertion_leave_over_land(struct insertion_pelican *pelican)
+{
+	long land_ticks = NONE;
+	long ticks;
+
+	for (ticks = pelican->leave_ticks; ticks >= pelican->enter_ticks; ticks -= INSERTION_LAND_STEP_TICKS)
+	{
+		real around[2 * INSERTION_STEADY_DIRECTIONS];
+		real_point3d position;
+		real_vector3d velocity;
+		real ground;
+
+		royale_insertion_path_point(&pelican->path, ticks, &position, &velocity);
+		ground = insertion_ground_top(position.x, position.y);
+		if (land_ticks == NONE && ground > ROYALE_INSERTION_SEA_LEVEL)
+			land_ticks = ticks;
+		insertion_ground_around(position.x, position.y, around);
+		if (royale_insertion_spot_dry(ground, around, (short)NUMBEROF(around)))
+		{
+			land_ticks = ticks;
+			break;
+		}
+	}
+	if (land_ticks != NONE)
+		pelican->leave_ticks = land_ticks;
+}
+
 /* (Glassed's redeploy) which loot spots are steady, once a match: the level's
 ground does not change, so every run of a seed finds the same */
 static void insertion_steady_spots(struct royale_map_config const *config)
@@ -1326,17 +1411,8 @@ static void insertion_steady_spots(struct royale_map_config const *config)
 		real_point3d const *spot = &config->loot_spots[index].position;
 		real ground = insertion_ground_top(spot->x, spot->y);
 		real around[2 * INSERTION_STEADY_DIRECTIONS];
-		short direction;
 
-		for (direction = 0; direction < INSERTION_STEADY_DIRECTIONS; direction++)
-		{
-			real angle = (real)direction * (2.0f * _pi / INSERTION_STEADY_DIRECTIONS);
-			real dx = cosf(angle) * ROYALE_INSERTION_STEADY_REACH;
-			real dy = sinf(angle) * ROYALE_INSERTION_STEADY_REACH;
-
-			around[2 * direction] = insertion_ground_top(spot->x + 0.5f * dx, spot->y + 0.5f * dy);
-			around[2 * direction + 1] = insertion_ground_top(spot->x + dx, spot->y + dy);
-		}
+		insertion_ground_around(spot->x, spot->y, around);
 		insertion.steady[index] = ground > -REAL_MAX &&
 			royale_insertion_spot_steady(ground, around, (short)NUMBEROF(around));
 		if (insertion.steady[index])
