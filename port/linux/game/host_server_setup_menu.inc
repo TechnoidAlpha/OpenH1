@@ -433,7 +433,8 @@ static void host_setup_rows_build(void)
 		else if (options->mode == _game_mode_glassed)
 		{
 			host_setup_row_add(HOST_SETUP_ROW_OPTION, "SQUADS", "gl_squad_spinner",
-				"Play in squads of two, or solos. Solos with more than 64 players play in twos.", 0, 0);
+				"Play in squads of two, or solos. Solos with more than 64 players play in twos. Squad-mates can hurt"
+				" each other.", 0, 0);
 			host_setup_row_add(HOST_SETUP_ROW_OPTION, "GULAG", "br_gulag_spinner",
 				"Your first death sends you to a 1v1 in the gulag. Win and you go back. It closes at the third surge.",
 				0, 0);
@@ -530,6 +531,11 @@ static void host_setup_rows_build(void)
 			"Show all moving players, teammates only, or no players on the motion tracker.", 0, 0);
 		host_setup_row_add(HOST_SETUP_ROW_OPTION, "FRIENDS ON SCREEN", "indicator_options_friends_on_screen_spinner",
 			"Display teammate arrows over friendly players on screen.", 0, 0);
+		/* (Glassed's squads are no teams of the game's: none of these does
+		anything there, and squad-mates hurt each other whatever they say,
+		which SQUADS says) */
+		if (mode == _game_mode_glassed)
+			break;
 		host_setup_row_add(HOST_SETUP_ROW_HEADING, "TEAMPLAY", NULL, NULL, 0, 0);
 		host_setup_row_add(HOST_SETUP_ROW_OPTION, "FRIENDLY FIRE", "friendly_fire_spinner",
 			"Controls whether teammates can damage each other.", 0, 0);

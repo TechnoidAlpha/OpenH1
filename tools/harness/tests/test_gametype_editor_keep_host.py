@@ -25,7 +25,7 @@ TABLE = "port/linux/game/menu_table.h"
 MAP_GUARD = "\tcase HOST_SETUP_ROW_MAP:\n\t\tif (host_setup_map_kept())\n\t\t\treturn FALSE;\n"
 
 CASES = ["glassed-mode", "duel-mode", "glassed-rows", "glassed-vehicles", "glassed-covenant", "glassed-marines", "map-and-limits",
-         "team-play", "duel-rounds", "offered",
+         "team-play", "team-tab", "duel-rounds", "offered",
          "select"]
 
 # a fault in the code, and the case that must catch it
@@ -98,6 +98,15 @@ NEGATIVE_CONTROLS = {
     # ... another engine's teams taken off
     "oddball-teams-lost": (FUNCTIONS, ("if (edit_variant()->game_engine_index == game_engine_slayer && gametype_free",
                                        "if (gametype_free"), "team-play"),
+    # FRIENDLY FIRE offered to Glassed, where it does nothing
+    "friendly-fire-shown": (SETUP, ("\t\tif (mode == _game_mode_glassed)\n\t\t\tbreak;\n", ""), "team-tab"),
+    # ... and to no gametype
+    "friendly-fire-gone": (SETUP, ("\t\tif (mode == _game_mode_glassed)\n\t\t\tbreak;\n", "\t\tbreak;\n"), "team-tab"),
+    # ... gone by the gametype's mode alone, on teams too
+    "friendly-fire-by-name": (SETUP, ("\t\tif (mode == _game_mode_glassed)\n\t\t\tbreak;\n",
+                                      "\t\tif (options->mode == _game_mode_glassed)\n\t\t\tbreak;\n"), "team-tab"),
+    # ... and nothing said of squad-mates
+    "mates-unsaid": (SETUP, (' Squad-mates can hurt"\n\t\t\t\t" each other."', '"'), "team-tab"),
     # Duel's rounds on the kills' list: 3 shown as 5
     "rounds-as-kills": (SETUP, ('"ROUNDS TO WIN", "duel_rounds_spinner"', '"ROUNDS TO WIN", "kills_to_win_spinner"'),
                         "duel-rounds"),

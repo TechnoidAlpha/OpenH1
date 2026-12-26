@@ -706,6 +706,36 @@ int main(int argc, char **argv)
 		CHECK(test_variant.universal_variant.teams, "Oddball's TEAM PLAY not saved");
 		return 0;
 	}
+	/* TEAM & HUD: the rows for teams, FRIENDLY FIRE first, which do nothing in
+	Glassed, are not there; the squads' row says what is true of them */
+	CASE("team-tab")
+	{
+		static char const *const teamplay[] = { "FRIENDLY FIRE", "FRIENDLY FIRE PENALTY", "AUTO TEAM BALANCE",
+			"FORCE TEAM SPAWNS" };
+		short index, mode;
+
+		for (mode = _game_mode_none; mode < NUMBER_OF_GAME_MODES; mode++)
+		{
+			gametype(mode, 0);
+			host_setup.tab = HOST_SETUP_TAB_TEAM;
+			host_setup_rows_build();
+			CHECK(row_labelled("PLAYERS ON RADAR") != NONE, "mode %d without PLAYERS ON RADAR", mode);
+			for (index = 0; index < NUMBEROF(teamplay); index++)
+			{
+				CHECK((row_labelled(teamplay[index]) == NONE) == (mode == _game_mode_glassed), "mode %d's %s row", mode,
+					teamplay[index]);
+			}
+		}
+		/* (on teams it is Slayer, whose friendly fire works) */
+		gametype(_game_mode_glassed, 0);
+		CHECK(strstr(host_setup.rows[row_labelled("SQUADS")].help, "Squad-mates can hurt each other"),
+			"SQUADS does not say that squad-mates hurt each other");
+		test_variant.universal_variant.teams = TRUE;
+		host_setup.tab = HOST_SETUP_TAB_TEAM;
+		host_setup_rows_build();
+		CHECK(row_labelled("FRIENDLY FIRE") != NONE, "Team Slayer without FRIENDLY FIRE");
+		return 0;
+	}
 	/* Duel's ROUNDS TO WIN: what the match plays to (the built-in's 3), stepped
 	a round at a time and back; a number off its list said as it is */
 	CASE("duel-rounds")
