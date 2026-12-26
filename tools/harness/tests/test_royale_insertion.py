@@ -11,11 +11,13 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from harness import CHECK_FAILED, build, function, mutated, read, run
 
-CASES = ['crosses', 'seeded', 'point', 'window', 'air', 'landed', 'landed-ground', 'steady', 'safe', 'ring-spot',
+CASES = ['crosses', 'seeded', 'point', 'window', 'air', 'landed', 'landed-ground', 'spent', 'hopper',
+         'steady', 'safe', 'ring-spot',
          'ring-spot-steady', 'spot-steady', 'ride-path', 'ride-window', 'ride-start', 'over']
 FUNCTIONS = ['path_length', 'line_box2d', 'royale_insertion_path_draw', 'royale_insertion_path_speed',
              'royale_insertion_path_point', 'royale_insertion_path_window', 'royale_insertion_air_control',
-             'royale_insertion_landed', 'royale_insertion_landed_on_ground', 'royale_insertion_steady_ticks',
+             'royale_insertion_landed', 'royale_insertion_landed_on_ground', 'royale_insertion_fall_spent',
+             'royale_insertion_steady_ticks',
              'royale_insertion_steady', 'royale_insertion_safe_area',
              'royale_insertion_redeploy_point', 'royale_insertion_ring_spot', 'royale_insertion_ring_spot_steady',
              'royale_insertion_spot_steady', 'royale_insertion_ride_path', 'royale_insertion_ride_window',
@@ -36,6 +38,11 @@ CONTROLS = [
     # (Glassed's: no way off a canopy that is never left: falling, and immune, for good)
     ('(on_structure || ground_ticks >= ROYALE_INSERTION_PERCHED_TICKS ||\n\t\tticks_falling >= ROYALE_INSERTION_FALL_LIMIT_TICKS)',
      '(on_structure)', 'landed-ground'),
+    # (no end past the limit for one who never settles: a hopper falling, and out of the fire's reach, for good)
+    ('return !airborne && ticks_falling >= ROYALE_INSERTION_FALL_LIMIT_TICKS;', 'return FALSE;', 'hopper'),
+    # (a fall over in the air)
+    ('return !airborne && ticks_falling >= ROYALE_INSERTION_FALL_LIMIT_TICKS;',
+     'return ticks_falling >= ROYALE_INSERTION_FALL_LIMIT_TICKS;', 'spent'),
     # (Glassed's: a slide down a slope taken for standing)
     ('if (airborne || fabsf(z - *steady_z) > ROYALE_INSERTION_STEADY_HEIGHT)', 'if (airborne)', 'steady'),
     # (Glassed's: no limit, immune for good on a long slope)
@@ -145,3 +152,24 @@ RIDE_CALLS = {
 def test_the_ride_asks_the_rules(what):
     text = function(read('port/linux/game/royale_insertion.c'), 'royale_insertion_ride')
     assert text.count(RIDE_CALLS[what]) == 1, f'{what}: royale_insertion_ride no longer has {RIDE_CALLS[what]!r} once'
+
+
+FALL_SPENT = '''\t\tif (royale_insertion_fall_spent(state->falling_ticks, airborne))
+\t\t\tlanded = TRUE;
+'''
+
+
+def spent_asked(text):
+    """insertion_fall asks whether the fall is spent once, after the canopy's say and before it acts on a landing"""
+    if text.count(FALL_SPENT) != 1:
+        return False
+    canopy = text.index('landed = royale_insertion_landed_on_ground(')
+    return canopy < text.index(FALL_SPENT) < text.index('\t\tif (landed)\n')
+
+
+def test_the_fall_asks_whether_it_is_spent():
+    assert spent_asked(function(read('port/linux/game/royale_insertion.c'), 'insertion_fall'))
+
+
+def test_the_fall_not_asking_is_seen():
+    assert not spent_asked(mutated(function(read('port/linux/game/royale_insertion.c'), 'insertion_fall'), FALL_SPENT, ''))

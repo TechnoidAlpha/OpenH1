@@ -63,8 +63,9 @@ enum
 	brushed on the way down does not) */
 	ROYALE_INSERTION_SETTLE_TICKS = 10,
 	/* (Glassed's) ticks standing on an object (a tree's canopy, a rock)
-	without a break that end a fall anyway, and ticks of a fall after which
-	any settled stand ends it: no one is kept falling and immune for good */
+	without a break that end a fall anyway; and (both modes') ticks of a fall
+	after which any touch of the ground ends it, settled or not: no one is
+	kept falling, out of the fire's reach, for good */
 	ROYALE_INSERTION_PERCHED_TICKS = 300,
 	ROYALE_INSERTION_FALL_LIMIT_TICKS = 900,
 	/* (Glassed's) ticks at one height on the ground that end a landed player's
@@ -195,6 +196,10 @@ boolean royale_insertion_landed(long ticks_falling, long ground_ticks);
 on an object only after the perched ticks, or once the fall is past its
 limit */
 boolean royale_insertion_landed_on_ground(long ticks_falling, long ground_ticks, boolean on_structure);
+/* the fall is past its limit (ROYALE_INSERTION_FALL_LIMIT_TICKS) and they
+touch the ground, or an object, this tick: it ends, however short the touch
+(one who hops without a break never settles) */
+boolean royale_insertion_fall_spent(long ticks_falling, boolean airborne);
 /* (Glassed's) the ticks a landed player has been at one height, with this
 tick's: 0 in the air, or once they are more than the steady height from
 *steady_z, where they were last counted from */

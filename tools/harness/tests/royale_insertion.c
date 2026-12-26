@@ -206,6 +206,48 @@ static void case_landed_ground(void)
 		"landed in the air past the fall's limit");
 }
 
+/* past the fall's limit, any tick on the ground ends it: a fall that never
+settles; never in the air, never before the limit */
+static void case_spent(void)
+{
+	CHECK(!royale_insertion_fall_spent(ROYALE_INSERTION_FALL_LIMIT_TICKS, TRUE), "over in the air at the limit");
+	CHECK(!royale_insertion_fall_spent(5000, TRUE), "over in the air past the limit");
+	CHECK(!royale_insertion_fall_spent(ROYALE_INSERTION_FALL_LIMIT_TICKS - 1, FALSE), "over before the limit");
+	CHECK(royale_insertion_fall_spent(ROYALE_INSERTION_FALL_LIMIT_TICKS, FALSE), "on the ground at the limit, falling");
+}
+
+/* one who holds jump hops off again after five ticks on the ground, on
+objects and on the ground alike: their fall never settles (insertion_fall's
+count and its rules in its order), and is over the first time they touch the
+ground past its limit */
+static void case_hopper(void)
+{
+	long ground_ticks = 0;
+	long landed_at = NONE;
+	long expected = NONE;
+	long tick;
+
+	for (tick = 1; tick <= 1000 && landed_at == NONE; tick++)
+	{
+		boolean airborne = tick % 17 >= 5;
+		boolean landed;
+
+		ground_ticks = airborne ? 0 : ground_ticks + 1;
+		landed = royale_insertion_landed(tick, ground_ticks);
+		if (landed)
+			landed = royale_insertion_landed_on_ground(tick, ground_ticks, FALSE);
+		CHECK(!landed, "tick %ld: a hopper settled, the case is not one", tick);
+		if (royale_insertion_fall_spent(tick, airborne))
+			landed = TRUE;
+		if (expected == NONE && tick >= ROYALE_INSERTION_FALL_LIMIT_TICKS && !airborne)
+			expected = tick;
+		if (landed)
+			landed_at = tick;
+	}
+	CHECK(landed_at != NONE, "a hopper kept falling for good");
+	CHECK(landed_at == expected, "landed at tick %ld, not %ld", landed_at, expected);
+}
+
 /* (Glassed's) a landed player's immunity: over once they stand at one height,
 not while they slide down a slope (3.4 units a second, as seen on the east
 ledge) or drop off its edge, and over at the limits whatever they do */
@@ -564,6 +606,8 @@ int main(int argc, char **argv)
 	else if (!strcmp(name, "air")) case_air();
 	else if (!strcmp(name, "landed")) case_landed();
 	else if (!strcmp(name, "landed-ground")) case_landed_ground();
+	else if (!strcmp(name, "spent")) case_spent();
+	else if (!strcmp(name, "hopper")) case_hopper();
 	else if (!strcmp(name, "steady")) case_steady();
 	else if (!strcmp(name, "safe")) case_safe();
 	else if (!strcmp(name, "ring-spot")) case_ring_spot();
