@@ -28,6 +28,9 @@ between their eyes), in front of it, not in active camouflage and not yet
 acknowledged, is told of that player as b30's
 scripts tell an encounter: an actor took a player keeping still in plain
 view as unseen and never fired.
+The fire (the host's, glassed_ai_fire): the glassing beam burns the squads,
+the Marines and the boss behind its front as it burns players, awake or
+asleep, each once a second on a tick of its own, and each death by it is told.
 
 The boss (the island file's [[boss]], with the Covenant on): the host
 places its encounter (b30's two Hunters at the valley lid) after the squads
@@ -172,6 +175,7 @@ they are.
 #include "text/unicode.h"
 #include "units/units.h"
 #include "royale.h"
+#include "royale_beam.h"
 #include "royale_map.h"
 #include "glassed_ai_rules.h"
 #include "glassed_ai.h"
@@ -259,6 +263,8 @@ static struct
 	short tracked_count;
 	long tracked_unit[GLASSED_AI_MAXIMUM_TRACKED];
 	boolean tracked_ended[GLASSED_AI_MAXIMUM_TRACKED];
+	/* (the host's) the fire's hit ended it */
+	boolean tracked_fire[GLASSED_AI_MAXIMUM_TRACKED];
 	/* the test kill: made (on kill_time), the unit and the weapon it held,
 	the wait for an awake unit told, the late death told */
 	boolean killed;
@@ -628,6 +634,30 @@ static void glassed_ai_place(
 			origin.x, origin.y, origin.z, located ? distance3d(&origin, &point) : -1.0f);
 	}
 	glassed_ai_log_actors(index);
+}
+
+/* (the host's, each tick) the fire over the followed units, as over players:
+each behind the front takes a second's share once a second, on a tick of its
+own. So a unit is not made to flinch thirty times a second, and a front that
+passes them all at once ends three of them in a tick at the most, never a
+whole squad's deaths and drops together */
+static void glassed_ai_fire(
+	void)
+{
+	long time = royale_match_time();
+	short tracked;
+
+	for (tracked = 0; tracked < glassed_ai.tracked_count; tracked++)
+	{
+		if ((time + tracked) % TICKS_PER_SECOND != 0 || glassed_ai.tracked_ended[tracked])
+			continue;
+		if (royale_beam_burn_unit(glassed_ai.tracked_unit[tracked], 1.0f))
+		{
+			glassed_ai.tracked_fire[tracked] = TRUE;
+			platform_log("glassed ai: t%ld the fire took unit %ld", time,
+				glassed_ai_absolute(glassed_ai.tracked_unit[tracked]));
+		}
+	}
 }
 
 /* each followed unit's death, or its loss as a biped, once, on its tick */
@@ -2478,7 +2508,8 @@ static void glassed_ai_boss_test_second(
 }
 
 /* the gametype's Covenant, each tick from the drop: the host draws and
-places the squads and tells each unit's death and each player's; every
+places the squads, burns those behind the fire, and tells each unit's death
+and each player's; every
 machine (a client finding the units as they reach it) counts them at second
 60 and at RESULTS, and in a network test logs each unit each second */
 static void glassed_ai_covenant_tick(
@@ -2496,6 +2527,7 @@ static void glassed_ai_covenant_tick(
 			glassed_ai_squads_place();
 		if (glassed_ai.placed)
 		{
+			glassed_ai_fire();
 			glassed_ai_deaths();
 			glassed_ai_player_deaths();
 		}

@@ -16,7 +16,9 @@ so every machine has the same front, run to run.
 The damage: every player's unit behind the front (or out of the map's
 bounds) takes the stage's damage per second, a share each tick, from the
 host (a client's would be the host's twice). Downed players too; not the
-gulag's, nor those in a Pelican.
+gulag's, nor those in a Pelican. Glassed's own Covenant, Marines and Hunters
+burn alike, a second's share once a second (royale_beam_burn_unit, asked by
+glassed_ai.c).
 
 What is seen and heard (each machine's own, nothing simulated):
 - columns of energy at the front, from the ground to far up the sky, drawn
@@ -1244,7 +1246,31 @@ static boolean royale_beam_state_burns(
 	return state == ROYALE_PLAYER_ALIVE || state == ROYALE_PLAYER_DOWNED;
 }
 
-/* the host's: the damage behind the front, a tick's share of the stage's */
+/* one hit of the fire on a unit where it stands, a share of its whole health
+(body and shield); no one's, so no one is credited with it */
+static void royale_beam_hit(
+	long unit_index,
+	real_point3d const *position,
+	real share)
+{
+	struct damage_data damage;
+
+	damage_data_new(&damage, royale_beam.damage);
+	damage.origin = *position;
+	damage.epicenter = *position;
+	damage.direction = *global_down3d;
+	damage.scale = ROYALE_BEAM_DAMAGE_SCALE;
+	/* (the share of the unit's whole health, in the damage tag's points) */
+	damage.multiplier = royale_beam.damage_per_point > 0.0f ?
+		share * (object_get_maximum_body_vitality(unit_index, TRUE) +
+			object_get_maximum_shield_vitality(unit_index, TRUE)) / royale_beam.damage_per_point :
+		0.0f;
+	scenario_location_from_point(&damage.location, &damage.epicenter);
+	object_cause_damage(&damage, unit_index, NONE, NONE, NONE, NULL);
+}
+
+/* the host's: the damage behind the front to the players, a tick's share of
+the stage's (the level's own AI: royale_beam_burn_unit) */
 static void royale_beam_damage_tick(
 	void)
 {
@@ -1263,7 +1289,6 @@ static void royale_beam_damage_tick(
 	{
 		enum royale_player_state state = royale_player_state(iterator.datum_index);
 		real_point3d position;
-		struct damage_data damage;
 		long unit_index;
 		boolean was_dead;
 
@@ -1274,21 +1299,9 @@ static void royale_beam_damage_tick(
 		object_get_origin(player->unit_index, &position);
 		if (royale_beam_depth(&position) <= 0.0f)
 			continue;
-		damage_data_new(&damage, royale_beam.damage);
-		damage.origin = position;
-		damage.epicenter = position;
-		damage.direction = *global_down3d;
-		damage.scale = ROYALE_BEAM_DAMAGE_SCALE;
-		/* (the tick's share of the unit's whole health, in the damage tag's
-		points) */
-		damage.multiplier = royale_beam.damage_per_point > 0.0f ?
-			per_tick * (object_get_maximum_body_vitality(player->unit_index, TRUE) +
-				object_get_maximum_shield_vitality(player->unit_index, TRUE)) / royale_beam.damage_per_point :
-			0.0f;
-		scenario_location_from_point(&damage.location, &damage.epicenter);
 		unit_index = player->unit_index;
 		was_dead = TEST_FLAG(((struct unit_datum *)unit_get(unit_index))->object.damage_flags, _object_dead_bit);
-		object_cause_damage(&damage, unit_index, NONE, NONE, NONE, NULL);
+		royale_beam_hit(unit_index, &position, per_tick);
 		/* (Glassed's: a death by fire said where it is dealt, for the bots'
 		tally; the unit alive before it, then gone, dead, or not the player's
 		any more) */
@@ -1306,6 +1319,33 @@ static void royale_beam_damage_tick(
 			}
 		}
 	}
+}
+
+boolean royale_beam_burn_unit(
+	long unit_index,
+	real seconds)
+{
+	enum royale_phase phase = royale_phase();
+	struct unit_datum *unit;
+	real_point3d position;
+
+	if (network_game_distributed_client() || royale_beam.damage == NONE ||
+		royale_beam.status.damage_per_second <= 0.0f ||
+		(phase != ROYALE_PHASE_PLAY && phase != ROYALE_PHASE_ENDGAME))
+	{
+		return FALSE;
+	}
+	/* (a player's unit is the players' own fire's, which knows their state:
+	a gulag's fighter stands under land the fire has passed) */
+	unit = (struct unit_datum *)unit_try_and_get(unit_index);
+	if (!unit || TEST_FLAG(unit->object.damage_flags, _object_dead_bit) || unit->unit.player_index != NONE)
+		return FALSE;
+	object_get_origin(unit_index, &position);
+	if (royale_beam_depth(&position) <= 0.0f)
+		return FALSE;
+	royale_beam_hit(unit_index, &position, royale_beam.status.damage_per_second * seconds);
+	unit = (struct unit_datum *)unit_try_and_get(unit_index);
+	return !unit || TEST_FLAG(unit->object.damage_flags, _object_dead_bit);
 }
 
 long royale_beam_fire_death_tick(
