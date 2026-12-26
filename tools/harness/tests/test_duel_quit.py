@@ -1,7 +1,8 @@
-"""A player quits a Duel game: the real host's update (port/linux/game/duel.c) over the real rules, and the engine's
-real game_engine_should_end_game (source/game/game_engine.c). The one left has the round's point, which can win the
-match; the game waits for the next opponent and ends at its score, its time limit or with nobody in it; another mode's
-game ends with one player left, as before."""
+"""A player quits a Duel game: the real host's update (port/linux/game/duel.c) over the real rules, the engine's real
+game_engine_should_end_game (source/game/game_engine.c) and Slayer's real end of the game at its score
+(source/game/game_engine_slayer.c). The one left has the round's point, which can win the match; the game waits for the
+next opponent and ends at its score, its time limit or with nobody in it; another mode's game ends with one player left,
+as before."""
 
 import re
 import sys
@@ -35,11 +36,22 @@ NEGATIVE_CONTROLS = {
     "no-point": (("if (event->winner != NONE)\n\t\t\tgame_engine_slayer_adjust_score",
                   "if (event->winner != NONE && event->cause != DUEL_RULES_CAUSE_LEFT)\n"
                   "\t\t\tgame_engine_slayer_adjust_score"), "last-point", "the point that wins the match"),
+    # a game that waits for players kept open past its score too
+    "score-never-ends": (("slayer_get_score(index, _get_score_team) >=",
+                          "!duel_waits_for_opponent() && slayer_get_score(index, _get_score_team) >="), "last-point",
+                         "the match ends on a quit's point"),
     # the point given to the one who left
     "point-to-leaver": (("game_engine_slayer_adjust_score(duel_player_of_slot(event->winner), 1);",
                          "game_engine_slayer_adjust_score(duel_player_of_slot(event->loser), 1);"), "only-opponent",
                         "who is not in the game"),
 }
+
+
+def slayer_score_ends_game():
+    """The end of Slayer's update of a player: the game ended once their score wins it."""
+    update = function(read("source/game/game_engine_slayer.c"), "slayer_player_update")
+    start = update.index("\tif (!network_game_distributed_client() &&\n\t\tslayer_get_score(")
+    return "static void slayer_score_ends_game(long index)\n{\n" + update[start:]
 
 
 def generated(fault=None):
@@ -53,7 +65,8 @@ def generated(fault=None):
         *(function(duel, name) for name in ("duel_player_of_slot", "duel_waits_for_opponent", "duel_take_players",
                                             "duel_act", "duel_host_update")),
         *(function(engine, name) for name in ("players_in_game", "multiple_teams_alive", "game_engine_port_bot_left",
-                                              "game_engine_should_end_game"))])
+                                              "game_engine_should_end_game")),
+        slayer_score_ends_game()])
     if fault:
         code = mutated(code, *fault)
     header = read("port/linux/game/duel_rules.h")

@@ -5,10 +5,11 @@ A player quits a Duel game, from the engine's word that they are gone
 (quit_out_of_game, which a quit, a time-out, a kick and a bot taken out all
 come to) to the point, the line and whether the game goes on: the real
 duel_take_players, duel_host_update and duel_act (port/linux/game/duel.c)
-over the real rules, and the real game_engine_should_end_game with
-multiple_teams_alive (source/game/game_engine.c). The one left has the
-round, and waits: the game ends at its score, at its time or with nobody in
-it. test_duel_quit.py takes the code (rules.inc, generated.inc).
+over the real rules, the real game_engine_should_end_game with
+multiple_teams_alive (source/game/game_engine.c), and Slayer's own end of
+the game at its score (source/game/game_engine_slayer.c). The one left has
+the round, and waits: the game ends at its score, at its time or with nobody
+in it. test_duel_quit.py takes the code (rules.inc, generated.inc).
 */
 
 #include "harness.h"
@@ -78,6 +79,11 @@ static void game_engine_slayer_adjust_score(long player_index, long delta)
 		"a point to player %ld, who is not in the game", player_index);
 	scores[player_index] += delta;
 }
+/* (each their own team, whose score is theirs) */
+enum { _get_score_team };
+static long slayer_get_score(long player_index, int score_type) { return scores[player_index]; }
+static boolean network_game_distributed_client(void) { return FALSE; }
+static void game_engine_end_game(void) { ended = TRUE; }
 static boolean infection_enabled(void) { return FALSE; }
 static boolean royale_active(void) { return FALSE; }
 static boolean royale_game_over(void) { return FALSE; }
@@ -99,8 +105,9 @@ static void join(long slot)
 	scores[slot] = 0;
 }
 
-/* the engine's tick: the scores looked at, Duel's update, then whether the
-game ends (game_engine_update); then the objects, where one who quit dies */
+/* the engine's tick: each player's score looked at (Slayer's update of a
+player, which a Duel game keeps), Duel's update, then whether the game ends
+(game_engine_update); then the objects, where one who quit dies */
 static void tick(void)
 {
 	long slot;
@@ -108,8 +115,8 @@ static void tick(void)
 	fake_time++;
 	for (slot = 0; slot < SLOTS; slot++)
 	{
-		if (players[slot].here && scores[slot] >= variant.universal_variant.score_to_win)
-			ended = TRUE;
+		if (players[slot].here)
+			slayer_score_ends_game(slot);
 	}
 	if (ended)
 		return;
