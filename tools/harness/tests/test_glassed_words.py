@@ -1,6 +1,6 @@
 """The words Glassed, Royale and Duel put on the HUD, as their own code draws them (port/linux/game/royale.c,
-royale_gulag.c, royale_hud.c, royale_cinema.c, duel.c): Glassed's gulag is the GULAG everywhere, its drop says to press
-jump once a jump does something, a player out is told when their squad-mate can call them back, and solos are told of
+royale_gulag.c, royale_hud.c, royale_cinema.c, duel.c): Glassed's gulag is the GULAG everywhere, its line promises a
+fight only to those who have one coming, its drop says to press jump once a jump does something, a player out is told when their squad-mate can call them back, and solos are told of
 players, not squads; Royale keeps every word of its own; Duel's say who won and why; and a line too long for a split
 screen's view is drawn smaller, inside it."""
 
@@ -34,6 +34,14 @@ NEGATIVE_CONTROLS = {
                          "0 ? L\"GULAG: WAITING FOR AN OPPONENT\" :"), "gulag",
                         "\"GULAG: WAITING FOR AN OPPONENT\" said 0 times"),
     "gulag-default-unsaid": (("if (alone && royale_glassed())", "if (0)"), "gulag", "YOU GO BACK\" said 0 times"),
+    # a player behind their squadmate, no one else in line, told of a fight; and one behind them who has it, not
+    "gulag-mate-next": (("royale_gulag.queue.fighter[0] == NONE && (place == 0 || opponent == NONE);",
+                         "royale_gulag.queue.fighter[0] == NONE && place == 0;"), "gulag",
+                        "\"GULAG: WAITING FOR AN OPPONENT\" said 0 times"),
+    "gulag-mate-order": (("place == 0 || place == opponent ? L\"NEXT\"", "place < 2 ? L\"NEXT\""), "gulag",
+                         "\"GULAG: YOU FIGHT SOON\" said 0 times"),
+    "gulag-mate-unsaid": (("usnprintf(text, NUMBEROF(text) - 1, L\"YOUR SQUAD-MATE GOES FIRST\");", "text[0] = 0;"), "gulag",
+                          "\"YOUR SQUAD-MATE GOES FIRST\" said 0 times"),
     "gulag-time-up-unsaid": (("\t\tif (royale_glassed())\n\t\t\troyale_gulag_text(2,", "\t\tif (0)\n\t\t\troyale_gulag_text(2,"),
                              "gulag", "SHIELDS WINS\" said 0 times"),
     "report-reclaimer": (("royale_glassed() ? L\"GULAG\" : L\"RECLAIMER\"", "L\"RECLAIMER\""), "report",
