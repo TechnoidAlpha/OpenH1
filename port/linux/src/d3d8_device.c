@@ -116,6 +116,7 @@ the lens flares over its tone map are (halo_motion_view_drawn). */
 static struct
 {
 	float factor;
+	float factor_xy[2];
 	float display[2];
 	BOOL rendering, upscaled;
 	unsigned int reset_mask;
@@ -126,7 +127,7 @@ static struct
 		unsigned long target_number;
 		long corners[4];
 	} history[4];
-} temporal = { 1.0f, { 1.0f, 1.0f }, FALSE, FALSE, 0u };
+} temporal = { 1.0f, { 1.0f, 1.0f }, { 1.0f, 1.0f }, FALSE, FALSE, 0u };
 static long ui_offset;
 #define UI_OFFSET ((long)ui_offset)
 /* display.temporal_aa's technique (port/linux/game/motion_vectors.c: 0
@@ -419,6 +420,12 @@ static float render_scale_configured(void)
 		{
 			setting = value;
 			factor = !(value > 0.0f) || value >= 1.0f ? 1.0f : value < RENDER_SCALE_LEAST ? RENDER_SCALE_LEAST : value;
+			/* Snap the settings menu's 3-digit 2/3 (0.667) and 1/3 (0.333) presets to exact thirds so
+			   3840x2160 and 1920x1080 hit exact 2560x1440 / 1280x720 / 640x360 instead of odd dimensions. */
+			if (factor > 0.666f && factor < 0.668f)
+				factor = 2.0f / 3.0f;
+			else if (factor > 0.332f && factor < 0.334f)
+				factor = 1.0f / 3.0f;
 			if (value > 1.0f || (value > 0.0f && value < RENDER_SCALE_LEAST))
 				platform_log("render scale: %g is outside %g to 1, so %g", value, RENDER_SCALE_LEAST, factor);
 			else
@@ -1582,6 +1589,7 @@ static void screen_mode_choose(long *width, float scale[2])
 	scale[0] = scale[1] = 1.0f;
 	screen_supersampling = screen_supersampling_asked = 1.0f;
 	temporal.factor = 1.0f;
+	temporal.factor_xy[0] = temporal.factor_xy[1] = 1.0f;
 	if (platform_screen_mode(&display_width, &display_height) && display_width > 0 && display_height > 0)
 	{
 		long wanted = (SCREEN_HEIGHT * display_width + display_height / 2) / display_height;
@@ -1625,6 +1633,29 @@ static void screen_mode_choose(long *width, float scale[2])
 				scale[1] *= factor;
 				screen_supersampling = factor;
 			}
+			if (temporal.factor < 1.0f)
+			{
+				float base_w = (float)(*width) * scale[0];
+				float base_h = (float)SCREEN_HEIGHT * scale[1];
+				unsigned long disp_w = (unsigned long)(base_w + 0.5f);
+				unsigned long disp_h = (unsigned long)(base_h + 0.5f);
+				unsigned long ren_w = (unsigned long)(base_w * temporal.factor * 0.5f + 0.5f) * 2ul;
+				unsigned long ren_h = (unsigned long)(base_h * temporal.factor * 0.5f + 0.5f) * 2ul;
+
+				if (ren_w < 2ul)
+					ren_w = 2ul;
+				if (disp_w >= 2ul && ren_w > (disp_w & ~1ul))
+					ren_w = disp_w & ~1ul;
+				if (ren_h < 2ul)
+					ren_h = 2ul;
+				if (disp_h >= 2ul && ren_h > (disp_h & ~1ul))
+					ren_h = disp_h & ~1ul;
+				if (base_w > 0.0f && base_h > 0.0f)
+				{
+					temporal.factor_xy[0] = (float)ren_w / base_w;
+					temporal.factor_xy[1] = (float)ren_h / base_h;
+				}
+			}
 		}
 	}
 }
@@ -1648,7 +1679,7 @@ static void screen_mode_log(long width, const float scale[2])
 			SCREEN_HEIGHT * scale[1]);
 	if (temporal.factor < 1.0f)
 		platform_log("screen: the 3D view drawn at %.0fx%.0f, render scale %.3g (the HUD and menus at the display's)",
-			width * scale[0] * temporal.factor, SCREEN_HEIGHT * scale[1] * temporal.factor, temporal.factor);
+			width * scale[0] * temporal.factor_xy[0], SCREEN_HEIGHT * scale[1] * temporal.factor_xy[1], temporal.factor);
 }
 
 long halo_screen_width(void)
@@ -3832,6 +3863,10 @@ long halo_screen_commit(void)
 	float scale[2];
 	/* (display.temporal_aa "fsr": the 3D view's scale as last chosen) */
 	float temporal_factor = temporal.factor;
+	float temporal_xy[2];
+
+	temporal_xy[0] = temporal.factor_xy[0];
+	temporal_xy[1] = temporal.factor_xy[1];
 
 	/* (display.battery_saver first: on, it reads the settings below at
 	cheaper values) */
@@ -3893,10 +3928,12 @@ long halo_screen_commit(void)
 	it) */
 	temporal_scale_display();
 	screen_mode_choose(&width, scale);
-	if (temporal.factor != temporal_factor || width != screen_width || scale[0] != screen_scale[0] ||
+	if (temporal.factor != temporal_factor || temporal.factor_xy[0] != temporal_xy[0] ||
+		temporal.factor_xy[1] != temporal_xy[1] || width != screen_width || scale[0] != screen_scale[0] ||
 		scale[1] != screen_scale[1])
 		temporal.reset_mask = 0xFu;
-	if (temporal.factor != temporal_factor && width == screen_width && scale[0] == screen_scale[0] &&
+	if ((temporal.factor != temporal_factor || temporal.factor_xy[0] != temporal_xy[0] ||
+			temporal.factor_xy[1] != temporal_xy[1]) && width == screen_width && scale[0] == screen_scale[0] &&
 		scale[1] == screen_scale[1])
 		render_targets_evict();
 	if (width != screen_width || scale[0] != screen_scale[0] || scale[1] != screen_scale[1])
@@ -4867,8 +4904,8 @@ static BOOL render_target_stale(const struct render_target_entry *entry)
 			return TRUE;
 		/* (display.temporal_aa "fsr": the 3D view's scale is found too) */
 		return ((entry->target.scale[0] != screen_scale[0] || entry->target.scale[1] != screen_scale[1]) &&
-				(temporal.factor >= 1.0f || entry->target.scale[0] != screen_scale[0] * temporal.factor ||
-				entry->target.scale[1] != screen_scale[1] * temporal.factor)) ||
+				(temporal.factor >= 1.0f || entry->target.scale[0] != screen_scale[0] * temporal.factor_xy[0] ||
+				entry->target.scale[1] != screen_scale[1] * temporal.factor_xy[1])) ||
 			(!entry->view && entry->target.height == SCREEN_HEIGHT &&
 				entry->target.width != (unsigned long)halo_screen_width()) ||
 			(render_target_screen_colour(entry) && entry->target.format != hdr_back_buffer_format());
@@ -10684,8 +10721,8 @@ static void temporal_scale_render(void)
 		return;
 	temporal.display[0] = screen_scale[0];
 	temporal.display[1] = screen_scale[1];
-	screen_scale[0] *= temporal.factor;
-	screen_scale[1] *= temporal.factor;
+	screen_scale[0] *= temporal.factor_xy[0];
+	screen_scale[1] *= temporal.factor_xy[1];
 	temporal.rendering = TRUE;
 }
 
