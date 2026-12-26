@@ -166,7 +166,7 @@ int pt_wf_use_half_res_buf(const struct xgpu_vulkan_lt2_frame *frame, int rr)
 	rect_h = (uint32_t)(frame->rectangle[3] - frame->rectangle[1]);
 	if (!rect_w || !rect_h)
 		return 0;
-	spp = lt2_pt.samples ? (uint32_t)lt2_pt.samples : (lt2_pt.restir_spec_on ? 2u : 3u);
+	spp = lt2_pt.samples ? (uint32_t)lt2_pt.samples : 2u;
 	stripe_h = lt2_core_wf_stripe_height(rect_w, rect_h, spp, lt2_pt.ray_sort_on,
 		lt2_pt.wf_stripe_explicit ? lt2_pt.wf_stripe_rows : 0u, lt2_state.max_storage_buffer_range, lt2_state.local_vram);
 	return stripe_h >= rect_h;
@@ -217,10 +217,9 @@ int pt_wf_ensure_images(struct xgpu_vulkan_lt2_frame *frame, int rr,
 	int fuse_rr = 0, use_gi = 0, use_spec = 0, k;
 
 	xgpu_vulkan_capabilities(&caps);
-	/* Native 4K DLSS-RR decoupled Checker DI: auto-enabled at >= 4M px when adaptive_rate != 0
-	 * (strict 1.00-spp reference via HALO_PT_ADAPTIVE_RATE=0 or HALO_PT_RR_CHECKER_DI=0 keeps
-	 * full-res DI). Bounce SER stays full-resolution for 100% sharp specular, 1P weapons, moving
-	 * objects, foliage, edges, and disocclusions, while static diffuse GI runs adaptive 0.25 spp. */
+	/* Native 4K (>= 4M px) decoupled Checker DI (DLSS-RR and ReBLUR compose_rr): auto-enabled
+	 * when adaptive_rate != 0 and pt.samples == 0 (strict 1.00-spp reference via
+	 * HALO_PT_ADAPTIVE_RATE=0 or HALO_PT_RR_CHECKER_DI=0 keeps full-res DI). */
 	{
 		int adaptive_cfg = pt_config_get()->adaptive_rate;
 		int native_4k_auto_chk = (uint64_t)frame->width * (uint64_t)frame->height >= 4000000ull &&
@@ -231,7 +230,7 @@ int pt_wf_ensure_images(struct xgpu_vulkan_lt2_frame *frame, int rr,
 			!lt2_photo_mode.active && !lt2_pt.reference && frame->scale == 1 && !lt2_pt.probe_xy &&
 			xgpu_vulkan_lt2_pt_native_gbuffer() &&
 			(lt2_pt.rr_checker_di_on > 0 ||
-			 (lt2_pt.rr_checker_di_on < 0 && (!caps.pt_recommended || (rr && native_4k_auto_chk))));
+			 (lt2_pt.rr_checker_di_on < 0 && (!caps.pt_recommended || native_4k_auto_chk)));
 	}
 	checker_di = (half_res || rr_checker_di) && lt2_pt.checker_di_on;
 	quad_di = half_res && checker_di && !lt2_photo_mode.active && xgpu_vulkan_lt2_pt_native_gbuffer() &&
@@ -261,7 +260,8 @@ int pt_wf_ensure_images(struct xgpu_vulkan_lt2_frame *frame, int rr,
 	want_spec = lt2_pt.restir_spec_on && (!rr || lt2_pt.restir_spec_explicit || lt2_pt.restir_pt_explicit);
 	rect_w = frame->rectangle[2] > frame->rectangle[0] ? (uint32_t)(frame->rectangle[2] - frame->rectangle[0]) : 0u;
 	rect_h = frame->rectangle[3] > frame->rectangle[1] ? (uint32_t)(frame->rectangle[3] - frame->rectangle[1]) : 0u;
-	spp_est = lt2_pt.samples ? (uint32_t)lt2_pt.samples : ((rr || want_spec) ? 2u : 3u);
+	spp_est = lt2_pt.samples ? (uint32_t)lt2_pt.samples :
+		((rr || want_spec || (!lt2_photo_mode.active && !lt2_pt.reference)) ? 2u : 3u);
 	stripe_h_est = (rect_w && rect_h) ? lt2_core_wf_stripe_height(rect_w, rect_h, spp_est, lt2_pt.ray_sort_on,
 		lt2_pt.wf_stripe_explicit ? lt2_pt.wf_stripe_rows : 0u, lt2_state.max_storage_buffer_range, lt2_state.local_vram) : 0u;
 	stripe_full = rect_h > 0u && stripe_h_est >= rect_h;

@@ -1737,7 +1737,7 @@ void main()
                         bool b2_cached = false;
 
                         bool try_sharc2 = (is_bsp2 || is_still2) && !b2_delta &&
-                            (!b2_glossy || b2_cone.y >= 0.06) &&
+                            (!b2_glossy || b2_cone.y >= 0.015) &&
                             (own.seed.w & WF_FLAG_SHARC) != 0u && attrs2 != 0u;
 
                         if ((is_bsp2 || try_sharc2) && attrs2 != 0u)
@@ -1792,7 +1792,7 @@ void main()
                                                     float hit2_rough = (m2_flags & LT2_PBR_FLAG_HAS_CURATED_ROUGH) != 0u
                                                         ? unpackHalf2x16(LT2_PBR_WORD(m2, 11u)).x
                                                         : unpackHalf2x16(LT2_PBR_WORD(m2, 8u)).y;
-                                                    b2_sharc_ok = hit2_rough >= 0.30;
+                                                    b2_sharc_ok = hit2_rough >= 0.22;
                                                 }
                                             }
                                         }

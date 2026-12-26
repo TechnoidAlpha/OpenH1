@@ -551,10 +551,13 @@ void sec_shade_vertex_b1_spec(PtVertex v, vec3 emission_if_delta, vec3 primary_w
     float spec_thru_peak = max(spec_thru_est.r, max(spec_thru_est.g, spec_thru_est.b));
     // Smooth glossy (<0.22) and crisp brushed conductors (f0 >= 0.30, <0.30 on specular paths,
     // tightly throughput-gated >= 0.045) hand off cleanly to coherent Hardware SER Phase 2 (Role 2
-    // Terminal Bounce-2); rougher ceilings (>0.30) and matte walls pay 0 extra Bounce-2 rays.
+    // Terminal Bounce-2), gated by combined GGX variance (eff_a2 = ray_cone_y + r^2) so rough
+    // bounce-1 rays hitting satin walls resolve cleanly via SHaRC instead of spawning noisy
+    // blurred bounce-2 rays. Mirrors, visors, chrome, and polished floors stay 100% crisp.
+    float eff_a2 = ray_cone_y + v.roughness * v.roughness;
     bool smooth_spec_b2 = spec_mb_on && glossy_surface &&
-        ((v.roughness < 0.22 && fresnel_peak >= 0.04 && spec_thru_peak >= 0.022) ||
-         (specular_path && f0_peak >= 0.30 && v.roughness < 0.30 && spec_thru_peak >= 0.045));
+        ((v.roughness < 0.22 && (!specular_path || eff_a2 < 0.09) && fresnel_peak >= 0.04 && spec_thru_peak >= 0.022) ||
+         (specular_path && f0_peak >= 0.30 && v.roughness < 0.30 && ray_cone_y < 0.05 && eff_a2 < 0.11 && spec_thru_peak >= 0.045));
 
     bool is_glossy_conductor = (f0_peak >= 0.20 && v.roughness < 0.22) ||
         (f0_peak >= 0.30 && v.roughness < 0.30);
@@ -583,7 +586,8 @@ void sec_shade_vertex_b1_spec(PtVertex v, vec3 emission_if_delta, vec3 primary_w
     bool want_ser_b2 = want_spec_ser_b2 || (full_ser_b2_on && (spec_e + diff_e) >= 0.005);
     float b2_peak = 0.0;
 
-    if (!full_ser_b2_on && (want_spec_ser_b2 || !sharc_eligible) && b2_can_sharc && !v.foliage && diff_e >= 0.008 &&
+    if (!full_ser_b2_on && (want_spec_ser_b2 || !sharc_eligible) && b2_can_sharc && !v.foliage &&
+        (diff_e >= 0.008 || (!want_ser_b2 && spec_e >= 0.04)) &&
         (own.seed.w & WF_FLAG_SHARC) != 0u && hit_t >= 0.06)
     {
         vec3 qp_d = sharc_jitter_pos(v.p, v.face, pass.camera[0].xyz, wf_random_pair(h));

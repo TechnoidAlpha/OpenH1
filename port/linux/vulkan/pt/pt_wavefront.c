@@ -784,11 +784,12 @@ int pt_wf_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_t groups[3], i
 	if (use_restir_spec)
 		spec_history = lt2_pt.spec_valid && frame_history;
 
-	/* Playable auto-SPP with DLSS-RR or ReSTIR Spec emits at most 1 ray/px on world
-	   surfaces (2 on mirror-smooth or first-person weapon pixels), so a 2-spp queue
-	   fits 3840x2160 (16.59M rays) inside the 24-bit pixel-map offset as a single
-	   unstriped pass with fused resolve. Explicit pt.samples keeps its exact count. */
-	spp = lt2_pt.samples ? (uint32_t)lt2_pt.samples : ((rr || use_restir_spec) ? 2u : 3u);
+	/* Playable auto-SPP emits at most 1 ray/px on world surfaces (2 on glossy/mirror or
+	   first-person weapon pixels), so a 2-spp queue fits 3840x2160 (16.59M rays) inside
+	   the 24-bit pixel-map offset as a single unstriped pass with fused resolve. Explicit
+	   pt.samples and photo/reference mode keep their exact count. */
+	spp = lt2_pt.samples ? (uint32_t)lt2_pt.samples :
+		((rr || use_restir_spec || (!lt2_photo_mode.active && !lt2_pt.reference)) ? 2u : 3u);
 	stripe_h = lt2_core_wf_stripe_height(rect_w, rect_h, spp, lt2_pt.ray_sort_on,
 		lt2_pt.wf_stripe_explicit ? lt2_pt.wf_stripe_rows : 0u, lt2_state.max_storage_buffer_range, lt2_state.local_vram);
 	if (!stripe_h)

@@ -17,19 +17,12 @@
 #include "lt2_pt_sharc.glsl"
 #define WF_NEED_RAY_OPS
 #include "lt2_pt_wf_common.glsl"
-#define WF_QUEUE_BUCKETS (WF_BSP_MAT_BUCKETS + WF_MODEL_MAT_BUCKETS)
-#include "lt2_pt_wf_budget.glsl"
 #define LT2_EFFECTS_NO_PROBES
 #include "lt2_effects.glsl"
 #define PBR_EVAL_HEADER_ONLY
 #include "pt_eval_pbr.glsl"
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
-
-// Bucket hits by material within each workgroup before appending to the
-// shared queue. Similar hits tend to use the same texture descriptors.
-shared uint s_bsp_base[WF_BSP_MAT_BUCKETS];
-shared uint s_model_base[WF_MODEL_MAT_BUCKETS];
 
 // Minimal helpers needed by lt2_glow_draw.glsl (avoids pulling material.glsl).
 #define EVAL_CLASS_ENVIRONMENT 1u
@@ -212,10 +205,6 @@ bool wf_sharc_bounce(vec3 p, vec3 jittered, vec3 face, bool refresh, bool diffus
 void main()
 {
     uint lane = gl_LocalInvocationIndex;
-    if (lane < WF_QUEUE_BUCKETS)
-        s_bucket_count[lane] = 0u;
-    barrier();
-
     uint total_rays = min(lt2_buffers[WF_BUF_COUNTS].words[3], own.wf.z);
     uint task = (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * 64u + lane;
     bool active_ray = task < total_rays;
@@ -235,7 +224,6 @@ void main()
     {
         ray_idx = ((own.seed.w & WF_FLAG_RAY_SORT) != 0u) ? lt2_buffers[WF_BUF_RAY_ORDER].words[task] : task;
         float nearest_glass = uintBitsToFloat(0x7f800000u);
-        mat4x3 h_to_world = mat4x3(1.0);
         vec3 origin, dir, weight;
         vec2 cone;
         uint packed_flags, seed_h;
@@ -251,9 +239,14 @@ void main()
         wf_ray_mask = wf_path_mask_fp((packed_flags & WF_RAY_FLAG_FIRST_PERSON) != 0u);
 
         bool hit = false;
-#ifdef LT_POS_FETCH
-        vec3 h_tri[3] = vec3[3](vec3(0.0), vec3(0.0), vec3(0.0));
-#endif
+        bool is_bsp = false;
+        bool is_still_scenery = false;
+        bool bsp_backface = false;
+        vec3 hit_face = -dir;
+        uint mesh = 0u;
+        uint record = 0u;
+        uint attributes = 0u;
+        uint prim = 0u;
         {
             rayQueryEXT q;
             LT2_RAY_WALK(q, rayQueryInitializeEXT(q, scene, 0u, wf_ray_mask, origin, 0.0, dir, LT2_BAKE_REACH))
@@ -275,10 +268,47 @@ void main()
                 h_custom = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, true));
                 h_geom = uint(rayQueryGetIntersectionGeometryIndexEXT(q, true));
                 h_bary = rayQueryGetIntersectionBarycentricsEXT(q, true);
-                h_to_world = rayQueryGetIntersectionObjectToWorldEXT(q, true);
-#ifdef LT_POS_FETCH
-                rayQueryGetIntersectionTriangleVertexPositionsEXT(q, true, h_tri);
-#endif
+
+                mesh = h_sbt & (HIT_MESHES - 1u);
+                is_bsp = (mesh == table.words[LT2_BAKE_HEADER + 1u]) && (h_custom == 0u);
+                if (!is_bsp)
+                {
+                    uint inst_at = pass.scene_at.x + SCENE_INSTANCE_OFFSET + pass.scene_at.y * SCENE_INSTANCE_COPY +
+                        min(h_instance, SCENE_INSTANCES_MOST - 1u) * SCENE_INSTANCE_WORDS;
+                    is_still_scenery =
+                        (table.words[inst_at + SCENE_INSTANCE_FLAGS] & (SCENE_INSTANCE_STILL_BIT | SCENE_INSTANCE_SHARC_BIT)) != 0u &&
+                        table.words[inst_at + SCENE_INSTANCE_SKINNED] == 0u;
+                }
+                record = mesh << 2;
+                attributes = table.words[record + 1u];
+                if (attributes != 0u)
+                {
+                    prim = h_primitive + (h_geom == 1u ? table.words[record + 3u] : 0u);
+                    if (is_bsp)
+                        h_bsp_prim = prim;
+                    // Resolve 1-word precomputed oct16 face normal while rayQueryEXT is still
+                    // live so ObjectToWorld (12 VGPRs) dies immediately before glass/glow/SHaRC.
+                    if (is_bsp || is_still_scenery)
+                    {
+                        uint triangles = (attributes - table.words[record]) / 3u;
+                        uint materials = table.words[record + 2u];
+                        uint face_at = materials + (triangles + 1u) / 2u + ((materials - attributes) >> 1u);
+                        hit_face = lt2_unfold(unpackSnorm2x16(table.words[face_at + prim]));
+                        if (is_bsp)
+                        {
+                            if (dot(hit_face, dir) > 0.0)
+                                bsp_backface = true;
+                        }
+                        else
+                        {
+                            hit_face = mat3(rayQueryGetIntersectionObjectToWorldEXT(q, true)) * hit_face;
+                            float f2 = dot(hit_face, hit_face);
+                            hit_face = f2 > 0.0 ? hit_face * inversesqrt(f2) : -dir;
+                            if (dot(hit_face, dir) > 0.0)
+                                hit_face = -hit_face;
+                        }
+                    }
+                }
             }
         }
 
@@ -340,25 +370,11 @@ void main()
         }
         else
         {
-            uint mesh = h_sbt & (HIT_MESHES - 1u);
-            bool is_identity =
-                all(equal(h_to_world[0], vec3(1.0, 0.0, 0.0))) &&
-                all(equal(h_to_world[1], vec3(0.0, 1.0, 0.0))) &&
-                all(equal(h_to_world[2], vec3(0.0, 0.0, 1.0))) &&
-                all(equal(h_to_world[3], vec3(0.0, 0.0, 0.0)));
-            bool is_bsp = mesh == table.words[LT2_BAKE_HEADER + 1u] && is_identity && h_custom == 0u;
-
             // Secondary-hit SHaRC query: diffuse and very-rough (cone footprint >= SHaRC cell size)
             // hits on static BSP and static STILL scenery (trees, rocks, boulders, ferns) check the
             // world-space cache with stochastic tangent-plane jitter. Glossy reflections
             // (<0.50) and dynamic models (characters, vehicles, doors, weapons) always shade live.
-            uint inst_at = pass.scene_at.x + SCENE_INSTANCE_OFFSET + pass.scene_at.y * SCENE_INSTANCE_COPY +
-                min(h_instance, SCENE_INSTANCES_MOST - 1u) * SCENE_INSTANCE_WORDS;
-            bool is_still_scenery = !is_bsp &&
-                (table.words[inst_at + SCENE_INSTANCE_FLAGS] & (SCENE_INSTANCE_STILL_BIT | SCENE_INSTANCE_SHARC_BIT)) != 0u &&
-                table.words[inst_at + SCENE_INSTANCE_SKINNED] == 0u;
             bool cached_hit = false;
-            bool bsp_backface = false;
             bool sharc_eligible = (is_bsp || is_still_scenery) && (!specular_path || (!delta && cone.y >= 0.25));
             uint refresh_phase = pcg4d(uvec4(ray_idx >> 5u, own.seed.x, 0x52454652u, 0x43414348u)).x;
             bool refresh = !specular_path && (refresh_phase & (integrated ? 63u : 31u)) == 0u;
@@ -368,66 +384,10 @@ void main()
                 cone.y >= 0.10 && (own.seed.w & WF_FLAG_SHARC) != 0u;
             bool need_spec_pre = spec_capture && (is_bsp || is_still_scenery) &&
                 cone.y >= 0.09 && cone.y < 0.25 && (own.seed.w & WF_FLAG_SHARC) != 0u;
-            uint record = mesh << 2;
-            uint attributes = table.words[record + 1u];
             uint mat_id = 0u;
             bool have_mat_id = false;
-            if ((is_bsp || try_sharc || try_glossy_sharc || need_spec_pre) && attributes != 0u)
+            if ((try_sharc || try_glossy_sharc || need_spec_pre) && attributes != 0u)
             {
-                uint prim = h_primitive + (h_geom == 1u ? table.words[record + 3u] : 0u);
-                if (is_bsp)
-                    h_bsp_prim = prim;
-#ifdef LT_POS_FETCH
-                // Hardware BVH position fetch vertices were extracted before releasing rayQueryEXT q.
-                vec3 p0 = h_tri[0];
-                vec3 p1 = h_tri[1];
-                vec3 p2 = h_tri[2];
-                if (!is_bsp)
-                {
-                    p0 = h_to_world * vec4(p0, 1.0);
-                    p1 = h_to_world * vec4(p1, 1.0);
-                    p2 = h_to_world * vec4(p2, 1.0);
-                }
-                vec3 hit_face = cross(p1 - p0, p2 - p0);
-                float f2 = dot(hit_face, hit_face);
-                if (is_bsp)
-                {
-                    uint i0 = table.words[table.words[record] + prim * 3u];
-                    vec3 n0 = lt2_unfold(unpackSnorm2x16(table.words[attributes + i0 * 6u + 2u]));
-                    hit_face = f2 > 0.0 ? hit_face * inversesqrt(f2) : n0;
-                    if (dot(hit_face, n0) < 0.0)
-                        hit_face = -hit_face;
-                    if (dot(hit_face, dir) > 0.0)
-                        bsp_backface = true;
-                }
-                else
-                {
-                    hit_face = f2 > 0.0 ? hit_face * inversesqrt(f2) : -dir;
-                    if (dot(hit_face, dir) > 0.0)
-                        hit_face = -hit_face;
-                }
-#else
-                // Wave 63D: Precomputed oct16 face normal per triangle at
-                // materials + (triangles + 1)/2 + vertex_count*3 replaces 13 scattered
-                // LPDDR5X SSBO loads (3 indices + 9 pos floats + n0) with 1 single load on RADV.
-                uint triangles = (attributes - table.words[record]) / 3u;
-                uint materials = table.words[record + 2u];
-                uint face_at = materials + (triangles + 1u) / 2u + ((materials - attributes) >> 1u);
-                vec3 hit_face = lt2_unfold(unpackSnorm2x16(table.words[face_at + prim]));
-                if (is_bsp)
-                {
-                    if (dot(hit_face, dir) > 0.0)
-                        bsp_backface = true;
-                }
-                else
-                {
-                    hit_face = mat3(h_to_world) * hit_face;
-                    float f2 = dot(hit_face, hit_face);
-                    hit_face = f2 > 0.0 ? hit_face * inversesqrt(f2) : -dir;
-                    if (dot(hit_face, dir) > 0.0)
-                        hit_face = -hit_face;
-                }
-#endif
                 if (!bsp_backface && try_sharc)
                 {
                     vec3 hit_p = origin + dir * hit_t;
@@ -547,52 +507,62 @@ void main()
         lt2_buffers[WF_BUF_COUNTS].words[curr_vis] = 1u;
     }
 
-    // The two queues share a single classification. Each hit belongs to
-    // exactly one of the eight structure or four model material buckets.
-    uint bucket = push_model ? WF_BSP_MAT_BUCKETS + model_bucket : bsp_bucket;
-    uint local_off = wf_queue_offset(bucket, uint(push_bsp || push_model));
+    // Zero-LDS, zero-barrier per-subgroup material-bucketed compaction:
+    // keeps shader LDS at 0 B so RADV's 8 KB rayQuery stack fits 8 waves/SIMD (not 7),
+    // and lets each Wave32 retire immediately without stalling on sibling waves.
+    uint bsp_off = 0u, bsp_total = 0u;
+    if (any(notEqual(subgroupBallot(push_bsp), uvec4(0u))))
+    {
+        for (uint b = 0u; b < WF_BSP_MAT_BUCKETS; ++b)
+        {
+            uvec4 bm = subgroupBallot(push_bsp && bsp_bucket == b);
+            if (push_bsp && bsp_bucket == b)
+                bsp_off = bsp_total + subgroupBallotExclusiveBitCount(bm);
+            bsp_total += subgroupBallotBitCount(bm);
+        }
+    }
+    uint sg_bsp_base = 0u;
+    if (bsp_total > 0u)
+    {
+        if (subgroupElect())
+        {
+            sg_bsp_base = atomicAdd(lt2_buffers[WF_BUF_COUNTS].words[7], bsp_total);
+            wf_indirect_update(4u, sg_bsp_base, min(sg_bsp_base + bsp_total, own.wf.z));
+        }
+        sg_bsp_base = subgroupBroadcastFirst(sg_bsp_base);
+    }
 
-    if (lane == 0u)
+    uint mod_off = 0u, mod_total = 0u;
+    if (any(notEqual(subgroupBallot(push_model), uvec4(0u))))
     {
-        uint bsp_total = 0u;
-        for (uint b = 0u; b < WF_BSP_MAT_BUCKETS; ++b)
-            bsp_total += s_bucket_count[b];
-        uint wg_bsp_base = bsp_total > 0u ? atomicAdd(lt2_buffers[WF_BUF_COUNTS].words[7], bsp_total) : 0u;
-        if (bsp_total > 0u)
-            wf_indirect_update(4u, wg_bsp_base, min(wg_bsp_base + bsp_total, own.wf.z));
-        uint run = wg_bsp_base;
-        for (uint b = 0u; b < WF_BSP_MAT_BUCKETS; ++b)
-        {
-            s_bsp_base[b] = run;
-            run += s_bucket_count[b];
-        }
-    }
-    else if (lane == 1u)
-    {
-        uint model_total = 0u;
-        for (uint b = 0u; b < WF_MODEL_MAT_BUCKETS; ++b)
-            model_total += s_bucket_count[WF_BSP_MAT_BUCKETS + b];
-        uint wg_model_base = model_total > 0u ? atomicAdd(lt2_buffers[WF_BUF_COUNTS].words[11], model_total) : 0u;
-        if (model_total > 0u)
-            wf_indirect_update(8u, wg_model_base, min(wg_model_base + model_total, own.wf.z));
-        uint run = wg_model_base;
         for (uint b = 0u; b < WF_MODEL_MAT_BUCKETS; ++b)
         {
-            s_model_base[b] = run;
-            run += s_bucket_count[WF_BSP_MAT_BUCKETS + b];
+            uvec4 mm = subgroupBallot(push_model && model_bucket == b);
+            if (push_model && model_bucket == b)
+                mod_off = mod_total + subgroupBallotExclusiveBitCount(mm);
+            mod_total += subgroupBallotBitCount(mm);
         }
     }
-    barrier();
+    uint sg_mod_base = 0u;
+    if (mod_total > 0u)
+    {
+        if (subgroupElect())
+        {
+            sg_mod_base = atomicAdd(lt2_buffers[WF_BUF_COUNTS].words[11], mod_total);
+            wf_indirect_update(8u, sg_mod_base, min(sg_mod_base + mod_total, own.wf.z));
+        }
+        sg_mod_base = subgroupBroadcastFirst(sg_mod_base);
+    }
 
     if (push_bsp)
     {
-        uint dst = s_bsp_base[bsp_bucket] + local_off;
+        uint dst = sg_bsp_base + bsp_off;
         if (dst < own.wf.z)
             wf_hit_bsp_write(dst, ray_idx, hit_t, h_bsp_prim, h_bary, h_through, h_instance);
     }
     else if (push_model)
     {
-        uint dst = s_model_base[model_bucket] + local_off;
+        uint dst = sg_mod_base + mod_off;
         if (dst < own.wf.z)
             wf_hit_model_write(dst, ray_idx, hit_t, h_primitive, h_instance, h_sbt, h_custom, h_geom, h_bary, h_through);
     }

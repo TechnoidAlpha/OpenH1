@@ -1057,6 +1057,7 @@ bool di_decode_and_temporal(ivec2 pixel, uvec2 swz_wg, bool in_bounds,
             bool fast_arvo = playable && prev_M_hint >= 8u;
             uint regir_stride = use_regir_cell ? max(WF_REGIR_SLOTS / uint(draws), 1u) : 1u;
             uint regir_start = use_regir_cell ? (uint(u0_bvh * float(regir_stride)) & (regir_stride - 1u)) : 0u;
+            [[dont_unroll]]
             for (int m = 0; m < draws; ++m)
             {
                 uint k;
@@ -1241,81 +1242,112 @@ bool di_decode_and_temporal(ivec2 pixel, uvec2 swz_wg, bool in_bounds,
         float fMtot = fM0 + fM1;
 
         float w0 = 0.0;
-        if (W_curr > 0.0 && chosen_cls != WF_DI_CLASS_NONE && chosen_target > 0.0)
-        {
-            float p1_of_0 = 0.0;
-            if (same_pose_di)
-            {
-                p1_of_0 = chosen_target;
-            }
-            else if (chosen_cls == WF_DI_CLASS_STATIC)
-            {
-                if (!have_prev_ray)
-                {
-                    prev_ray = wf_prev_pixel_ray(prev, v.owner);
-                    prev_p_est = pass.previous[0].xyz + prev_ray * prev_z_di;
-                    have_prev_ray = true;
-                }
-                PtVertex vp = v;
-                vp.p = prev_p_est;
-                vp.v = prev_same_pose_px ? v.v : -prev_ray;
-                uint curr_f8 = curr_gkey31 & 0xFFFFu;
-                vec3 pface = (prev_same_pose_px && (prev_guide.y & 0xFFFFu) == curr_f8)
-                    ? v.face : lt2_unfold(unpackSnorm4x8(prev_guide.y).xy);
-                float pfv = dot(pface, vp.v);
-                if (pfv < 0.0)
-                    pface = wf_surf_two_sided(surf) ? -pface : normalize(pface + vp.v * (0.02 - pfv));
-                vec3 pn = (dot(v.face, pface) > 0.98 && dot(v.n, pface) > 0.0) ? v.n : pface;
-                float pnv = dot(pn, vp.v);
-                if (pnv <= 0.0)
-                    pn = normalize(pn + vp.v * (0.02 - pnv));
-                if (dot(pn, pface) <= 0.0)
-                    pn = pface;
-                vp.face = pface;
-                vp.n = pn;
-                vp.roughness = wf_guide_roughness(prev_guide.y);
-                float unused_b0;
-                di_stage1a_eval_static_target(vp, di_brdf_ctx_init(vp), chosen_payload, count,
-                    unpackUnorm2x16(chosen_u_pack), hot_ok, p1_of_0, unused_b0);
-            }
-            float denom0 = fM0 * chosen_target + fM1 * p1_of_0;
-            float pair0 = denom0 > 0.0 ? (fM0 * chosen_target / denom0) : 1.0;
-            float m0 = (fM0 + fM1 * pair0) / fMtot;
-            w0 = m0 * chosen_target * W_curr;
-        }
-
         float w1 = 0.0;
         float prev_target_curr = 0.0;
-        if (prev_cls == WF_DI_CLASS_STATIC && prev_W > 0.0 && !isinf(prev_W) && !isnan(prev_W))
+        bool need_w0 = W_curr > 0.0 && chosen_cls != WF_DI_CLASS_NONE && chosen_target > 0.0;
+        bool need_w1 = prev_cls == WF_DI_CLASS_STATIC && prev_W > 0.0 && !isinf(prev_W) && !isnan(prev_W);
+        float p1_self = need_w1 ? wf_di_rg32_target(prev_res) : 0.0;
+
+        // Single [[dont_unroll]] 2-phase temporal MIS loop shares ONE lexical
+        // di_stage1a_eval_static_target() call site across p1_of_0 and prev_t (100% bit-exact).
+        [[dont_unroll]]
+        for (int tphase = 0; tphase < 2; ++tphase)
         {
-            float p1_self = wf_di_rg32_target(prev_res);
-            if (same_pose_di && playable && p1_self > 0.0)
+            if (tphase == 0)
             {
-                prev_target_curr = p1_self;
-                prev_W = min(prev_W, 16.0 / max(p1_self, 1.0e-6));
-                float r1 = fM1 / fMtot;
-                w1 = (r1 * r1) * p1_self * prev_W;
+                if (!need_w0)
+                    continue;
+                if (same_pose_di)
+                {
+                    float denom0 = fM0 * chosen_target + fM1 * chosen_target;
+                    float pair0 = denom0 > 0.0 ? (fM0 * chosen_target / denom0) : 1.0;
+                    w0 = ((fM0 + fM1 * pair0) / fMtot) * chosen_target * W_curr;
+                    continue;
+                }
             }
             else
             {
-                bool prev_dup_curr = chosen_cls == WF_DI_CLASS_STATIC &&
-                    prev_payload == chosen_payload && prev_u_pack == chosen_u_pack && chosen_target > 0.0;
-                float prev_t = chosen_target;
-                float prev_b = chosen_bound;
-                bool ok_prev_eval = prev_dup_curr ||
-                    di_stage1a_eval_static_target(v, di_brdf_ctx_init(v), prev_payload, count,
-                        unpackUnorm2x16(prev_u_pack), hot_ok, prev_t, prev_b);
-                if (ok_prev_eval)
+                if (!need_w1)
+                    continue;
+                if (same_pose_di && playable && p1_self > 0.0)
                 {
-                    prev_target_curr = prev_t;
-                    float pcap = playable
-                        ? min(4.0 * prev_b, 16.0)
-                        : min(24.0 * prev_b, 48.0);
-                    prev_W = min(prev_W, pcap / max(prev_t, 1.0e-6));
-                    float denom1 = fM0 * prev_t + fM1 * p1_self;
-                    float m1 = denom1 > 0.0 ? ((fM1 / fMtot) * (fM1 * p1_self / denom1)) : 0.0;
-                    w1 = m1 * prev_t * prev_W;
+                    prev_target_curr = p1_self;
+                    prev_W = min(prev_W, 16.0 / max(p1_self, 1.0e-6));
+                    float r1 = fM1 / fMtot;
+                    w1 = (r1 * r1) * p1_self * prev_W;
+                    continue;
                 }
+            }
+
+            bool run_teval = false;
+            bool dup_hit = false;
+            PtVertex ve = v;
+            uint ev_payload = chosen_payload;
+            uint ev_u_pack = chosen_u_pack;
+
+            if (tphase == 0)
+            {
+                if (chosen_cls == WF_DI_CLASS_STATIC)
+                {
+                    if (!have_prev_ray)
+                    {
+                        prev_ray = wf_prev_pixel_ray(prev, v.owner);
+                        prev_p_est = pass.previous[0].xyz + prev_ray * prev_z_di;
+                        have_prev_ray = true;
+                    }
+                    ve.p = prev_p_est;
+                    ve.v = prev_same_pose_px ? v.v : -prev_ray;
+                    uint curr_f8 = curr_gkey31 & 0xFFFFu;
+                    vec3 pface = (prev_same_pose_px && (prev_guide.y & 0xFFFFu) == curr_f8)
+                        ? v.face : lt2_unfold(unpackSnorm4x8(prev_guide.y).xy);
+                    float pfv = dot(pface, ve.v);
+                    if (pfv < 0.0)
+                        pface = wf_surf_two_sided(surf) ? -pface : normalize(pface + ve.v * (0.02 - pfv));
+                    vec3 pn = (dot(v.face, pface) > 0.98 && dot(v.n, pface) > 0.0) ? v.n : pface;
+                    float pnv = dot(pn, ve.v);
+                    if (pnv <= 0.0)
+                        pn = normalize(pn + ve.v * (0.02 - pnv));
+                    if (dot(pn, pface) <= 0.0)
+                        pn = pface;
+                    ve.face = pface;
+                    ve.n = pn;
+                    ve.roughness = wf_guide_roughness(prev_guide.y);
+                    run_teval = true;
+                }
+            }
+            else
+            {
+                dup_hit = chosen_cls == WF_DI_CLASS_STATIC &&
+                    prev_payload == chosen_payload && prev_u_pack == chosen_u_pack && chosen_target > 0.0;
+                ev_payload = prev_payload;
+                ev_u_pack = prev_u_pack;
+                run_teval = !dup_hit;
+            }
+
+            float ev_t = dup_hit ? chosen_target : 0.0;
+            float ev_b = dup_hit ? chosen_bound : 0.0;
+            bool ev_ok = dup_hit;
+            if (run_teval)
+                ev_ok = di_stage1a_eval_static_target(ve, di_brdf_ctx_init(ve), ev_payload, count,
+                    unpackUnorm2x16(ev_u_pack), hot_ok, ev_t, ev_b);
+
+            if (tphase == 0)
+            {
+                float p1_of_0 = ev_ok ? ev_t : 0.0;
+                float denom0 = fM0 * chosen_target + fM1 * p1_of_0;
+                float pair0 = denom0 > 0.0 ? (fM0 * chosen_target / denom0) : 1.0;
+                w0 = ((fM0 + fM1 * pair0) / fMtot) * chosen_target * W_curr;
+            }
+            else if (ev_ok)
+            {
+                prev_target_curr = ev_t;
+                float pcap = playable
+                    ? min(4.0 * ev_b, 16.0)
+                    : min(24.0 * ev_b, 48.0);
+                prev_W = min(prev_W, pcap / max(ev_t, 1.0e-6));
+                float denom1 = fM0 * ev_t + fM1 * p1_self;
+                float m1 = denom1 > 0.0 ? ((fM1 / fMtot) * (fM1 * p1_self / denom1)) : 0.0;
+                w1 = m1 * ev_t * prev_W;
             }
         }
 

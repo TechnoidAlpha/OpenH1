@@ -146,19 +146,13 @@ void di_spatial_mis_2tap(PtVertex v, uint count,
     inout uint M_out, inout uint chosen_cls, inout uint chosen_idx, inout uint chosen_u_pack,
     inout float chosen_target, inout int chosen_src, inout float W_final)
 {
-    uint Mn_arr[2];
-    uint M_nbr_sum = 0u;
-    uint M_add_sum = 0u;
-    for (int i = 0; i < n_count; ++i)
-    {
-        uint mi = min(wf_di_rg32_M(rn[i]), 16u);
-        Mn_arr[i] = mi;
-        M_nbr_sum += mi;
-        M_add_sum += min(mi, 4u);
-    }
+    uint M_n0 = n_count > 0 ? min(wf_di_rg32_M(rn[0]), 16u) : 0u;
+    uint M_n1 = n_count > 1 ? min(wf_di_rg32_M(rn[1]), 16u) : 0u;
+    uint M_nbr_sum = M_n0 + M_n1;
     if (M_nbr_sum == 0u)
         return;
 
+    uint M_add_sum = min(M_n0, 4u) + min(M_n1, 4u);
     M_out = min(M0 + M_add_sum, 16u);
     float fM0 = float(M0);
     float fMnbr = float(M_nbr_sum);
@@ -169,30 +163,137 @@ void di_spatial_mis_2tap(PtVertex v, uint count,
     bool playable = (own.seed.w & WF_FLAG_PLAYABLE) != 0u;
     bool hot_ok = wf_hot_lamps_ready();
     DiBrdfCtx v_ctx = di_brdf_ctx_init(v);
+    bool do_self_eval = valid0 && M0 > 0u && W0 > 0.0;
 
+    // On RADV (LT_RQ_PROCEED_FIRST), a single [[dont_unroll]] 2-phase loop merges all 4 spatial
+    // MIS evaluations into ONE lexical di_eval_static_target_ctx() call site (-24 KB code, -4
+    // spilled SGPRs, -0.17 ms on Strix Halo). On NVIDIA Ada, the classic per-neighbor loop avoids
+    // compiler local/shared spill (+1 KB) and stays slightly faster.
+#ifdef LT_RQ_PROCEED_FIRST
+    [[dont_unroll]]
+    for (int step = 0; step < n_count * 2; ++step)
+    {
+        int i = step >> 1;
+        bool is_nbr_eval = (step & 1) != 0;
+        uint Mi = (i == 0) ? M_n0 : M_n1;
+        if (Mi == 0u)
+            continue;
+        float fMi = float(Mi);
+        uvec2 rni = (i == 0) ? rn[0] : rn[1];
+
+        bool run_eval = false;
+        PtVertex ve = v;
+        DiBrdfCtx ect = v_ctx;
+        uint eval_idx = idx0;
+        uint eval_u_pack = u0_pack;
+        float Wn = 0.0;
+        uint cls_n = WF_DI_CLASS_NONE;
+        uint idx_n = 0u;
+        uint rn_u16 = 0u;
+
+        if (!is_nbr_eval)
+        {
+            if (!do_self_eval)
+                continue;
+            if (cls0 == WF_DI_CLASS_STATIC)
+            {
+                vec3 vni = (i == 0) ? view_n[0] : view_n[1];
+                uvec3 sni = (i == 0) ? sn[0] : sn[1];
+                vec3 face_n = lt2_unfold(unpackSnorm2x16(sni.x));
+                float fv_n = dot(face_n, vni);
+                if (fv_n < 0.0)
+                    face_n = ((sni.y & 0x8000u) != 0u) ? -face_n : normalize(face_n + vni * (0.02 - fv_n));
+                vec3 n_n = wf_unpack_bump16(sni.y >> 16u);
+                float nv_n = dot(n_n, vni);
+                if (nv_n <= 0.0)
+                    n_n = normalize(n_n + vni * (0.02 - nv_n));
+                if (dot(n_n, face_n) <= 0.0)
+                    n_n = face_n;
+                ve.p = pass.camera[0].xyz - vni * uintBitsToFloat(sni.z);
+                ve.v = vni;
+                ve.face = face_n;
+                ve.n = n_n;
+                ve.roughness = float((sni.y >> 7u) & 0xFFu) * (1.0 / 255.0);
+                ect = di_brdf_ctx_init(ve);
+                run_eval = true;
+            }
+        }
+        else
+        {
+            Wn = wf_di_rg32_W(rni);
+            cls_n = wf_di_rg32_cls(rni);
+            idx_n = wf_di_rg32_idx(rni);
+            if (!(cls_n == WF_DI_CLASS_STATIC && Wn > 0.0))
+                continue;
+            rn_u16 = wf_di_rg32_u16(rni);
+            eval_idx = idx_n;
+            eval_u_pack = rn_u16;
+            run_eval = true;
+        }
+
+        float ev_t = 0.0, ev_b = 0.0;
+        bool ev_ok = run_eval && di_eval_static_target_ctx(ve, ect, eval_idx, count,
+            unpackUnorm2x16(eval_u_pack), hot_ok, ev_t, ev_b);
+
+        if (!is_nbr_eval)
+        {
+            float p_i_of_0 = ev_ok ? ev_t : 0.0;
+            float denom0 = fM0 * target0 + fMnbr * p_i_of_0;
+            m0_sum += (fMi / fMtot) * (denom0 > 0.0 ? (fM0 * target0 / denom0) : 1.0);
+        }
+        else if (ev_ok)
+        {
+            float ncap = playable
+                ? min(4.0 * ev_b, 16.0)
+                : min(24.0 * ev_b, 48.0);
+            float Wn_clamped = min(Wn, ncap / max(ev_t, 1.0e-6));
+            float p_i_self = wf_di_rg32_target(rni);
+            float denom_i = fM0 * ev_t + fMnbr * p_i_self;
+            float m_i = denom_i > 0.0 ? ((fMi / fMtot) * (fMnbr * p_i_self / denom_i)) : 0.0;
+            float w_i = m_i * ev_t * Wn_clamped;
+            if (w_i > 0.0 && !isinf(w_i) && !isnan(w_i))
+            {
+                w_sum += w_i;
+                if (wf_random(h) * w_sum < w_i)
+                {
+                    chosen_cls = cls_n;
+                    chosen_idx = idx_n;
+                    chosen_u_pack = rn_u16;
+                    chosen_target = ev_t;
+                    chosen_bound = ev_b;
+                    chosen_src = i + 1;
+                }
+            }
+        }
+    }
+#else
     for (int i = 0; i < n_count; ++i)
     {
-        if (Mn_arr[i] == 0u)
+        uint Mi = (i == 0) ? M_n0 : M_n1;
+        if (Mi == 0u)
             continue;
-        float fMi = float(Mn_arr[i]);
-        if (valid0 && M0 > 0u && W0 > 0.0)
+        float fMi = float(Mi);
+        uvec2 rni = (i == 0) ? rn[0] : rn[1];
+        if (do_self_eval)
         {
             PtVertex vq = v;
-            vec3 face_n = lt2_unfold(unpackSnorm2x16(sn[i].x));
-            float fv_n = dot(face_n, view_n[i]);
+            vec3 vni = (i == 0) ? view_n[0] : view_n[1];
+            uvec3 sni = (i == 0) ? sn[0] : sn[1];
+            vec3 face_n = lt2_unfold(unpackSnorm2x16(sni.x));
+            float fv_n = dot(face_n, vni);
             if (fv_n < 0.0)
-                face_n = ((sn[i].y & 0x8000u) != 0u) ? -face_n : normalize(face_n + view_n[i] * (0.02 - fv_n));
-            vec3 n_n = wf_unpack_bump16(sn[i].y >> 16u);
-            float nv_n = dot(n_n, view_n[i]);
+                face_n = ((sni.y & 0x8000u) != 0u) ? -face_n : normalize(face_n + vni * (0.02 - fv_n));
+            vec3 n_n = wf_unpack_bump16(sni.y >> 16u);
+            float nv_n = dot(n_n, vni);
             if (nv_n <= 0.0)
-                n_n = normalize(n_n + view_n[i] * (0.02 - nv_n));
+                n_n = normalize(n_n + vni * (0.02 - nv_n));
             if (dot(n_n, face_n) <= 0.0)
                 n_n = face_n;
-            vq.p = pass.camera[0].xyz - view_n[i] * uintBitsToFloat(sn[i].z);
-            vq.v = view_n[i];
+            vq.p = pass.camera[0].xyz - vni * uintBitsToFloat(sni.z);
+            vq.v = vni;
             vq.face = face_n;
             vq.n = n_n;
-            vq.roughness = float((sn[i].y >> 7u) & 0xFFu) * (1.0 / 255.0);
+            vq.roughness = float((sni.y >> 7u) & 0xFFu) * (1.0 / 255.0);
 
             float p_i_of_0 = 0.0;
             float unused_b0;
@@ -202,12 +303,12 @@ void di_spatial_mis_2tap(PtVertex v, uint count,
             m0_sum += (fMi / fMtot) * (denom0 > 0.0 ? (fM0 * target0 / denom0) : 1.0);
         }
 
-        float Wn = wf_di_rg32_W(rn[i]);
-        uint cls_n = wf_di_rg32_cls(rn[i]);
-        uint idx_n = wf_di_rg32_idx(rn[i]);
+        float Wn = wf_di_rg32_W(rni);
+        uint cls_n = wf_di_rg32_cls(rni);
+        uint idx_n = wf_di_rg32_idx(rni);
         if (cls_n == WF_DI_CLASS_STATIC && Wn > 0.0)
         {
-            uint rn_u16 = wf_di_rg32_u16(rn[i]);
+            uint rn_u16 = wf_di_rg32_u16(rni);
             float t_0_of_i, b_0_of_i;
             if (di_eval_static_target_ctx(v, v_ctx, idx_n, count, unpackUnorm2x16(rn_u16), hot_ok, t_0_of_i, b_0_of_i))
             {
@@ -215,7 +316,7 @@ void di_spatial_mis_2tap(PtVertex v, uint count,
                     ? min(4.0 * b_0_of_i, 16.0)
                     : min(24.0 * b_0_of_i, 48.0);
                 float Wn_clamped = min(Wn, ncap / max(t_0_of_i, 1.0e-6));
-                float p_i_self = wf_di_rg32_target(rn[i]);
+                float p_i_self = wf_di_rg32_target(rni);
                 float denom_i = fM0 * t_0_of_i + fMnbr * p_i_self;
                 float m_i = denom_i > 0.0 ? ((fMi / fMtot) * (fMnbr * p_i_self / denom_i)) : 0.0;
                 float w_i = m_i * t_0_of_i * Wn_clamped;
@@ -235,6 +336,7 @@ void di_spatial_mis_2tap(PtVertex v, uint count,
             }
         }
     }
+#endif
 
     if (valid0 && M0 > 0u && W0 > 0.0 && m0_sum > 0.0)
     {
@@ -638,7 +740,7 @@ void di_emit_bounce_rays(PtVertex v, inout vec3 origin, ivec2 pixel,
         else if (can_spec || PT_DI_IS_RR)
             samples = (!integrated_tier && first_person && (!PT_DI_IS_RR || v.roughness < 0.30)) ? 2u : 1u;
         else if (first_person)
-            samples = pt_mirror(v) ? 2u : 3u;
+            samples = ((own.seed.w & WF_FLAG_PLAYABLE) != 0u || pt_mirror(v)) ? 2u : 3u;
         else if (v.roughness < 0.62)
         {
             if (f >= 0.2 || v.roughness < 0.25)
