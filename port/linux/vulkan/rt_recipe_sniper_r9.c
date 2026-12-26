@@ -2049,10 +2049,154 @@ done:
 	return ok;
 }
 
-/* Build the authored rear faceplate (zone 33, r4/build.py relief + r6/panel.py exact 96-pt rim).
- * Ring 0 matches r6/build.py::rounded(19.352, 18.78, 6.56, 5.15) vertex-for-vertex for a
- * watertight seam against the scope bezel; interior rings contract smoothly onto the medial
- * axis with exact r4/build.py waveform/dot/IR window lips and 4 captive screw heads. */
+/* R9 rear plate in the original 512 chart. Sweep the glass seats along
+ * their own contours. A single set of concentric hull rings undersamples
+ * the narrow turned lips and cuts diagonally across the corners.
+ * Apertures in order are dial, waveform, IR, then four drive sockets. */
+static const unsigned rts_seat_counts[7] = { 56, 112, 58, 22, 22, 22, 22 };
+
+static void rts_seat_center(unsigned part, double *x, double *y)
+{
+	*x = part == 0 ? 340.6 : part == 1 ? 378.1 : part == 2 ? 420.45 : 340.45 + 18.68 * (part - 3);
+	*y = part == 0 ? 483.6 : part == 1 ? 483.5 : part == 2 ? 483.1 : 502.;
+}
+
+/* d is signed distance from the seal or radius for the screw. Round the
+ * two lower IR corners independently of its semicircular upper window. */
+static void rts_seat_point(unsigned part, unsigned i, double d, double *x, double *y)
+{
+	int k;
+	rts_seat_center(part, x, y);
+	if (part == 0 || part >= 3)
+	{
+		double a = (2. * M_PI / rts_seat_counts[part]) * i;
+		double r = part == 0 ? 7.96 + d : d;
+		*x += r * cos(a);
+		*y += r * sin(a);
+		return;
+	}
+	for (k = 0; k < 4; k++)
+	{
+		const int bottom = k < 2;
+		const double sx = k == 0 || k == 3 ? 1. : -1.;
+		const double sy = bottom ? 1. : -1.;
+		const double w = (part == 1 ? 25.62 : 7.85) + d;
+		const double h = (part == 1 ? 7.78 : 7.72) + d;
+		const double rb = fmax(.16, (part == 1 ? 1.55 : .52) + d);
+		const double rt = part == 1 ? rb : 7.70 + d;
+		const double r = bottom ? rb : rt;
+		const unsigned arc = part == 1 ? 6 : bottom ? 5 : 11;
+		const unsigned line = part == 1 ? (k % 2 ? 13 : 31) : (k % 2 ? 7 : bottom ? 10 : 2);
+		if (i < arc)
+		{
+			double a = (k + (double)i / arc) * (.5 * M_PI);
+			*x += sx * (w - r) + r * cos(a);
+			*y += sy * (h - r) + r * sin(a);
+			return;
+		}
+		i -= arc;
+		if (i < line)
+		{
+			double t = (double)i / line;
+			*x += sx * (k % 2 ? w : (w - r) * (1. - 2. * t));
+			*y += sy * (k % 2 ? h - r - t * (2. * h - rb - rt) : h);
+			return;
+		}
+		i -= line;
+	}
+}
+
+/* Flat web between rim 0..95 and the seven row-zero contours.
+ * Fixed clockwise triangulation in chart space, shared by both LODs.
+ * Delaunay on the rim + outer loops, discarding aperture interiors. */
+static const uint16_t rts_lands[][3] = {
+	{9,8,116}, {68,67,319}, {68,320,69}, {68,319,320}, {76,75,267},
+	{76,267,77}, {12,11,118}, {14,120,15}, {225,41,40}, {0,331,1},
+	{7,335,8}, {66,318,67}, {67,318,319}, {78,77,268}, {77,267,268},
+	{78,268,79}, {80,79,268}, {74,266,75}, {75,266,267}, {74,73,266},
+	{18,124,19}, {16,122,17}, {14,119,120}, {14,13,119}, {12,118,119},
+	{12,119,13}, {91,376,92}, {91,375,376}, {92,376,377}, {39,220,40},
+	{148,206,207}, {6,5,334}, {6,334,7}, {7,334,335}, {66,65,316},
+	{80,269,81}, {80,268,269}, {82,81,269}, {82,269,83}, {72,265,73},
+	{73,265,266}, {72,71,265}, {275,276,85}, {275,85,274}, {311,58,57},
+	{64,63,314}, {39,38,215}, {37,36,138}, {9,116,117}, {9,117,10},
+	{11,117,118}, {11,10,117}, {18,123,124}, {18,17,123}, {17,122,123},
+	{16,15,121}, {16,121,122}, {120,121,15}, {92,377,344}, {39,218,219},
+	{39,219,220}, {42,234,43}, {45,44,244}, {366,89,399}, {378,379,179},
+	{378,179,180}, {181,364,180}, {225,226,41}, {41,226,227}, {4,333,5},
+	{5,333,334}, {4,3,333}, {116,8,115}, {8,335,115}, {338,110,111},
+	{338,111,337}, {66,317,318}, {66,316,317}, {64,315,65}, {65,315,316},
+	{64,314,315}, {84,83,270}, {83,269,270}, {84,270,271}, {70,264,71},
+	{71,264,265}, {70,69,264}, {47,46,300}, {46,299,300}, {47,300,301},
+	{297,298,46}, {46,298,299}, {55,309,310}, {311,57,310}, {47,305,48},
+	{278,85,277}, {85,276,277}, {87,86,409}, {278,86,85}, {311,59,58},
+	{314,62,313}, {314,63,62}, {61,313,62}, {39,217,218}, {37,138,139},
+	{34,135,35}, {211,143,144}, {211,212,143}, {38,214,215}, {338,339,110},
+	{341,107,340}, {92,344,345}, {378,180,365}, {364,365,180}, {181,182,364},
+	{355,322,94}, {0,95,327}, {95,326,327}, {40,220,221}, {40,221,222},
+	{44,43,239}, {297,46,248}, {91,374,375}, {91,373,374}, {91,371,372},
+	{91,372,373}, {91,90,371}, {177,178,379}, {179,379,178}, {40,222,223},
+	{385,386,170}, {2,332,3}, {3,332,333}, {2,1,332}, {1,331,332},
+	{113,336,337}, {113,337,112}, {337,111,112}, {84,273,85}, {85,273,274},
+	{69,320,321}, {69,321,264}, {55,54,309}, {309,54,53}, {55,310,56},
+	{57,56,310}, {48,307,49}, {278,279,86}, {311,312,59}, {60,59,312},
+	{61,312,313}, {61,60,312}, {39,215,216}, {39,216,217}, {37,140,141},
+	{37,139,140}, {36,35,136}, {35,135,136}, {208,147,207}, {208,146,147},
+	{148,207,147}, {211,144,210}, {38,142,212}, {212,142,143}, {37,142,38},
+	{37,141,142}, {38,212,213}, {38,213,214}, {340,109,339}, {110,339,109},
+	{342,106,341}, {341,106,107}, {347,92,346}, {92,345,346}, {92,348,93},
+	{347,348,92}, {95,94,323}, {94,322,323}, {195,196,101}, {45,247,46},
+	{46,247,248}, {177,379,380}, {225,40,224}, {40,223,224}, {168,386,387},
+	{42,233,234}, {385,170,171}, {385,171,384}, {172,384,171}, {168,169,386},
+	{386,169,170}, {113,114,336}, {335,336,114}, {335,114,115}, {84,271,272},
+	{84,272,273}, {47,304,305}, {47,303,304}, {48,305,306}, {48,306,307},
+	{51,308,52}, {309,53,308}, {53,52,308}, {49,307,50}, {307,308,50},
+	{51,50,308}, {406,159,160}, {281,86,280}, {86,279,280}, {406,160,405},
+	{36,137,138}, {36,136,137}, {27,131,28}, {31,30,133}, {27,26,130},
+	{27,130,131}, {25,130,26}, {208,209,146}, {340,107,108}, {340,108,109},
+	{342,343,191}, {356,191,343}, {183,362,363}, {183,363,182}, {364,182,363},
+	{190,191,357}, {356,357,191}, {360,361,186}, {95,323,324}, {0,330,331},
+	{0,329,330}, {0,327,328}, {0,328,329}, {197,100,196}, {196,100,101},
+	{195,102,194}, {195,101,102}, {43,238,239}, {43,237,238}, {234,235,43},
+	{44,239,240}, {44,240,241}, {44,241,242}, {403,404,163}, {403,163,164},
+	{45,244,245}, {47,301,302}, {47,302,303}, {371,90,370}, {89,367,90},
+	{90,367,368}, {366,367,89}, {89,88,395}, {89,395,396}, {89,396,397},
+	{381,176,380}, {177,380,176}, {383,174,382}, {383,173,174}, {383,384,173},
+	{172,173,384}, {42,41,229}, {168,387,400}, {42,231,232}, {42,232,233},
+	{406,407,159}, {281,156,86}, {409,86,156}, {31,133,32}, {34,134,135},
+	{34,33,134}, {33,32,134}, {133,134,32}, {29,28,132}, {131,132,28},
+	{29,132,30}, {30,132,133}, {25,24,129}, {25,129,130}, {146,209,145},
+	{210,145,209}, {144,145,210}, {342,105,106}, {342,191,105}, {358,359,188},
+	{358,188,189}, {358,189,357}, {190,357,189}, {199,98,198}, {186,361,185},
+	{362,185,361}, {94,352,353}, {95,325,326}, {95,324,325}, {148,149,205},
+	{148,205,206}, {204,205,149}, {201,96,97}, {98,200,97}, {199,200,98},
+	{201,97,200}, {151,203,150}, {204,149,150}, {204,150,203}, {193,194,103},
+	{194,102,103}, {104,193,103}, {43,236,237}, {43,235,236}, {44,243,244},
+	{44,242,243}, {401,165,166}, {401,402,165}, {164,165,402}, {403,164,402},
+	{160,161,405}, {45,246,247}, {45,245,246}, {90,368,369}, {90,369,370},
+	{399,89,398}, {89,397,398}, {381,175,176}, {381,382,175}, {174,175,382},
+	{42,230,231}, {42,229,230}, {408,158,407}, {159,407,158}, {23,128,24},
+	{24,128,129}, {104,105,192}, {191,192,105}, {104,192,193}, {360,187,359},
+	{360,186,187}, {188,359,187}, {98,99,198}, {197,99,100}, {197,198,99},
+	{183,184,362}, {362,184,185}, {93,348,349}, {93,349,350}, {93,350,351},
+	{94,93,351}, {94,351,352}, {355,94,354}, {94,353,354}, {151,96,202},
+	{151,202,203}, {201,202,96}, {401,167,400}, {401,166,167}, {168,400,167},
+	{404,162,163}, {404,405,162}, {405,161,162}, {297,248,249}, {41,227,228},
+	{41,228,229}, {408,157,158}, {409,157,408}, {409,156,157}, {285,286,263},
+	{23,22,127}, {23,127,128}, {297,249,296}, {250,296,249}, {250,295,296},
+	{88,394,395}, {88,393,394}, {88,392,393}, {87,392,88}, {87,391,392},
+	{87,409,388}, {87,388,389}, {87,390,391}, {87,389,390}, {259,289,290},
+	{287,288,261}, {21,126,22}, {22,126,127}, {294,251,252}, {294,295,251},
+	{250,251,295}, {294,253,293}, {294,252,253}, {254,293,253}, {291,256,257},
+	{291,292,256}, {254,292,293}, {288,260,261}, {259,260,289}, {289,260,288},
+	{287,262,286}, {287,261,262}, {286,262,263}, {124,125,19}, {19,125,20},
+	{21,20,125}, {21,125,126}, {291,258,290}, {291,257,258}, {259,290,258},
+	{254,255,292}, {256,292,255}, {283,154,282}, {281,155,156}, {281,282,155},
+	{154,155,282}, {285,152,284}, {285,263,152}, {284,153,283}, {284,152,153},
+	{283,153,154}, {378,365,377}, {377,365,344}, {355,356,343}, {355,343,322},
+	{366,400,387}, {366,399,400},
+};
+
 static int rts_build_rear_faceplate(
 	int quality,
 	uint16_t mat_id,
@@ -2063,256 +2207,108 @@ static int rts_build_rear_faceplate(
 	uint32_t *out_tris,
 	double *io_max_rt_err)
 {
-	const int n_arc_outer = 36, n_flat_outer = 12; /* exact 96-vertex bezel rim */
-	const uint32_t rim_n = (uint32_t)(2 * n_arc_outer + 2 * n_flat_outer);
-	const int n_arc = (quality == RT_RECIPE_QUALITY_NEAR) ? 36 : 24;
-	const int n_flat = (quality == RT_RECIPE_QUALITY_NEAR) ? 48 : 32;
-	const uint32_t ring_n = (uint32_t)(2 * n_arc + 2 * n_flat);
-	const uint32_t n_inner_rings = (quality == RT_RECIPE_QUALITY_NEAR) ? 23u : 15u;
-	const uint32_t spine_n = (uint32_t)(n_flat + 1);
-	const double flat_half = 18.78 - 5.15; /* 13.63 mm */
-	const double rx = 5.15, height = 6.56;
-	const double cy_off = -11.54, cz_off = 66.045;
-	uint32_t nv = rim_n + n_inner_rings * ring_n + spine_n;
-	uint32_t max_nt = (rim_n + ring_n) + (n_inner_rings - 1u) * ring_n * 2u + (uint32_t)(2 * n_arc + 4 * n_flat);
-	double *rim_mm = NULL;
-	double *ang0 = NULL, *ang1 = NULL;
-	float *pos = NULL, *nrm = NULL, *uv = NULL, *buv = NULL;
-	uint32_t *tris = NULL;
-	uint32_t r, i, ti = 0u, vi = 0u;
+	static const double window_near[] = { 1.90, 1.72, 1.51, 1.24, 1.04, .84, .62, .39, .11, -.22, -.61, -1.20, -4.2 };
+	static const double window_mid[] = { 1.90, .85, .15, -.68, -3.8 };
+	static const double wave_mid[] = { 1.90, 1.50, .85, .42, -.10, -.68, -3.8 };
+	static const double screw_near[] = { 3.86, 3.61, 3.31, 3.10, 2.88, 2.57, 2.24, 1.91, 1.27, .98, .67 };
+	static const double screw_mid[] = { 3.86, 3.10, 2.16, .85 };
+	const int close_lod = quality == RT_RECIPE_QUALITY_NEAR;
+	const uint32_t nv = close_lod ? 4009u : 1809u;
+	const uint32_t nt = 2u * nv - 96u - 2u;
+	double rim[96 * 3];
+	uint32_t edges[7];
+	uint32_t vi = 0, ti = 0, i, p, row;
+	float *pos = (float *)malloc(nv * 3 * sizeof(float));
+	float *nrm = (float *)malloc(nv * 3 * sizeof(float));
+	float *uv = (float *)malloc(nv * 2 * sizeof(float));
+	float *buv = (float *)malloc(nv * 2 * sizeof(float));
+	uint32_t *tris = (uint32_t *)malloc(nt * 3 * sizeof(uint32_t));
 	int ok = 0;
 
-	rim_mm = (double *)malloc((size_t)rim_n * 3u * sizeof(double));
-	ang0 = (double *)malloc((size_t)(rim_n + 1u) * sizeof(double));
-	ang1 = (double *)malloc((size_t)(ring_n + 1u) * sizeof(double));
-	pos = (float *)malloc((size_t)nv * 3u * sizeof(float));
-	nrm = (float *)malloc((size_t)nv * 3u * sizeof(float));
-	uv = (float *)malloc((size_t)nv * 2u * sizeof(float));
-	buv = (float *)malloc((size_t)nv * 2u * sizeof(float));
-	tris = (uint32_t *)malloc((size_t)max_nt * 3u * sizeof(uint32_t));
-	if (!rim_mm || !ang0 || !ang1 || !pos || !nrm || !uv || !buv || !tris)
+	if (!pos || !nrm || !uv || !buv || !tris)
 		goto done;
-
-	/* Ring 0: exact 96-vertex constant-radius rim matching scope bezel front lip */
-	rts_build_scope_rounded_ring(19.352, 18.78, height, rx, n_arc_outer, n_flat_outer, rim_mm);
-	for (i = 0u; i < rim_n; i++)
+	rts_build_scope_rounded_ring(19.352, 18.78, 6.56, 5.15, 36, 12, rim);
+	for (i = 0; i < 96; i++, vi++)
 	{
-		double y_mm = rim_mm[3u * i + 1u];
-		double z_mm = rim_mm[3u * i + 2u];
-		double tx = (104.6 - y_mm) / 0.30436;
-		double ty = (213.25 - z_mm) / 0.30353;
-		double u512[2] = { tx, ty };
-		float btmp[2];
-		pos[3u * vi + 0u] = (float)(19.352 * 0.001);
-		pos[3u * vi + 1u] = (float)(y_mm * 0.001);
-		pos[3u * vi + 2u] = (float)(z_mm * 0.001);
-		nrm[3u * vi + 0u] = -1.0f;
-		nrm[3u * vi + 1u] = 0.0f;
-		nrm[3u * vi + 2u] = 0.0f;
-		uv[2u * vi + 0u] = (float)(tx / 512.0);
-		uv[2u * vi + 1u] = (float)(ty / 512.0);
-		rts_encode_clamped_bake_uv(33u, u512, btmp, io_max_rt_err);
-		buv[2u * vi + 0u] = btmp[0];
-		buv[2u * vi + 1u] = btmp[1];
-		ang0[i] = atan2(z_mm - cz_off, y_mm - cy_off);
-		if (i > 0u)
-		{
-			double da = ang0[i] - ang0[i - 1u];
-			while (da > M_PI) da -= 2.0 * M_PI;
-			while (da < -M_PI) da += 2.0 * M_PI;
-			ang0[i] = ang0[i - 1u] + da;
-		}
-		vi++;
+		double y = rim[3*i+1], z = rim[3*i+2];
+		double xy[2] = { (104.6-y)/.30436, (213.25-z)/.30353 };
+		pos[3*i] = (float)(19.352 * .001);
+		pos[3*i+1] = (float)(y * .001);
+		pos[3*i+2] = (float)(z * .001);
+		nrm[3*i] = -1.f;
+		nrm[3*i+1] = nrm[3*i+2] = 0.f;
+		uv[2*i] = (float)(xy[0]/512.);
+		uv[2*i+1] = (float)(xy[1]/512.);
+		rts_encode_clamped_bake_uv(33u, xy, buv + 2*i, io_max_rt_err);
 	}
-	ang0[rim_n] = ang0[0] + 2.0 * M_PI;
-
-	/* Interior concentric stadium rings contracting linearly toward medial axis (s: (K-1)/K .. 1/K) */
-	for (r = 0u; r < n_inner_rings; r++)
+	/* Shared land and outermost loops first, then concentric quads.
+	 * Resolve all normals from the same profile as the actual relief. */
+	for (row = 0; row <= (close_lod ? 13u : 7u); row++)
 	{
-		double s = (double)(n_inner_rings - r) / (double)(n_inner_rings + 1u);
-		double *ring_tmp = (double *)malloc((size_t)ring_n * 3u * sizeof(double));
-		if (!ring_tmp) goto done;
-		rts_build_scope_rounded_ring(19.352, flat_half + rx * s, height * s, rx * s,
-		                             n_arc, n_flat, ring_tmp);
-		for (i = 0u; i < ring_n; i++)
+		for (p = 0; p < 7; p++)
 		{
-			double y_mm = ring_tmp[3u * i + 1u];
-			double z_mm = ring_tmp[3u * i + 2u];
-			double tx = (104.6 - y_mm) / 0.30436;
-			double ty = (213.25 - z_mm) / 0.30353;
-			double h_mm = rts_faceplate_height(tx, ty);
-			const double eps = 0.086;
-			double dx = (rts_faceplate_height(tx + eps, ty) - rts_faceplate_height(tx - eps, ty)) / (2.0 * eps);
-			double dy = (rts_faceplate_height(tx, ty + eps) - rts_faceplate_height(tx, ty - eps)) / (2.0 * eps);
-			double nn[3] = { -1.0, -dx / 0.30436, -dy / 0.30353 };
-			double u512[2] = { tx, ty };
-			float btmp[2];
-			rts_unit3(nn);
-			pos[3u * vi + 0u] = (float)((19.352 + h_mm) * 0.001);
-			pos[3u * vi + 1u] = (float)(y_mm * 0.001);
-			pos[3u * vi + 2u] = (float)(z_mm * 0.001);
-			nrm[3u * vi + 0u] = (float)nn[0];
-			nrm[3u * vi + 1u] = (float)nn[1];
-			nrm[3u * vi + 2u] = (float)nn[2];
-			uv[2u * vi + 0u] = (float)(tx / 512.0);
-			uv[2u * vi + 1u] = (float)(ty / 512.0);
-			rts_encode_clamped_bake_uv(33u, u512, btmp, io_max_rt_err);
-			buv[2u * vi + 0u] = btmp[0];
-			buv[2u * vi + 1u] = btmp[1];
-			if (r == 0u)
+			const double *levels = p >= 3 ? (close_lod ? screw_near : screw_mid)
+				: close_lod ? window_near : p == 1 ? wave_mid : window_mid;
+			const uint32_t rows = p >= 3 ? (close_lod ? 11u : 4u)
+				: close_lod ? 13u : p == 1 ? 7u : 5u;
+			const uint32_t count = rts_seat_counts[p], start = vi;
+			const uint32_t nodes = row == rows ? 1u : count;
+			if (row > rows) continue;
+			if (vi + nodes > nv) goto done;
+			for (i = 0; i < nodes; i++, vi++)
 			{
-				ang1[i] = atan2(z_mm - cz_off, y_mm - cy_off);
-				if (i > 0u)
-				{
-					double da = ang1[i] - ang1[i - 1u];
-					while (da > M_PI) da -= 2.0 * M_PI;
-					while (da < -M_PI) da += 2.0 * M_PI;
-					ang1[i] = ang1[i - 1u] + da;
-				}
-			}
-			vi++;
-		}
-		if (r == 0u)
-			ang1[ring_n] = ang1[0] + 2.0 * M_PI;
-		free(ring_tmp);
-	}
-
-	/* Medial spine along z = 66.045 from y = +flat_half to -flat_half (spine_n = n_flat + 1 verts) */
-	{
-		uint32_t spine_base = vi;
-		for (i = 0u; i < spine_n; i++)
-		{
-			double f = (double)i / (double)n_flat;
-			double y_mm = (flat_half - 2.0 * flat_half * f) + cy_off;
-			double z_mm = cz_off;
-			double tx = (104.6 - y_mm) / 0.30436;
-			double ty = (213.25 - z_mm) / 0.30353;
-			double h_mm = rts_faceplate_height(tx, ty);
-			const double eps = 0.086;
-			double dx = (rts_faceplate_height(tx + eps, ty) - rts_faceplate_height(tx - eps, ty)) / (2.0 * eps);
-			double dy = (rts_faceplate_height(tx, ty + eps) - rts_faceplate_height(tx, ty - eps)) / (2.0 * eps);
-			double nn[3] = { -1.0, -dx / 0.30436, -dy / 0.30353 };
-			double u512[2] = { tx, ty };
-			float btmp[2];
-			rts_unit3(nn);
-			pos[3u * vi + 0u] = (float)((19.352 + h_mm) * 0.001);
-			pos[3u * vi + 1u] = (float)(y_mm * 0.001);
-			pos[3u * vi + 2u] = (float)(z_mm * 0.001);
-			nrm[3u * vi + 0u] = (float)nn[0];
-			nrm[3u * vi + 1u] = (float)nn[1];
-			nrm[3u * vi + 2u] = (float)nn[2];
-			uv[2u * vi + 0u] = (float)(tx / 512.0);
-			uv[2u * vi + 1u] = (float)(ty / 512.0);
-			rts_encode_clamped_bake_uv(33u, u512, btmp, io_max_rt_err);
-			buv[2u * vi + 0u] = btmp[0];
-			buv[2u * vi + 1u] = btmp[1];
-			vi++;
-		}
-
-		/* Stitch Ring 0 (rim_n) to Ring 1 (ring_n) via monotonic angular zipper */
-		{
-			uint32_t ia = 0u, ib = 0u;
-			while (ia < rim_n || ib < ring_n)
-			{
-				uint32_t i0 = ia % rim_n;
-				uint32_t k0 = rim_n + (ib % ring_n);
-				if (ib == ring_n || (ia < rim_n && (ang0[ia + 1u] + ang0[ia]) < (ang1[ib + 1u] + ang1[ib])))
-				{
-					ia++;
-					tris[3u * ti + 0u] = i0;
-					tris[3u * ti + 1u] = rim_n + (ib % ring_n);
-					tris[3u * ti + 2u] = ia % rim_n;
-					ti++;
-				}
+				double xy[2], x, y, slope[3];
+				const double e = .125;
+				if (row == rows)
+					rts_seat_center(p, &x, &y);
 				else
+					rts_seat_point(p, i, levels[row], &x, &y);
+				xy[0] = x;
+				xy[1] = y;
+				pos[3*vi] = (float)((19.352 + (row ? rts_faceplate_height(x,y) : 0.)) * .001);
+				pos[3*vi+1] = (float)((104.6 - .30436*x) * .001);
+				pos[3*vi+2] = (float)((213.25 - .30353*y) * .001);
+				slope[0] = -1.;
+				slope[1] = row ? (rts_faceplate_height(x-e,y) - rts_faceplate_height(x+e,y)) / (2.*e*.30436) : 0.;
+				slope[2] = row ? (rts_faceplate_height(x,y-e) - rts_faceplate_height(x,y+e)) / (2.*e*.30353) : 0.;
+				rts_unit3(slope);
+				nrm[3*vi] = (float)slope[0];
+				nrm[3*vi+1] = (float)slope[1];
+				nrm[3*vi+2] = (float)slope[2];
+				uv[2*vi] = (float)(x / 512.);
+				uv[2*vi+1] = (float)(y / 512.);
+				rts_encode_clamped_bake_uv(33u, xy, buv + 2*vi, io_max_rt_err);
+			}
+			if (row)
+			{
+				if (ti + count * (row == rows ? 1u : 2u) > nt) goto done;
+				for (i = 0; i < count; i++)
 				{
-					ib++;
-					tris[3u * ti + 0u] = i0;
-					tris[3u * ti + 1u] = k0;
-					tris[3u * ti + 2u] = rim_n + (ib % ring_n);
+					uint32_t j = (i+1) % count;
+					uint32_t a = edges[p]+i, b = edges[p]+j;
+					uint32_t c = row == rows ? start : start+i;
+					tris[3*ti] = a;
+					tris[3*ti+1] = c;
+					tris[3*ti+2] = b;
 					ti++;
+					if (row != rows)
+					{
+						tris[3*ti] = b;
+						tris[3*ti+1] = c;
+						tris[3*ti+2] = start+j;
+						ti++;
+					}
 				}
 			}
+			edges[p] = start;
 		}
-
-		/* Connect interior concentric rings with clean quads */
-		for (r = 0u; r + 1u < n_inner_rings; r++)
-		{
-			uint32_t b0 = rim_n + r * ring_n;
-			uint32_t b1 = rim_n + (r + 1u) * ring_n;
-			for (i = 0u; i < ring_n; i++)
-			{
-				uint32_t a = b0 + i;
-				uint32_t b = b0 + ((i + 1u) % ring_n);
-				uint32_t c = b1 + i;
-				uint32_t d = b1 + ((i + 1u) % ring_n);
-				tris[3u * ti + 0u] = a;
-				tris[3u * ti + 1u] = c;
-				tris[3u * ti + 2u] = b;
-				ti++;
-				tris[3u * ti + 0u] = b;
-				tris[3u * ti + 1u] = c;
-				tris[3u * ti + 2u] = d;
-				ti++;
-			}
-		}
-
-		/* Cap innermost ring cleanly onto the medial spine */
-		{
-			uint32_t inner_base = rim_n + (n_inner_rings - 1u) * ring_n;
-			uint32_t s_right = spine_base;
-			uint32_t s_left = spine_base + (uint32_t)n_flat;
-			/* Right arc fan (0 .. n_arc) -> spine[0] */
-			for (i = 0u; i < (uint32_t)n_arc; i++)
-			{
-				tris[3u * ti + 0u] = inner_base + i;
-				tris[3u * ti + 1u] = s_right;
-				tris[3u * ti + 2u] = inner_base + i + 1u;
-				ti++;
-			}
-			/* Top flat strip (n_arc .. n_arc + n_flat) -> spine[0 .. n_flat] */
-			for (i = 0u; i < (uint32_t)n_flat; i++)
-			{
-				uint32_t a = inner_base + (uint32_t)n_arc + i;
-				uint32_t b = inner_base + (uint32_t)n_arc + i + 1u;
-				uint32_t c = spine_base + i;
-				uint32_t d = spine_base + i + 1u;
-				tris[3u * ti + 0u] = a;
-				tris[3u * ti + 1u] = c;
-				tris[3u * ti + 2u] = b;
-				ti++;
-				tris[3u * ti + 0u] = b;
-				tris[3u * ti + 1u] = c;
-				tris[3u * ti + 2u] = d;
-				ti++;
-			}
-			/* Left arc fan (n_arc + n_flat .. 2*n_arc + n_flat) -> spine[n_flat] */
-			for (i = 0u; i < (uint32_t)n_arc; i++)
-			{
-				uint32_t a = inner_base + (uint32_t)(n_arc + n_flat) + i;
-				uint32_t b = inner_base + (uint32_t)(n_arc + n_flat) + i + 1u;
-				tris[3u * ti + 0u] = a;
-				tris[3u * ti + 1u] = s_left;
-				tris[3u * ti + 2u] = b;
-				ti++;
-			}
-			/* Bottom flat strip (2*n_arc + n_flat .. ring_n) -> spine[n_flat .. 0] */
-			for (i = 0u; i < (uint32_t)n_flat; i++)
-			{
-				uint32_t a = inner_base + (uint32_t)(2 * n_arc + n_flat) + i;
-				uint32_t b = inner_base + ((uint32_t)(2 * n_arc + n_flat) + i + 1u) % ring_n;
-				uint32_t c = spine_base + (uint32_t)n_flat - i;
-				uint32_t d = spine_base + (uint32_t)n_flat - i - 1u;
-				tris[3u * ti + 0u] = a;
-				tris[3u * ti + 1u] = c;
-				tris[3u * ti + 2u] = b;
-				ti++;
-				tris[3u * ti + 0u] = b;
-				tris[3u * ti + 1u] = c;
-				tris[3u * ti + 2u] = d;
-				ti++;
-			}
-		}
+	}
+	if (vi != nv || ti + sizeof(rts_lands)/sizeof(rts_lands[0]) != nt) goto done;
+	for (i = 0; ti < nt; ti++, i++)
+	{
+		tris[3*ti] = rts_lands[i][0];
+		tris[3*ti+1] = rts_lands[i][1];
+		tris[3*ti+2] = rts_lands[i][2];
 	}
 
 	if (!rts_append_authored_part(out_mesh, meta, emit_correspondence,
@@ -2324,9 +2320,6 @@ static int rts_build_rear_faceplate(
 	ok = 1;
 
 done:
-	free(rim_mm);
-	free(ang0);
-	free(ang1);
 	free(pos);
 	free(nrm);
 	free(uv);

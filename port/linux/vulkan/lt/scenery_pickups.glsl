@@ -195,15 +195,14 @@ void pickup_eval_health_pack(
 
     // Disjoint zone classification:
     //   kind 1 (side wall)  : uv.y * 256 >= 211.95
-    //   kind 2 (bottom tray): local z <= 20.15 mm (or UV fallback u > 212.1)
+    //   kind 2 (bottom tray): dedicated u > 212.1 island
     //   kind 0 (top lid)    : remaining top sculpted lid
     int kind = 0;
     if (uv_px.y >= 211.95)
     {
         kind = 1;
     }
-    else if ((has_local && local_pos.z * 1000.0 <= 20.15) ||
-             (!has_local && uv_px.x > 212.1))
+    else if (uv_px.x > 212.1)
     {
         kind = 2;
     }
@@ -315,10 +314,10 @@ void pickup_eval_health_pack(
         spec = mix(spec, vec3(0.024), line);
 
         // Raised glossy crimson medical resin cross.
-        color = mix(color, vec3(0.482, 0.0025, 0.003) * (1.0 + 0.036 * m + 0.085 * scratch), crossMask);
+        color = mix(color, vec3(0.345, 0.0025, 0.003) * (1.0 + 0.036 * m + 0.085 * scratch), crossMask);
         rough = mix(rough + 0.16 * wear, 0.295 + 0.032 * m + 0.032 * scratch, crossMask);
         slope *= 1.0 - 0.72 * crossMask;
-        cross_emit = 0.193 * crossMask;
+        cross_emit = 0.12 * crossMask;
     }
     else if (kind == 1)
     {

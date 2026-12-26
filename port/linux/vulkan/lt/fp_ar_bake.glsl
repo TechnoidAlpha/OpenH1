@@ -8,6 +8,7 @@ void ma_bake(uint p,vec2 uv,vec4 b,vec3 m,vec4 l,vec4 r,vec4 u,vec4 d,out vec4 e
     float ao=1.-cavity,rough=.39,lamp=0.,alb_mod=1.;
     vec2 slope=vec2(ma_y(l)-ma_y(r),ma_y(u)-ma_y(d));
     uint z=0u;
+    float burnish=0.;
     if(p==2u){
         float edge=ar_display_edge_sdf(uv);
         float inside=smoothstep(.004,.013,edge);
@@ -16,7 +17,8 @@ void ma_bake(uint p,vec2 uv,vec4 b,vec3 m,vec4 l,vec4 r,vec4 u,vec4 d,out vec4 e
                        ar_display_edge_sdf(uv+dx.yx)-ar_display_edge_sdf(uv-dx.yx));
         slope=grad/max(.00001,length(grad))*.42*(1.-smoothstep(.001,.009,abs(edge)));
         z=edge>.009?4u:3u;
-        rough=mix(.66,.245,inside);
+        burnish=1.-smoothstep(.004,.021,abs(edge));
+        rough=z==3u?.395-.10*burnish:mix(.66,.245,inside);
         lamp=z==4u?m.g:0.;
         ao=.82+.18*inside;
     }else if(p==3u){
@@ -62,13 +64,18 @@ void ma_bake(uint p,vec2 uv,vec4 b,vec3 m,vec4 l,vec4 r,vec4 u,vec4 d,out vec4 e
         }else if(z==1u){
             vec3 grain=micro_grain_grad(uv,304.);
             slope+=.082*grain.yz;
-            rough=.526+.055*grain.x-.082*wear+.062*f.panel;
+            burnish=clamp(.21+.37*m.r+.48*wear+.24*f.lip-.21*f.panel,0.,1.);
+            rough=.475+.043*grain.x-.135*burnish+.056*f.panel;
             alb_mod=clamp(.96*(1.+.09*grain.x+.16*f.lip-.24*f.panel)+.12*wear,.40,1.45);
         }else{
             vec3 brush=brushed_metal_grad(uv);
             vec3 grain=micro_grain_grad(uv,304.);
             slope+=.110*brush.yz+.058*grain.yz;
             rough=.438-.112*m.r-.095*wear+.055*f.panel+.038*brush.x;
+            if(p==0u){
+                burnish=clamp(.36+.36*m.r+.32*wear+.23*f.lip-.24*f.panel,0.,1.);
+                rough=.427-.156*burnish+.049*f.panel+.034*brush.x;
+            }
             alb_mod=clamp(.94*(1.+.06*grain.x+.11*brush.x+.24*f.lip-.28*f.panel)+.20*wear+.26*f.scuffs,.35,1.65);
             if(handle){
                 float v=q.y+.10*q.x;
@@ -82,6 +89,9 @@ void ma_bake(uint p,vec2 uv,vec4 b,vec3 m,vec4 l,vec4 r,vec4 u,vec4 d,out vec4 e
         }
     }
     float metal=z==0u?.71:z==6u?.44:z==7u?.85:0.;
+    if(p==0u && z==1u) metal=mix(.24,.63,burnish);
+    if(p==0u && z==0u) metal=mix(.60,.86,burnish);
+    if(p==2u && z==3u) metal=mix(.43,.78,burnish);
     float enc_a=clamp((alb_mod-.25)/1.5,0.,1.);
     enc=vec4((normalize(vec3(clamp(slope,-.64,.64)*vec2(1.,-1.),1.))*127.+128.)/255.,enc_a);
     orm=vec4(ao,clamp(rough,.21,.83),metal,(float(32u*z)+round(31.*lamp))/255.);

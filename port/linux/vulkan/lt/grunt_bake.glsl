@@ -17,6 +17,9 @@ float gr_nails(vec2 q){
                    gr_nail(q,vec2(227,143),vec2(248,168),vec2(258,142))));
 }
 uint gr_chart(uint p,vec2 q,vec3 b,vec3 m){
+    // The trim around the respirator and the edge of the torso plate
+    // cross several chart boxes. Let rank paint win outside glow cells.
+    if(m.b>.68 && m.g<=.085) return 1u;
     if(p==0u){
         if(q.x<97. && q.y<83. && m.b>.68) return 1u;
         if(gr_nails(q)>=0.) return 7u;

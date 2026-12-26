@@ -51,6 +51,9 @@ void el_finish(uint p,vec2 uv,vec3 base,vec3 mask,float chest_g,vec4 orm,vec3 cc
         rough=clamp(rough,.58,.72);
     }
 }
+vec3 el_baked_mask(float metal) {
+    return vec3(0.,0.,step(.5,metal));
+}
 #ifndef ELITE_UNIT
 // A half atlas is an independent 512 square through mip 9. At both LODs
 // clamp to at least half a coarse texel inside its rectangle.
@@ -68,10 +71,20 @@ void el_eval(PbrEvalContext ctx,PbrMatHot hot,PbrMatCold cold,vec2 uv,vec2 dx,ve
     uint p=hot.astra_prof;
     vec3 coord=el_coord(p,uv,dx,dy);
     vec3 base=pbr_texel(hot.albedo_slot,uv,dx,dy,false).rgb;
-    vec3 m=pbr_texel(hot.multi_slot,uv,vec2(0),vec2(0),true).rgb;
+    // A late material alias can have the atlas and no live multi
+    // descriptor. Its mip-zero metallic is nonzero only on EL_PLATE.
+    // Read that half at LOD 0, never the filtered metal across a seam.
+    bool live=(hot.flags & PBR_MAT_HAS_MULTI_MAP)!=0u;
+    vec3 m;
+    if (live)
+        m=pbr_texel(hot.multi_slot,uv,vec2(0),vec2(0),true).rgb;
+    else {
+        vec2 at=el_coord(p,uv,vec2(0),vec2(0)).xy;
+        m=el_baked_mask(pbr_texel(hot.orm_slot,at,vec2(0),vec2(0),true).b);
+    }
     vec4 orm=textureLod(hit_textures[nonuniformEXT(hot.orm_slot)],coord.xy,coord.z);
     // Preserve point selection for lamps and organic zones. Filter only torso radiance.
-    float halo=p==EL_TORSO ? pbr_texel(hot.multi_slot,uv,dx,dy,false).g : 0.;
+    float halo=live && p==EL_TORSO ? pbr_texel(hot.multi_slot,uv,dx,dy,false).g : 0.;
     el_finish(p,uv,base,m,halo,orm,ctx.inst_cc,ctx.inst_si,cold.emission_scale,
               s.diffuse,s.f0,s.f90,s.emission,s.roughness);
     if (p != EL_SPECIAL && el_zone(p, uv, m) == EL_PLATE) {

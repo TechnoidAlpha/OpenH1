@@ -27,6 +27,17 @@
 #ifndef ACTOR_JACKAL_GLSL
 #define ACTOR_JACKAL_GLSL
 
+// The procedural finish starts from b0 on both canonical paths.
+// Exclude the eye draw, which reuses the head multi bitmap without
+// a change-color source.
+void jackal_rank(uint p, float mask, vec3 cc, inout vec3 diffuse, inout vec3 f0)
+{
+    if (p != 1u && (p < 3u || p > 5u)) return;
+    vec3 dye = pow(mix(vec3(1.), clamp(cc, 0., 1.), clamp(mask, 0., 1.)), vec3(2.2));
+    diffuse *= dye;
+    f0 = min(f0, vec3(.032)) + max(f0 - .032, vec3(0.)) * dye;
+}
+
 #ifndef PT_MAT_SCENERY_FAMILY_JACKAL
 #define PT_MAT_SCENERY_FAMILY_JACKAL 14u
 #endif

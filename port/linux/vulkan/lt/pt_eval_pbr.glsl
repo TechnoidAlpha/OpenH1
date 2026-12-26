@@ -1551,14 +1551,15 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
                 }
                 break;
             case PT_MAT_SCENERY_FAMILY_ELITE:
-                if ((hot.astra_prof <= 5u || hot.astra_prof == 7u) && has_multi)
+                if (hot.astra_prof <= 5u || hot.astra_prof == 7u)
                 {
                     el_eval(ctx, hot, cold, uv0, dux0, duy0, secondary_diffuse, surf);
                     return surf;
                 }
                 break;
             case PT_MAT_SCENERY_FAMILY_GRUNT:
-                if (hot.astra_prof <= 3u && has_multi)
+                // The categorical tag already stores the rank mask.
+                if (hot.astra_prof <= 3u)
                 {
                     gr_eval(ctx, hot, cold, uv0, dux0, duy0, secondary_diffuse, surf);
                     return surf;
@@ -2044,9 +2045,12 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
             sc_in.dpy = ctx.dpy;
             sc_in.dnx = ctx.dnx;
             sc_in.dny = ctx.dny;
-            sc_in.uv = uv0;
-            sc_in.dux = dux0;
-            sc_in.duy = duy0;
+            // R3 builds a new lid in a fixed 256 chart. SOSO animation belongs
+            // to the source bitmap, never to the molded cross or its side walls.
+            bool molded_lid = hot.astra_fam == PT_MAT_SCENERY_FAMILY_PICKUPS && hot.astra_prof == 0u;
+            sc_in.uv = molded_lid ? ctx.st : uv0;
+            sc_in.dux = molded_lid ? ctx.dst_dx : dux0;
+            sc_in.duy = molded_lid ? ctx.dst_dy : duy0;
             sc_in.px = max(ctx.cone_width, 1.0e-5);
             float sc_ground_h = ctx.ground_h;
             if (ctx.rock_ground_plane.w != 0.0 ||
@@ -2089,6 +2093,10 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
                     pbr_apply_chief_mp_paint_primary(uv0, sc_in.bind_pos, sc_in.has_bind_pos,
                         orm_is_synth, norm_a, ctx.inst_cc, sc_out.diffuse, sc_out.f0, sc_out.emission);
                 }
+#endif
+#ifdef SCENERY_DISPATCH_HAS_ACTOR_JACKAL
+                if (hot.astra_fam == PT_MAT_SCENERY_FAMILY_JACKAL && has_multi)
+                    jackal_rank(hot.astra_prof, b2.b, ctx.inst_cc, sc_out.diffuse, sc_out.f0);
 #endif
                 vec3 sc_n = ctx.is_primary ? sc_out.normal
                     : (dot(sc_out.normal, ctx.view_dir) <= 0.0 ? ctx.flat_n : sc_out.normal);

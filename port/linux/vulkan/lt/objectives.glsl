@@ -38,7 +38,8 @@ void ob8_finish(uint p,vec3 base,vec4 orm,uint code,vec3 cc,vec3 si,float gain,
         diffuse=(vec3(.007,.006,.006)+.58*c)*orm.r;
         f0=vec3(.029);
     }else if(z==6u){
-        diffuse=.007+.59*c;f0=vec3(.021);
+        // Printed ammunition art. A common exposure preserves the ink to paper ratio.
+        diffuse=.59*c;f0=vec3(.021);
         emission=.47*mask*c*clamp(si,0.,1.)*clamp(gain,0.,1.);
     }else{
         diffuse=(vec3(.006,.008,.006)+.57*c)*orm.r;

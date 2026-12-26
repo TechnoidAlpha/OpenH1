@@ -18,6 +18,9 @@ bool el_inset(vec2 uv) {
 uint el_zone(uint p,vec2 uv,vec3 mask)
 {
     vec2 q=fract(uv)*256.0;
+    // Unlit change-color texels override approximate skin rectangles.
+    // Keep the separate lamp and chest-glow rules at mixed B/G borders.
+    if (mask.b>.64 && mask.g<=.085) return EL_PLATE;
     if (p==EL_HEAD || p==EL_CRESCENT) {
         // Head green is empty. Pin the small shared white slit, away from jaw teeth.
         if (el_box(q,vec4(216,98,218,106))) return EL_LIGHT;
