@@ -269,6 +269,7 @@ void arch_pbr_eval(
     vec3 emission,
     float raw_spec_mask,
     vec3 retail_f0_perp,
+    vec3 retail_f0_para,
     float retail_base_roughness,
     float curated_rough,
     float curated_refl,
@@ -796,24 +797,41 @@ void arch_pbr_eval(
     }
     else if (faction == ARCH_FACTION_COVENANT)
     {
-        // Covenant nanolaminate hulls: smooth satin-glossy metallic response + subtle pearlescent Fresnel shift
+        // Covenant nanolaminate hulls: smooth satin-glossy metallic response + Bungie's authored
+        // perpendicular/parallel reflection chromaticity (e.g. covenant cor floor lavender-purple
+        // para_tint) + subtle violet-indigo pearlescent Fresnel shift.
         float ndv = clamp(dot(n_out, view_dir), 0.0, 1.0);
         float fres = pow(1.0 - ndv, 3.0);
-        // Subtle Halo CE Covenant iridescent sheen derived gently from retail hue (never garish rainbow)
-        vec3 pearl_target = mix(vec3(0.86, 0.94, 1.12), retail_hue.gbr * 0.25 + vec3(0.82, 0.86, 1.02), 0.45);
-        vec3 pearl_shift = mix(vec3(1.0), pearl_target, fres * 0.38);
+        vec3 cov_auth = max(retail_f0_para, retail_f0_perp);
+        float cov_auth_mx = max(cov_auth.r, max(cov_auth.g, cov_auth.b));
+        float cov_auth_mn = min(cov_auth.r, min(cov_auth.g, cov_auth.b));
+        float cov_auth_sat = cov_auth_mx > 0.02 ? (cov_auth_mx - cov_auth_mn) / cov_auth_mx : 0.0;
+        vec3 cov_auth_hue = cov_auth_mx > 0.02 ? (cov_auth / cov_auth_mx) : vec3(1.0);
+        vec3 cov_pearl_hue = mix(vec3(1.04, 0.84, 1.16), cov_auth_hue * 1.12, cov_auth_sat * 0.65);
+        vec3 pearl_target = mix(cov_pearl_hue, retail_hue.rbg * 0.25 + vec3(0.92, 0.78, 1.08), 0.35);
+        vec3 pearl_shift = mix(vec3(1.0), pearl_target, fres * 0.42);
 
         if (archetype == ARCH_MAT_POLISHED_FLOOR)
         {
             r_lo = 0.14; r_hi = 0.26;
             metal_w = mix(0.68, 0.90, clamp(smask * 0.75 + lut_mask * 0.25, 0.0, 1.0));
-            alloy_f0 = clamp(mix(vec3(0.54, 0.52, 0.68), retail_metal_tint * 0.82, 0.62) * pearl_shift, 0.0, 0.95);
+            // Halo CE's Covenant ship floors (covenant cor floor, covenant plate floor) author a
+            // neutral metallic base map tinted purple by vehicles\banshee\bitmaps\cubemap banshee.
+            // Express that classic look physically via anodized royal-violet conductor F0/F90 and
+            // luminance-neutral anodized base tint so reflections stay crisp while carrying Bungie's
+            // unmistakable Covenant purple sheen across a50 and d20.
+            vec3 cov_violet_f0 = vec3(0.66, 0.26, 0.92);
+            if (cov_auth_sat > 0.12)
+                cov_violet_f0 = mix(cov_violet_f0, cov_auth_hue * 0.88, cov_auth_sat * 0.50);
+            alloy_f0 = clamp(mix(cov_violet_f0, retail_metal_tint * vec3(0.86, 0.44, 1.05), 0.25) * pearl_shift, 0.0, 0.96);
+            base_col *= vec3(1.14, 0.68, 1.38);
         }
         else if (archetype == ARCH_MAT_TRIM_STRIP)
         {
             r_lo = 0.14; r_hi = 0.28;
             metal_w = mix(0.74, 0.92, smask);
-            alloy_f0 = clamp(mix(vec3(0.62, 0.58, 0.76), retail_metal_tint * 0.86, 0.60) * pearl_shift, 0.0, 0.95);
+            vec3 cov_trim_f0 = mix(vec3(0.62, 0.54, 0.78), cov_auth_hue * 0.84, cov_auth_sat * 0.55);
+            alloy_f0 = clamp(mix(cov_trim_f0, retail_metal_tint * 0.86, 0.50) * pearl_shift, 0.0, 0.95);
         }
         else if (archetype == ARCH_MAT_COPPER_ALLOY)
         {
@@ -839,9 +857,13 @@ void arch_pbr_eval(
         {
             r_lo = 0.16; r_hi = 0.34;
             metal_w = mix(0.62, 0.86, clamp(smask * 0.75 + lut_mask * 0.25, 0.0, 1.0));
-            alloy_f0 = clamp(mix(vec3(0.52, 0.49, 0.66), retail_metal_tint * 0.80, 0.64) * pearl_shift, 0.0, 0.95);
+            vec3 cov_panel_f0 = mix(vec3(0.52, 0.46, 0.68), cov_auth_hue * 0.78, cov_auth_sat * 0.45);
+            alloy_f0 = clamp(mix(cov_panel_f0, retail_metal_tint * 0.80, 0.55) * pearl_shift, 0.0, 0.95);
         }
-        alloy_f90 = clamp(mix(vec3(0.96), alloy_f0 * vec3(0.94, 0.98, 1.08), 0.25), 0.0, 1.0);
+        vec3 cov_f90_tint = (archetype == ARCH_MAT_POLISHED_FLOOR)
+            ? vec3(0.84, 0.50, 1.00)
+            : (mix(alloy_f0, cov_auth_hue, cov_auth_sat * 0.55) * vec3(1.02, 0.90, 1.10));
+        alloy_f90 = clamp(mix(vec3(0.96), cov_f90_tint, archetype == ARCH_MAT_POLISHED_FLOOR ? 0.65 : 0.35), 0.0, 1.0);
     }
     else if (faction == ARCH_FACTION_UNSC)
     {

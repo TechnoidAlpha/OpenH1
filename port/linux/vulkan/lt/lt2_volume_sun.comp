@@ -181,10 +181,13 @@ vec3 volume_beam_through(vec3 origin, vec3 d, float t_max, uvec3 skip, uint emit
     return vec3(0.0);
 }
 
-// Deterministic static spatial Interleaved Gradient Noise locked to texel coordinates (no frame_idx):
-// VOLUME_SUN has no temporal filter, so static IGN eliminates frame-to-frame shimmer on camera pan.
+// Isotropic 64x64 Ulichney Void-and-Cluster blue noise locked to texel coordinates (no frame_idx):
+// eliminates IGN's ~28-degree tilted regular checkerboard lattice at half-res (vol_scale=2 -> 4x 4K upsample)
+// while keeping zero frame-to-frame shimmer on static volumetric beams & sun-in-fog edges.
 float volume_hash(ivec2 texel)
 {
+    if (textureSize(lt2_float[LT2_IMAGE_BLUE_NOISE], 0).x >= 64)
+        return texelFetch(lt2_float[LT2_IMAGE_BLUE_NOISE], texel & 63, 0).r;
     return fract(52.9829189 * fract(dot(vec2(texel) + 0.5, vec2(0.06711056, 0.00583715))));
 }
 
@@ -565,7 +568,7 @@ vec3 volume_sun(ivec2 pixel, ivec2 texel, float seen, bool surface_present)
 // sigma: 2.5e-3 a world unit)
 #define LT2_BEAM_AIR 0.0025
 #endif
-#define BEAM_STEPS 6
+#define BEAM_STEPS 8
 #define BEAM_FLASHLIGHT_STEPS 4
 // (a light listed with no range reaches as far as the lights' lists take it: xgpu_vulkan_lt2_lights_grid.h's
 // LT2_RANGE_MOST)
@@ -959,22 +962,34 @@ vec3 volume_beams(ivec2 pixel, ivec2 texel, float seen)
         int steps = is_flashlight ? BEAM_FLASHLIGHT_STEPS : (has_gel ? 8 : static_steps);
         float inv_steps = 1.0 / float(steps);
         float da = (a1 - a0) * inv_steps;
+        float inv_da = 1.0 / max(da, 1.0e-6);
         float min_step_lum = VOL_SPEC_INTEGRATED ? 2.0e-5 : 1.0e-5;
         bool use_planar = fogged && (fog.planar.y > 0.0) &&
             ((fog.plane.w - dot(fog.plane.xyz, eye)) > 0.0 || (fog.plane.w - dot(fog.plane.xyz, lamp)) > 0.0);
         float t_lo_carry = t0;
+        bool prev_valid = false;
+        float prev_angle = a0;
+        vec3 prev_through = vec3(1.0);
+        vec3 prev_contrib = vec3(0.0);
         for (int k = 0; k < steps; k++)
         {
-            // Uniformly shifted stratified quadrature: integrates smooth cone bell curves
-            // with near-zero texel-to-texel variance (periodic trapezoid) while keeping
-            // full IGN dithering across shadow discontinuities (zero marching bands).
-            float angle = a0 + (float(k) + offset) * da;
+            // Analytical midpoint quadrature with 2-step shadow-edge bisection:
+            // - Smooth unoccluded cone interiors have ZERO jitter noise or IGN checkerboarding
+            //   even at vol_scale=2 (960x540 -> 4K) without temporal filtering.
+            // - Whenever visibility transitions between adjacent steps (doorways, ceiling beams,
+            //   hanging pipes), 2 bisection rays locate the exact shadow edge to 1/4 step (1/32 cone)
+            //   with isotropic blue-noise sub-cell dither, cutting edge variance ~16x at 0 cost
+            //   on unoccluded intervals.
+            float angle = a0 + (float(k) + 0.5) * da;
             float along = tan(angle), t = tc + h * along;
             vec3 x = eye + unit * t, to = lamp - x;
             float d2 = dot(to, to);
             float d = sqrt(d2);
             if (has_gel && !(d > max(radius * 0.5, 0.05)))
+            {
+                prev_valid = false;
                 continue;
+            }
             vec3 dir = d > 1.0e-4 ? (to / d) : -axis;
             vec3 e;
             if (has_gel && row < 65535u)
@@ -985,7 +1000,10 @@ vec3 volume_beams(ivec2 pixel, ivec2 texel, float seen)
                 float fc_len = length(from_cone);
                 float cos_a = fc_len > 1.0e-4 ? dot(axis, from_cone / fc_len) : 1.0;
                 if (cos_a <= outer_cos)
+                {
+                    prev_valid = false;
                     continue;
+                }
                 float cone = lt2_cone_ramp(cos_a, inner_cos, outer_cos);
                 // Smooth quadratic cone roll-off for silky natural volumetric spotlight edges.
                 cone *= cone;
@@ -993,13 +1011,20 @@ vec3 volume_beams(ivec2 pixel, ivec2 texel, float seen)
                 e = c_outer.rgb * (cone * cos_a * win / (d2 + r_core * r_core));
             }
             if (!(lt2_luminance(e) > 1.0e-5))
+            {
+                prev_valid = false;
                 continue;
+            }
             // Soft near-lens ramp prevents discrete marching bands right at vehicle headlights,
-            // and keeps the player's own flashlight beam unobtrusive near the camera/weapon.
+            // prevents recessed spotlight cups (b40_spotlight/pitlights, t_near=0) from bleaching
+            // their own dark metal housings into opaque cyan blobs, and keeps the player's own
+            // flashlight beam unobtrusive near the camera/weapon.
             if (is_flashlight)
                 e *= smoothstep(0.65, 2.8, d) * 0.42;
             else if (has_gel)
                 e *= smoothstep(0.06, 0.42, d);
+            else
+                e *= smoothstep(0.08, 0.48, d);
 
             float sigma = LT2_BEAM_AIR * dens_scale, transmittance = 1.0;
             if (!has_gel && !is_flashlight)
@@ -1026,10 +1051,13 @@ vec3 volume_beams(ivec2 pixel, ivec2 texel, float seen)
             float cos_v = dot(dir, unit);
             float phase = is_flashlight ? max(0.55 + 0.85 * g * max(-cos_v, 0.0), 0.35) :
                 has_gel ? max(1.0 + 3.0 * g * cos_v, 0.0) :
-                (0.65 + 0.55 * min(pt_media_hg_phase(cos_v, g), 3.0));
+                (0.65 + 0.55 * min(pt_media_hg_phase(cos_v, g), 1.8));
             float step_weight = sigma * transmittance * phase * h * (1.0 + along * along);
             if (!(lt2_luminance(e) * step_weight * da > min_step_lum))
+            {
+                prev_valid = false;
                 continue;
+            }
             float shadow_d = max(d - max(radius, 0.08), 0.0);
             // A first-person flashlight sits beside the camera eye; when the shadow ray back
             // to the lamp is collinear with the already-unoccluded primary ray, visibility is 1.
@@ -1042,9 +1070,56 @@ vec3 volume_beams(ivec2 pixel, ivec2 texel, float seen)
                 else
                     through = volume_beam_through(x, dir, shadow_d, skip, emitter);
             }
-            light_sum += e * through * step_weight;
+            vec3 contrib = e * step_weight;
+            light_sum += contrib * through;
+
+            // Exact 2-step binary bisection whenever shadow visibility transitions across [prev_angle, angle]
+            if (prev_valid && any(greaterThan(abs(through - prev_through), vec3(0.05))))
+            {
+                float lo = prev_angle, hi = angle;
+                for (int bi_s = 0; bi_s < 2; ++bi_s)
+                {
+                    float mid_a = 0.5 * (lo + hi);
+                    float mid_t = tc + h * tan(mid_a);
+                    vec3 mx = eye + unit * mid_t;
+                    vec3 mto = lamp - mx;
+                    float md = length(mto);
+                    float msd = max(md - max(radius, 0.08), 0.0);
+                    vec3 mthr = vec3(1.0);
+                    if (msd > 0.02)
+                    {
+                        vec3 mdir = md > 1.0e-4 ? (mto / md) : -axis;
+                        if (VOL_SPEC_BEAMS_STATIC || (!has_gel && !is_flashlight))
+                            mthr = vec3(volume_beam_through_opaque(mx, mdir, msd));
+                        else
+                            mthr = volume_beam_through(mx, mdir, msd, skip, emitter);
+                    }
+                    if (all(lessThanEqual(abs(mthr - prev_through), vec3(0.05))))
+                        lo = mid_a;
+                    else
+                        hi = mid_a;
+                }
+                float edge_a = mix(lo, hi, offset);
+                float shift = clamp((edge_a - 0.5 * (prev_angle + angle)) * inv_da, -0.5, 0.5);
+                light_sum += (prev_through - through) * (0.5 * (prev_contrib + contrib)) * shift;
+            }
+            prev_valid = true;
+            prev_angle = angle;
+            prev_through = through;
+            prev_contrib = contrib;
         }
-            sum += 0.25 * light_sum * da;
+        vec3 beam_rgb = 0.25 * light_sum * da;
+        if (!has_gel && !is_flashlight)
+        {
+            // Physical clear-air scattering luminance shoulder (matching vol_eval_sun_shafts):
+            // preserves full chromaticity & silky distant shafts while preventing hyper-dense
+            // up-close fixtures (e.g. looking straight down into recessed floor spotlights) from
+            // bleaching dark metal housings into opaque glowing polygons.
+            float bl = lt2_luminance(beam_rgb);
+            if (bl > 0.24)
+                beam_rgb *= (0.24 + 0.28 * (bl - 0.24) / (bl - 0.24 + 0.28)) / bl;
+        }
+        sum += beam_rgb;
         }
     }
     return sum;

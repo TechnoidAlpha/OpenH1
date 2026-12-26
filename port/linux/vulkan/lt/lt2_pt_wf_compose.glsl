@@ -261,7 +261,7 @@ void wf_compose_sky(ivec2 pixel, bool clear_flag, bool air_on, bool rr_target)
                 clear_lin = vec3(0.0);
             vec3 out_lin = clamp(clear_lin, vec3(0.0), vec3(512.0));
             imageStore(lt2_float_out[LT2_IMAGE_COMPOSE_OUT], pixel, vec4(out_lin, 1.0));
-            wf_compose_store_pre_transp_bias(pixel, out_lin, any(greaterThan(pt_shafts, vec3(1.0e-5))) ? 0.35 : 0.85);
+            wf_compose_store_pre_transp_bias(pixel, out_lin, any(greaterThan(pt_shafts, vec3(1.0e-5))) ? 0.05 : 0.85);
             return;
         }
     }
@@ -294,7 +294,7 @@ void wf_compose_sky(ivec2 pixel, bool clear_flag, bool air_on, bool rr_target)
     // flushes transient plasma/explosion/particle streaks off the sky in 1-2 frames instead of
     // dragging stale history across the moon along sky motion vectors; keep 0.35 when 1-spp
     // stochastic sun shafts are present so shafts still denoise smoothly.
-    wf_compose_store_pre_transp_bias(pixel, sky_out_lin, has_shafts ? 0.35 : 0.85);
+    wf_compose_store_pre_transp_bias(pixel, sky_out_lin, has_shafts ? 0.05 : 0.85);
 }
 
 void wf_compose_opaque_at_em(ivec2 pixel, uvec4 words, vec3 point_in, bool have_point,

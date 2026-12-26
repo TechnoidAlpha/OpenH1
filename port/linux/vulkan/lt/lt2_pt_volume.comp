@@ -23,6 +23,9 @@
 #define LT2_OWN vec4 plane; vec4 fog_params; vec4 planar_col; vec4 sky_open; vec4 atmo_params; vec4 atmo_col; uvec4 seed; vec4 strata;
 #include "lt2_common.glsl"
 #include "lt2_lights.glsl"
+#define LT2_DIRECT_NO_TILES
+#include "lt2_direct.glsl"
+#include "lt2_ray_vis.glsl"
 #include "lt2_pt_sharc.glsl"
 #include "lt2_fog_sim.glsl"
 #include "lt2_pt_media.glsl"
@@ -91,6 +94,24 @@ float vol_shadow(vec3 origin, vec3 d, float t_max)
         gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT,
         VOL_SHADOW_MASK, origin, 0.015, d, t_max))
     {
+    }
+    return rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT ? 1.0 : 0.0;
+}
+
+// Sun-shaft shadow ray: alpha-cutout-aware within 48 wu so tree foliage casts dappled leafy rays
+// instead of solid rectangular quad shadows, falling back to pure hardware-opaque beyond 48 wu.
+float vol_shadow_sun(vec3 origin, float view_dist, vec3 d, float t_max)
+{
+    if (!(t_max > 0.02))
+        return 1.0;
+    bool far_opaque = (view_dist > 48.0);
+    uint rflags = gl_RayFlagsTerminateOnFirstHitEXT | (far_opaque ? gl_RayFlagsOpaqueEXT : 0u);
+    rayQueryEXT q;
+    LT2_RAY_WALK(q, rayQueryInitializeEXT(q, scene, rflags, VOL_SHADOW_MASK, origin, 0.015, d, t_max))
+    {
+        uint glass;
+        if (lt2_ray_vis_blocks_candidate(q, glass))
+            rayQueryConfirmIntersectionEXT(q);
     }
     return rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT ? 1.0 : 0.0;
 }
@@ -168,9 +189,9 @@ vec3 vol_eval_sun_shafts(vec3 eye, vec3 v, float dist, ivec2 pixel, inout bool h
         vec3 p_s = eye + v * t_s;
         float w_s = dT * lt2_volume_height_rho(p_s.z, st);
         if (w_s * mie > 1.0e-5)
-            lit_integral = vol_shadow(p_s, sdir, 144.0) * w_s;
+            lit_integral = vol_shadow_sun(p_s, t_s, sdir, 144.0) * w_s;
     }
-    else
+    else if (PT_VOL_SPEC_INTEGRATED)
     {
         float T_mid = 0.5 * (T_min + T_max);
         float dT_half = 0.5 * dT;
@@ -180,14 +201,48 @@ vec3 vol_eval_sun_shafts(vec3 eye, vec3 v, float dist, ivec2 pixel, inout bool h
         vec3 p_s0 = eye + v * t_s0;
         float w0 = dT_half * lt2_volume_height_rho(p_s0.z, st);
         if (w0 * mie > 1.0e-5)
-            lit_integral += vol_shadow(p_s0, sdir, 144.0) * w0;
+            lit_integral += vol_shadow_sun(p_s0, t_s0, sdir, 144.0) * w0;
 
         float T_s1 = mix(T_mid, T_max, bnA.y);
         float t_s1 = clamp(-log(max(T_s1, 1.0e-6)) * inv_sigma_a, t_min, t_max);
         vec3 p_s1 = eye + v * t_s1;
         float w1 = dT_half * lt2_volume_height_rho(p_s1.z, st);
         if (w1 * mie > 1.0e-5)
-            lit_integral += vol_shadow(p_s1, sdir, 144.0) * w1;
+            lit_integral += vol_shadow_sun(p_s1, t_s1, sdir, 144.0) * w1;
+    }
+    else
+    {
+        // Discrete RT GPUs: 4 equal-energy transmittance strata using all 4 channels of bnA
+        // (0 extra blue-noise reads, 4x lower variance across high-frequency tree canopy gaps).
+        float dT_q = 0.25 * dT;
+        float T0 = T_min;
+        float T1 = mix(T_min, T_max, 0.25);
+        float T2 = mix(T_min, T_max, 0.50);
+        float T3 = mix(T_min, T_max, 0.75);
+
+        float t_s0 = clamp(-log(max(mix(T0, T1, bnA.x), 1.0e-6)) * inv_sigma_a, t_min, t_max);
+        vec3 p_s0 = eye + v * t_s0;
+        float w0 = dT_q * lt2_volume_height_rho(p_s0.z, st);
+        if (w0 * mie > 1.0e-5)
+            lit_integral += vol_shadow_sun(p_s0, t_s0, sdir, 144.0) * w0;
+
+        float t_s1 = clamp(-log(max(mix(T1, T2, bnA.y), 1.0e-6)) * inv_sigma_a, t_min, t_max);
+        vec3 p_s1 = eye + v * t_s1;
+        float w1 = dT_q * lt2_volume_height_rho(p_s1.z, st);
+        if (w1 * mie > 1.0e-5)
+            lit_integral += vol_shadow_sun(p_s1, t_s1, sdir, 144.0) * w1;
+
+        float t_s2 = clamp(-log(max(mix(T2, T3, bnA.z), 1.0e-6)) * inv_sigma_a, t_min, t_max);
+        vec3 p_s2 = eye + v * t_s2;
+        float w2 = dT_q * lt2_volume_height_rho(p_s2.z, st);
+        if (w2 * mie > 1.0e-5)
+            lit_integral += vol_shadow_sun(p_s2, t_s2, sdir, 144.0) * w2;
+
+        float t_s3 = clamp(-log(max(mix(T3, T_max, bnA.w), 1.0e-6)) * inv_sigma_a, t_min, t_max);
+        vec3 p_s3 = eye + v * t_s3;
+        float w3 = dT_q * lt2_volume_height_rho(p_s3.z, st);
+        if (w3 * mie > 1.0e-5)
+            lit_integral += vol_shadow_sun(p_s3, t_s3, sdir, 144.0) * w3;
     }
 
     if (!(lit_integral > 1.0e-5))

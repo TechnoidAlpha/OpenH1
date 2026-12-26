@@ -1110,7 +1110,8 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
         // (zero 10% black-floor washout and zero chroma clamping on consoles/NAV screens), while
         // keeping high-power architectural ceiling lamps matching their calibrated radiosity radiance.
         vec3 tex_lin_em = pow(texture_result, vec3(2.2));
-        vec3 emission = pow(illum * texture_result, vec3(2.2));
+        vec3 illum_tex = has_si_color ? mix(vec3(0.55), texture_result, 0.55) : texture_result;
+        vec3 emission = pow(illum * illum_tex, vec3(2.2));
         if (has_rad)
         {
             vec3 rad = max(cold.emit_rad, vec3(0.0));
@@ -1126,7 +1127,7 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
                     float si_peak = max(illum.r, max(illum.g, illum.b));
                     float si_mn = min(illum.r, min(illum.g, illum.b));
                     float si_sat = si_peak > 1.0e-3 ? (si_peak - si_mn) / si_peak : 0.0;
-                    float si_mask = pow(clamp(si_peak * mix(0.25, 1.18, tex_g), 0.0, 1.25), 1.45);
+                    float si_mask = pow(clamp(si_peak * mix(0.65, 1.18, tex_g), 0.0, 1.25), 1.25);
                     float chroma_keep = clamp(max(tex_sat, si_sat) * 1.4, 0.0, 1.0);
                     vec3 si_col = emission / max(dot(emission, vec3(0.2126, 0.7152, 0.0722)), 1.0e-4);
                     vec3 rad_dir = rad / rad_lum;
@@ -1313,7 +1314,7 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
                     ctx.world_pos, ctx.eye, ctx.view_dir, ctx.geo_n, shaded,
                     ctx.tbn, ctx.dpx, ctx.dpy, ctx.dnx, ctx.dny, max(ctx.cone_width, 1.0e-5),
                     t0.rgb, max(diffuse, vec3(0.0)), max(emission, vec3(0.0)),
-                    raw_mask, hot.f0_perp, hot.base_roughness, cur_r, cur_refl, is_conductor, spec_tint, hot.finish_flags,
+                    raw_mask, hot.f0_perp, hot.f0_para, hot.base_roughness, cur_r, cur_refl, is_conductor, spec_tint, hot.finish_flags,
                     arch_diff, arch_n, arch_rough, arch_f0, arch_f90);
             }
 
@@ -1966,7 +1967,7 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
                     ctx.world_pos, ctx.eye, ctx.view_dir, ctx.geo_n, shaded,
                     ctx.tbn, ctx.dpx, ctx.dpy, ctx.dnx, ctx.dny, max(ctx.cone_width, 1.0e-5),
                     b0.rgb, max(diffuse, vec3(0.0)), max(emission, vec3(0.0)),
-                    raw_mask, hot.f0_perp, hot.base_roughness, cur_r, cur_refl, is_conductor, spec_tint, hot.finish_flags,
+                    raw_mask, hot.f0_perp, hot.f0_para, hot.base_roughness, cur_r, cur_refl, is_conductor, spec_tint, hot.finish_flags,
                     arch_diff, arch_n, arch_rough, arch_f0, arch_f90);
             }
 

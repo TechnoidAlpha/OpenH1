@@ -69,18 +69,27 @@ void pt_change_sharc_adapt(vec3 rad_old, vec3 rad_new, uint n_new, uint hist_n, 
 
     if (in_dyn)
     {
-        // Require a meaningful linear radiance delta so dim-corridor 2-sample MC noise never
-        // spuriously flushes converged static walls down to 2-sample history, while genuine
-        // dynamic flashes (flashlight, plasma bolt, grenade, opening door) still snap in 1-2 frames.
-        bool dyn_meaningful = any(greaterThan(delta, vec3(0.035))) ||
-            (n_new >= 4u && any(greaterThan(delta, vec3(0.020))));
-        if (hist_n >= 2u && n_new >= 2u && dyn_meaningful &&
-            (rel_div > 0.35 || (flash_ended && rel_div > 0.22)))
+        // Require a multi-sample, meaningful linear radiance delta plus 2-frame confirmation
+        // before flushing history or relaxing outlier clamps. Prevents high-contrast shadow/chamfer
+        // edge voxels inside dynamic-light reach from entering a 2-sample relaxation oscillation,
+        // while genuine dynamic flashes (flashlight, plasma bolt, grenade, door) still adapt in 2-3 frames.
+        bool dyn_meaningful = n_new >= 6u && any(greaterThan(delta, vec3(0.05))) &&
+            (rel_div > 0.45 || (flash_ended && rel_div > 0.30));
+        if (hist_n >= 4u && dyn_meaningful)
         {
             out_state = SHARC_CHANGED;
-            out_hist_limit = (rel_div > 0.50 || flash_ended || prev_state == SHARC_CHANGED) ? 2u : 4u;
-            out_max_new_w = 6u;
-            out_relax_clamp = true;
+            if (prev_state == SHARC_CHANGED)
+            {
+                out_hist_limit = 6u;
+                out_max_new_w = 6u;
+                out_relax_clamp = true;
+            }
+            else
+            {
+                out_hist_limit = min(max_h, 16u);
+                out_max_new_w = 4u;
+                out_relax_clamp = false;
+            }
         }
         else if (has_dyn)
         {
@@ -113,49 +122,21 @@ void pt_change_sharc_adapt(vec3 rad_old, vec3 rad_new, uint n_new, uint hist_n, 
         return;
     }
 
-    // 2. Sudden drop (flash/explosion/flicker ended): multi-sample drops are never upward MC fireflies,
-    //    so flush stale bright history promptly in 1-2 frames. On static cells, guard against low-sample
-    //    partial-sky crevice dropouts where 3 samples can draw zero sky hits and flush converged history.
-    if (hist_n >= 4u && n_new >= 3u && old_lum > 0.05 && new_lum < old_lum * 0.65 &&
-        (old_lum - new_lum) > 0.05 && (n_new >= 6u || old_lum > 0.20))
-    {
-        out_state = SHARC_CHANGED;
-        if (prev_state == SHARC_CHANGED || (n_new >= 6u && new_lum < old_lum * 0.50))
-        {
-            out_hist_limit = 2u;
-            out_max_new_w = 8u;
-        }
-        else
-        {
-            out_hist_limit = 4u;
-            out_max_new_w = 6u;
-        }
-        out_relax_clamp = true;
-        return;
-    }
-
-    // 3. Sharp upward jump or chromatic shift (indirect bounce from distant explosion, opening door,
-    //    flickering bridge light): require >= 6 samples and meaningful delta so dark-corridor MC
-    //    variance cannot spuriously flush converged static cells down to 2-sample history.
-    if (hist_n >= 4u && n_new >= 6u && rel_div > 0.45 && any(greaterThan(delta, vec3(0.06))))
+    // 2. Confirmed static lighting shift (opening door, distant explosion bounce, lamp toggle):
+    //    Require >= 12 samples AND 2 consecutive frames (prev_state == SHARC_CHANGED) before
+    //    flushing converged history or relaxing firefly clamping. A single noisy refresh batch
+    //    on a bimodal sunlit/shadow edge or 45-degree chamfer must never flush a 64-sample cell
+    //    down to 2-4 samples (which otherwise forms a frame-to-frame relaxation oscillator).
+    bool static_drop = old_lum > 0.10 && new_lum < old_lum * 0.55 && (old_lum - new_lum) > 0.08;
+    bool static_jump = any(greaterThan(delta, 0.12 + 0.65 * scale));
+    if (hist_n >= 8u && n_new >= 12u && (static_drop || static_jump))
     {
         out_state = SHARC_CHANGED;
         if (prev_state == SHARC_CHANGED)
         {
-            out_hist_limit = (rel_div > 0.50) ? 2u : 4u;
-            out_max_new_w = 8u;
-            out_relax_clamp = true;
-        }
-        else if (n_new >= 8u && rel_div > 0.55)
-        {
-            out_hist_limit = 4u;
+            out_hist_limit = 8u;
             out_max_new_w = 6u;
             out_relax_clamp = true;
-        }
-        else
-        {
-            out_hist_limit = min(max_h, 12u);
-            out_max_new_w = 4u;
         }
     }
 }

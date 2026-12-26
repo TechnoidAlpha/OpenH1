@@ -121,6 +121,35 @@ void ua7_eval(PbrEvalContext ctx,PbrMatHot hot,PbrMatCold cold,vec2 uv,vec2 dx,v
         }
         return;
     }
+    // Refined metal, chart 8: sealed analytical side status window (green segmented gauge
+    // + witness dot behind curved refracting glass, inverted from ua7_chart id==8).
+    if(p==14u){
+        vec2 px=uv*2048.;
+        if(px.x>=341. && px.x<682. && px.y>=1280. && px.y<1536.){
+            vec2 uv512=vec2(-62.89939727,-249.37099260)+
+                clamp((px-vec2(349.,1288.))/vec2(325.,240.),0.,1.)*vec2(59.23527886,114.73612573);
+            float q0=(-uv512.x*(1./128.)-.02)*(1./.96);
+            float q1=(((uv512.y*(1./512.)+1.)*4.-2.)-.02)*(1./.96);
+            vec2 s_mm=vec2((q0-.25)*20.,(q1-.5)*16.);
+            const vec2 grad_s=vec2(-60.75413216,127.48458415);
+            vec2 du_s=dx*grad_s, dv_s=dy*grad_s;
+            vec2 fw_s=ctx.has_derivs?max(abs(du_s)+abs(dv_s),vec2(.02)):vec2(.08);
+            vec3 n=sn_safe_norm(ctx.geo_n,ctx.flat_n);
+            vec3 U,B,mapped;
+            float iu,iv;
+            sn_chart_basis(n,ctx.dpx,ctx.dpy,du_s*(1./512.),dv_s*(1./512.),
+                           ctx.has_derivs,-ctx.tbn[0],ctx.tbn[1],U,B,iu,iv);
+            sn_status_window(s_mm,fw_s,mat3(U,n,B),n,ctx.view_dir,
+                             s.diffuse,s.emission,mapped,s.roughness,s.f0,s.f90);
+            s.authored_rough=true;
+            s.disable_toksvig=true;
+            if(!secondary_diffuse){
+                if(dot(mapped,ctx.flat_n)<0.) mapped=-mapped;
+                s.normal=dot(mapped,ctx.view_dir)>0.?mapped:ctx.flat_n;
+            }
+            return;
+        }
+    }
     uvec3 grid=ua7_layout(p);
     float side=float(grid.y);
     float lod=clamp(log2(max(1.,side*max(length(dx),length(dy)))),0.,log2(side));

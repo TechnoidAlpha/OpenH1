@@ -524,7 +524,7 @@ void compose_rr_sky(ivec2 pixel, bool clear_flag, bool air_on, bool rr_target)
                 clear_lin = vec3(0.0);
             vec3 out_lin = clamp(clear_lin, vec3(0.0), vec3(512.0));
             imageStore(lt2_float_out[LT2_IMAGE_COMPOSE_OUT], pixel, vec4(out_lin, 1.0));
-            wf_compose_store_pre_transp_bias(pixel, out_lin, any(greaterThan(pt_shafts, vec3(1.0e-5))) ? 0.35 : 0.85);
+            wf_compose_store_pre_transp_bias(pixel, out_lin, any(greaterThan(pt_shafts, vec3(1.0e-5))) ? 0.05 : 0.85);
             return;
         }
     }
@@ -553,7 +553,7 @@ void compose_rr_sky(ivec2 pixel, bool clear_flag, bool air_on, bool rr_target)
     {
         sky_out_lin = max(lt2_fetch(LT2_IMAGE_COMPOSE_OUT, pixel).rgb, vec3(0.0));
     }
-    wf_compose_store_pre_transp_bias(pixel, sky_out_lin, has_shafts ? 0.35 : 0.85);
+    wf_compose_store_pre_transp_bias(pixel, sky_out_lin, has_shafts ? 0.05 : 0.85);
 }
 
 void compose_rr_opaque(ivec2 pixel, float depth0, uint owner, vec3 point_in, bool have_point,
