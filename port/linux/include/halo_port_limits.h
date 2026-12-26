@@ -105,7 +105,7 @@ takes it for a newer version and does not join. Raise it with any change to
 what a Standard game's machines send each other, and with every raise of
 HALO_PORT_NETWORK_VERSION: HALO_PORT_STANDARD_BASE_VERSION is the network
 version it was last raised for, and the build fails until they agree. */
-#define HALO_PORT_STANDARD_NETWORK_VERSION 43
+#define HALO_PORT_STANDARD_NETWORK_VERSION 44
 /* (1: the rate agreed; 2: the players' sub-steps sent, network_substeps.c;
 3: OpenCE players in the game, network_standard.c's mixed games; 4: a
 player moved to the other team by the host, network_host_controls.c; 5:
@@ -219,7 +219,8 @@ host's inventory marks the swap's weapons (distributed_inventory's swap_given,
 network_objects.c), which an older client's ally never readies; 43: a
 multiplayer host collects the dead bodies past game.max_bodies (12), the
 oldest no person sees first (garbage_bodies.c); its game state differs from an
-older host's.
+older host's; 44: host-synced Time of Day preset and day cycle
+(network_time_of_day.c, _distributed_message_time_of_day).
 Legacy games, and what an OpenCE machine sees, are unchanged) */
 #define HALO_PORT_STANDARD_BASE_VERSION 44
 #define HALO_PORT_STANDARD_VERSION_BIT 0x8000

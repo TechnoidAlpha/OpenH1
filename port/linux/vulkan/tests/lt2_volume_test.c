@@ -102,8 +102,14 @@ void xgpu_vulkan_image_upload(struct xgpu_vulkan_image *image, uint32_t level, u
 	(void)bytes_per_image;
 }
 int xgpu_vulkan_pt_on(void) { return 0; }
+int xgpu_vulkan_lt2_photo_mode_active(void) { return 0; }
+int xgpu_vulkan_lt2_pt_unbiased(void) { return 0; }
 int xgpu_vulkan_lt2_lights_air_reprojected(void) { return 0; }
-void xgpu_vulkan_capabilities(struct xgpu_vulkan_capabilities *capabilities) { memset(capabilities, 0, sizeof(*capabilities)); }
+void xgpu_vulkan_capabilities(struct xgpu_vulkan_capabilities *capabilities)
+{
+	memset(capabilities, 0, sizeof(*capabilities));
+	capabilities->pt_recommended = 1;
+}
 uint64_t xgpu_vulkan_frame_number(void) { return 1; }
 int xgpu_vulkan_lt2_bake_holding(void) { return 0; }
 int xgpu_vulkan_lt2_bake_lattice(void) { return 0; }
@@ -202,7 +208,7 @@ int xgpu_vulkan_lt2_dispatch(struct xgpu_vulkan_lt2_frame *frame, const char *ke
 	(void)frame;
 	assert(size == sizeof(last) && groups[2] == 1);
 	memcpy(&last, parameters, sizeof(last));
-	if (!strcmp(kernel, "lt2_volume_grid.comp"))
+	if (!strncmp(kernel, "lt2_volume_grid.comp@", 21))
 	{
 		assert(written[0] == VOLUME_GRID && written[1] == VOLUME_EDGES && count == 2);
 		grid_dispatches++;
