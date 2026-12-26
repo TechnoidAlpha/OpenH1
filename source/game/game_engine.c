@@ -7563,7 +7563,9 @@ boolean game_engine_should_end_game(
 	goes on to its limits, for bots the host adds back or players who join
 	it in progress. The Xbox's game ended when the others quit, and a game
 	no bot left still does */
-	if (game_engine && !multiple_teams_alive() && !game_engine_port_bot_left())
+	/* port: nor a Duel game while anyone is in it: the one left waits for
+	the next opponent (duel.c) */
+	if (game_engine && !multiple_teams_alive() && !game_engine_port_bot_left() && !duel_waits_for_opponent())
 		should_end_game = TRUE;
 	/* port: the gametype's time limit (game_variant_options) */
 	if (game_engine && game_variant_options_get()->time_limit > 0 &&
