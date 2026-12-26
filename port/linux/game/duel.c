@@ -226,6 +226,13 @@ boolean duel_player_waiting(
 	return duel_active() && player && player->unit_index == NONE && !player->quit_out_of_game;
 }
 
+boolean duel_player_in_round(
+	long player_index)
+{
+	return duel_active() && duel_rules_fighter_side(&duel.rules, duel_slot(player_index)) != NONE &&
+		(duel.rules.phase == DUEL_RULES_PHASE_COUNTDOWN || duel.rules.phase == DUEL_RULES_PHASE_FIGHT);
+}
+
 void duel_dead_camera(
 	struct dead_camera *camera)
 {

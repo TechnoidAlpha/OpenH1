@@ -68,6 +68,7 @@ the fire it models when a beacon goes dark.
 #include "text/unicode.h"
 #include "units/units.h"
 #include "units/unit_control_data.h"
+#include "bots.h"
 #include "game_modes.h"
 #include "glassed_ai.h"
 #include "glassed_map.h"
@@ -586,6 +587,53 @@ void royale_request_spawn(
 
 	if (slot != NONE)
 		royale.spawn_requested[slot] = TRUE;
+}
+
+/* ---- the bots (network_server_manager.c) */
+
+boolean royale_bots_settled(
+	long quit_ticks)
+{
+	/* (ten ticks more, so the leaving and the draw are never on one tick) */
+	return royale_active() && (royale.rules.phase != ROYALE_RULES_PHASE_LOBBY ||
+		royale.settings.lobby_ticks - royale.rules.phase_time <= quit_ticks + 10);
+}
+
+/* (pure) a bot's place in the order a full game gives them up in, by its
+state, its squadmate's (ROYALE_RULES_NONE for none), and whether that is a
+person */
+static long royale_leave_rank_rule(
+	byte state,
+	byte mate_state,
+	boolean mate_person)
+{
+	long rank;
+
+	if (state == ROYALE_RULES_NONE || state == ROYALE_RULES_ELIMINATED)
+		return 0;
+	if (state == ROYALE_RULES_SPECTATING)
+		rank = 1;
+	else
+		rank = royale_rules_out(mate_state) ? 3 : 2;
+	return mate_person ? rank + 3 : rank;
+}
+
+long royale_bot_leave_rank(
+	long player_index)
+{
+	long slot = royale_slot(player_index);
+	long mate;
+	long mate_player;
+	struct player_datum *mate_datum;
+
+	if (!royale_active() || slot == NONE)
+		return 0;
+	mate = royale_rules_squadmate(&royale.rules, slot);
+	mate_player = royale_player_of_slot(mate);
+	mate_datum = mate_player != NONE ? player_try_and_get(mate_player) : NULL;
+	return royale_leave_rank_rule(royale.rules.slots[slot].state,
+		mate != NONE ? royale.rules.slots[mate].state : ROYALE_RULES_NONE,
+		mate_datum && !mate_datum->quit_out_of_game && !bots_player_is_bot(mate_player));
 }
 
 /* ---- the rules' settings and the game's start */

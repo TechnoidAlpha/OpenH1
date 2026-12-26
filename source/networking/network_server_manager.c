@@ -496,6 +496,8 @@ void p2p_set_game_bots(int count);
 long game_engine_network_player_score(long player_index);
 #include "network_standard.h" /* port: port/linux/game/network_standard.c */
 #include "glassed_island.h" /* port: port/linux/game/glassed_island.c */
+#include "royale.h" /* port: port/linux/game/royale.c */
+#include "duel.h" /* port: port/linux/game/duel.c */
 #include "network_party.h" /* port: port/linux/game/network_party.c */
 
 /* ---------- constants */
@@ -1978,15 +1980,14 @@ static void network_game_server_list(
 		(int)network_standard_server_rate(state == _network_game_server_state_pregame && !in_progress));
 }
 
-/* port: a bot's score in the game in progress (game_engine.c's), 0 for none */
-static long network_game_server_port_bot_score(
+/* port: a bot's player (its datum) in the game in progress, NONE for none */
+static long network_game_server_port_bot_player(
 	struct network_player const *player)
 {
 	long *player_list = machine_get_player_list(player->machine_index);
-	long player_index = player_list && VALID_INDEX(player->controller_index, MAXIMUM_LOCAL_PLAYERS) ?
-		player_list[player->controller_index] : NONE;
 
-	return player_index != NONE ? game_engine_network_player_score(player_index) : 0;
+	return player_list && VALID_INDEX(player->controller_index, MAXIMUM_LOCAL_PLAYERS) ?
+		player_list[player->controller_index] : NONE;
 }
 
 /* port: the bots (port/linux/game/bots.c; the settings' bots.count,
@@ -2017,6 +2018,11 @@ before a player is in (the lobby's own first player).
 - In a game in progress, a bot leaves (one at a time: of the team with more
   players, the lowest scoring), and comes back a few seconds after a player
   left, while no player waits to join.
+- A Royale or Glassed round keeps the bots it began with (royale.c's
+  royale_bots_settled): one who joins in play only watches. Only a full game
+  gives one up then, one out of the round first (royale_bot_leave_rank). In
+  Duel, whose joiners play, one of its line goes first, and never a fighter
+  before the round is over (duel_player_in_round).
 The server browser's listing and the advertisement count the players alone
 (network_game_server_port_bots_humans), the bots apart. */
 
@@ -2162,9 +2168,10 @@ static long network_game_server_port_bots_team(
 	return team_counts[1] < team_counts[0] ? 1 : 0;
 }
 
-/* the bot that leaves to make room: in a game in progress, of the team with
-more players (a team game's), and of those the one with the lowest score;
-in the lobby, the last */
+/* the bot that leaves to make room: in a game in progress, (Royale's,
+Glassed's and Duel's) one out of the round before one in it, then of the team
+with more players (a team game's), and of those the one with the lowest
+score; in the lobby, the last */
 static long network_game_server_port_bots_leaver(
 	struct network_game_server *server,
 	struct network_game_server_bots_census const *census)
@@ -2172,6 +2179,7 @@ static long network_game_server_port_bots_leaver(
 	boolean teams = server->game.variant.universal_variant.teams;
 	boolean ingame = server->state == _network_game_server_state_ingame;
 	long best_slot = NONE;
+	long best_rank = 0;
 	long best_team_size = 0;
 	long best_score = 0;
 	long bot_index;
@@ -2180,6 +2188,8 @@ static long network_game_server_port_bots_leaver(
 	{
 		long slot = census->slot_of_bot[bot_index];
 		struct network_player *player;
+		long player_index;
+		long rank;
 		long team_size;
 		long score;
 
@@ -2188,12 +2198,16 @@ static long network_game_server_port_bots_leaver(
 		if (!ingame)
 			return slot;
 		player = &server->game.players[slot];
+		player_index = network_game_server_port_bot_player(player);
+		rank = royale_bot_leave_rank(player_index) + (duel_player_in_round(player_index) ? 1 : 0);
 		team_size = teams && VALID_INDEX(player->team_index, NUMBER_OF_MULTIPLAYER_TEAMS) ?
 			census->team_counts[player->team_index] : 0;
-		score = network_game_server_port_bot_score(player);
-		if (best_slot == NONE || team_size > best_team_size || (team_size == best_team_size && score < best_score))
+		score = player_index != NONE ? game_engine_network_player_score(player_index) : 0;
+		if (best_slot == NONE || rank < best_rank || (rank == best_rank && (team_size > best_team_size ||
+			(team_size == best_team_size && score < best_score))))
 		{
 			best_slot = slot;
+			best_rank = rank;
 			best_team_size = team_size;
 			best_score = score;
 		}
@@ -2319,10 +2333,19 @@ static void network_game_server_port_bots_ingame(
 	if (census.humans < network_game_server_bots.humans)
 		network_game_server_bots.changed_time = system_milliseconds();
 	network_game_server_bots.humans = census.humans;
+	/* port: (a Royale or Glassed round keeps the bots it began with: one who
+	joins in play only watches, and a bot back in play would too. Settled in
+	the next lobby. With no player left they go, as in any game) */
+	if (census.humans > 0 && royale_bots_settled(NETWORK_GAME_PLAYER_QUIT_DELAY))
+		return;
 	if (census.bots > wanted)
 	{
 		long slot = network_game_server_port_bots_leaver(server, &census);
 
+		/* port: (not a fighter of a Duel round, which it would void: once the
+		round is over) */
+		if (slot != NONE && duel_player_in_round(network_game_server_port_bot_player(&server->game.players[slot])))
+			return;
 		if (slot != NONE && network_game_server_port_bots_leave(server, slot))
 			network_game_server_port_bots_room(server, census.bots - 1);
 		return;
