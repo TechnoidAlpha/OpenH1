@@ -39,9 +39,6 @@ enum
 	HOST_SETUP_ROW_PASSWORD,
 	HOST_SETUP_ROW_INVITE,
 	HOST_SETUP_ROW_ENGINE,
-	/* Glassed's map, which its gametype brings (glassed_island.c): shown, and
-	no other to step to */
-	HOST_SETUP_ROW_MAP,
 	HOST_SETUP_ROW_OPTION,
 	HOST_SETUP_ROW_SETTING,
 	HOST_SETUP_ROW_VEHICLE_PRESET,
@@ -97,6 +94,16 @@ static void host_setup_picker_returned_gametype(void)
 {
 	host_setup.returning_from_picker = TRUE;
 	host_setup.return_row_kind = HOST_SETUP_ROW_GAMETYPE;
+}
+
+/* whether the gametype being set up brings its own map (Glassed's island,
+glassed_island.c), so the MAP row shows it and neither steps nor browses */
+static boolean host_setup_map_kept(void)
+{
+	struct game_variant *variant = hosting_cooperative() ? NULL : edit_variant();
+	struct game_variant_options *options = variant ? edit_options() : NULL;
+
+	return variant && options && game_modes_variant_mode(variant, options) == _game_mode_glassed;
 }
 
 static struct menu_scroll host_setup_scroll;
@@ -172,7 +179,11 @@ static void host_setup_rows_build(void)
 	switch (host_setup.tab)
 	{
 	case HOST_SETUP_TAB_SERVER:
+		/* (Glassed's map is the one its gametype brings, glassed_island.c: shown,
+		and no other to step to or browse) */
 		host_setup_row_add(HOST_SETUP_ROW_MAP, "MAP", NULL,
+			mode == _game_mode_glassed ?
+			"Glassed is always played on The Silent Cartographer. Another gametype gets your own map back." :
 			"The map to play. Press Enter or A to browse all maps (Stock, Custom, MCC, Co-op), or Left/Right to cycle.",
 			0, 0);
 		if (!hosting_cooperative())
@@ -271,11 +282,6 @@ static void host_setup_rows_build(void)
 		host_setup_row_add(HOST_SETUP_ROW_HEADING, "GAME RULES", NULL, NULL, 0, 0);
 		host_setup_row_add(HOST_SETUP_ROW_ENGINE, "GAME ENGINE", NULL,
 			"Base multiplayer game mode: Capture the Flag, Slayer, Oddball, King of the Hill, or Race.", 0, 0);
-		if (mode == _game_mode_glassed)
-		{
-			host_setup_row_add(HOST_SETUP_ROW_MAP, "MAP", NULL,
-				"Glassed is always played on The Silent Cartographer. Another gametype gets your own map back.", 0, 0);
-		}
 		switch (variant->game_engine_index)
 		{
 		case game_engine_ctf:
@@ -970,7 +976,8 @@ static void host_setup_cell(short index, char const *column, int focused, struct
 		struct network_game const *game = server ? network_game_server_get_game(server) : NULL;
 		wchar_t map_wide[ROW_TEXT_LENGTH];
 
-		cell->opens = MENU_TABLE_OPENS_LIST;
+		if (!host_setup_map_kept())
+			cell->opens = MENU_TABLE_OPENS_LIST;
 		if (game && game->map.name[0])
 		{
 			lobby_board_map_text(game->map.name, map_wide, NUMBEROF(map_wide));
@@ -1061,21 +1068,6 @@ static void host_setup_cell(short index, char const *column, int focused, struct
 		long engine = variant ? PIN(variant->game_engine_index, 1, 5) : game_engine_slayer;
 
 		snprintf(text, sizeof(text), "%s", engine_labels[engine]);
-		break;
-	}
-
-	case HOST_SETUP_ROW_MAP:
-	{
-		wchar_t wide[ROW_TEXT_LENGTH];
-		short i;
-
-		lobby_board_map_text(GLASSED_ISLAND_LEVEL, wide, NUMBEROF(wide));
-		host_map_wide_to_utf8(wide, text, sizeof(text), FALSE);
-		for (i = 0; text[i]; i++)
-		{
-			if (text[i] >= 'a' && text[i] <= 'z')
-				text[i] = (char)(text[i] - 'a' + 'A');
-		}
 		break;
 	}
 
@@ -1300,6 +1292,8 @@ static boolean host_setup_step_row(struct widget_instance *widget, struct event_
 	switch (row->kind)
 	{
 	case HOST_SETUP_ROW_MAP:
+		if (host_setup_map_kept())
+			return FALSE;
 		if (activate)
 		{
 			if (text_field_editing(NULL))
