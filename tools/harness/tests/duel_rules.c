@@ -4,9 +4,10 @@ DUEL_RULES.C (test)
 The real Duel rules (port/linux/game/duel_rules.c): one life a round,
 winner stays on, the loser to the back of the line; every point named by
 the step alone (a double death none, time up one, a death outside the
-fight none); a fighter who leaves voids the round; the fight's clock from
-both fighters' units; the pair of starts nearest a band; what the host sends
-a client, read whole or refused, and the client's own counts.
+fight none); a fighter who leaves mid-fight gives the one left the round, and
+in the countdown voids it; the fight's clock from both fighters' units; the
+pair of starts nearest a band; what the host sends a client, read whole or
+refused, and the client's own counts.
 test_duel_rules.py takes the code (under_test.inc).
 */
 
@@ -265,6 +266,8 @@ int main(int argc, char **argv)
 	{
 		struct duel_rules_event event;
 
+		/* (the challenger quits mid-fight: the round and the point to the one
+		left, who stays; the leaver goes to no line) */
 		start();
 		duel_rules_join(&rules, A);
 		duel_rules_join(&rules, B);
@@ -273,21 +276,140 @@ int main(int argc, char **argv)
 		duel_rules_leave(&rules, B);
 		event = step(TRUE, FALSE, 1.0f, 0.0f);
 		CHECK(event.type == DUEL_RULES_EVENT_ROUND_OVER && event.cause == DUEL_RULES_CAUSE_LEFT &&
-			event.winner == NONE, "void (cause %d winner %ld)", event.cause, event.winner);
-		CHECK(point_events == 0, "no point");
+			event.winner == A, "the one left wins (cause %d winner %ld)", event.cause, event.winner);
+		CHECK(event.loser == B, "the one who left lost it (%ld)", event.loser);
+		CHECK(rules.last_winner == A && points[A] == 1 && point_events == 1, "one point to the one left (%d given)",
+			point_events);
+		/* (the leaver's unit dies after, in the same tick's objects) */
+		duel_rules_died(&rules, B);
 		event = until(DUEL_RULES_EVENT_COUNTDOWN, 10);
-		CHECK(event.fighter[0] == A && event.fighter[1] == C, "the one left stays: %ld vs %ld", event.fighter[0],
+		CHECK(event.fighter[0] == A && event.fighter[1] == C && event.round == 2, "the next in line steps up: %ld vs %ld",
+			event.fighter[0], event.fighter[1]);
+		CHECK(duel_rules_waiting_place(&rules, B) == NONE && rules.line_count == 0, "B gone");
+		/* (the champion quits before either has a unit: the fight has begun) */
+		duel_rules_join(&rules, D);
+		while (rules.phase != DUEL_RULES_PHASE_FIGHT)
+			idle();
+		duel_rules_leave(&rules, A);
+		event = idle();
+		CHECK(event.cause == DUEL_RULES_CAUSE_LEFT && event.winner == C && event.loser == A,
+			"the challenger left wins (cause %d winner %ld loser %ld)", event.cause, event.winner, event.loser);
+		event = until(DUEL_RULES_EVENT_COUNTDOWN, 10);
+		CHECK(event.fighter[0] == C && event.fighter[1] == D, "C the champion: %ld vs %ld", event.fighter[0],
 			event.fighter[1]);
-		CHECK(duel_rules_waiting_place(&rules, B) == NONE, "B gone");
-		/* (the champion leaves in the countdown: the challenger alone, waiting) */
+		CHECK(point_events == 2 && points[C] == 1, "one point each (%d given)", point_events);
+	}
+	else CASE("leave-countdown")
+	{
+		struct duel_rules_event event;
+
+		start();
+		duel_rules_join(&rules, A);
+		duel_rules_join(&rules, B);
+		duel_rules_join(&rules, C);
+		until(DUEL_RULES_EVENT_COUNTDOWN, 10);
+		/* (nobody has fought: no point; the one left stays, the next steps up) */
 		duel_rules_leave(&rules, A);
 		event = idle();
 		CHECK(event.type == DUEL_RULES_EVENT_ROUND_OVER && event.cause == DUEL_RULES_CAUSE_LEFT &&
-			event.winner == NONE, "void in the countdown");
-		fighters_are(C, NONE);
+			event.winner == NONE && event.loser == NONE, "void in the countdown (winner %ld loser %ld)", event.winner,
+			event.loser);
+		fighters_are(B, NONE);
+		event = until(DUEL_RULES_EVENT_COUNTDOWN, 10);
+		CHECK(event.fighter[0] == B && event.fighter[1] == C, "B stays: %ld vs %ld", event.fighter[0], event.fighter[1]);
+		CHECK(point_events == 0, "no point (%d given)", point_events);
+	}
+	else CASE("leave-with-death")
+	{
+		int way;
+
+		/* (a death and a leave in one tick: the round is the one left's, whoever
+		died and whichever side left) */
+		for (way = 0; way < 4; way++)
+		{
+			long leaver = way & 1 ? A : B;
+			long left = way & 1 ? B : A;
+			struct duel_rules_event event;
+
+			start();
+			duel_rules_join(&rules, A);
+			duel_rules_join(&rules, B);
+			to_fight();
+			duel_rules_died(&rules, way & 2 ? left : leaver);
+			duel_rules_leave(&rules, leaver);
+			event = step(FALSE, FALSE, 0.0f, 0.0f);
+			CHECK(event.cause == DUEL_RULES_CAUSE_LEFT && event.winner == left && event.loser == leaver &&
+				point_events == 1, "way %d: the one left's round (cause %d winner %ld loser %ld, %d given)", way, event.cause,
+				event.winner, event.loser, point_events);
+			event = until(DUEL_RULES_EVENT_WAITING, 10);
+			CHECK(event.type == DUEL_RULES_EVENT_WAITING && point_events == 1, "way %d: still one point", way);
+		}
+	}
+	else CASE("leave-both")
+	{
+		struct duel_rules_event event;
+
+		/* (two players of one machine, gone in one tick) */
+		start();
+		duel_rules_join(&rules, A);
+		duel_rules_join(&rules, B);
+		duel_rules_join(&rules, C);
+		duel_rules_join(&rules, D);
+		to_fight();
+		duel_rules_leave(&rules, A);
+		duel_rules_leave(&rules, B);
+		event = step(FALSE, FALSE, 0.0f, 0.0f);
+		CHECK(event.type == DUEL_RULES_EVENT_ROUND_OVER && event.cause == DUEL_RULES_CAUSE_LEFT &&
+			event.winner == NONE && event.loser == NONE && point_events == 0, "both gone: no point (winner %ld loser %ld)",
+			event.winner, event.loser);
+		event = until(DUEL_RULES_EVENT_COUNTDOWN, 10);
+		CHECK(event.fighter[0] == C && event.fighter[1] == D, "the next two: %ld vs %ld", event.fighter[0],
+			event.fighter[1]);
+	}
+	else CASE("leave-last")
+	{
+		struct duel_rules_event event;
+		int count;
+
+		/* (the only opponent quits: the point, then the wait, then whoever comes) */
+		start();
+		duel_rules_join(&rules, A);
+		duel_rules_join(&rules, B);
+		to_fight();
+		duel_rules_leave(&rules, B);
+		CHECK(step(TRUE, FALSE, 1.0f, 0.0f).winner == A, "A's round");
 		event = until(DUEL_RULES_EVENT_WAITING, 10);
-		CHECK(event.type == DUEL_RULES_EVENT_WAITING && rules.phase == DUEL_RULES_PHASE_WAITING, "alone: waiting");
-		CHECK(point_events == 0, "still no point");
+		CHECK(event.type == DUEL_RULES_EVENT_WAITING && event.fighter[0] == A && event.fighter[1] == NONE,
+			"A waits alone (event %d, %ld vs %ld)", event.type, event.fighter[0], event.fighter[1]);
+		for (count = 0; count < 50; count++)
+			CHECK(idle().type == DUEL_RULES_EVENT_NONE && rules.phase == DUEL_RULES_PHASE_WAITING, "waits on at %d", count);
+		duel_rules_join(&rules, C);
+		event = idle();
+		CHECK(event.type == DUEL_RULES_EVENT_COUNTDOWN && event.fighter[0] == A && event.fighter[1] == C && event.round == 2,
+			"A vs C, round 2 (event %d, %ld vs %ld, round %ld)", event.type, event.fighter[0], event.fighter[1], event.round);
+		CHECK(point_events == 1, "one point (%d given)", point_events);
+	}
+	else CASE("leave-round-over")
+	{
+		struct duel_rules_event event;
+
+		/* (the round's winner quits in the pause after it: the point given
+		stays the only one, and the loser, first in line, is left alone) */
+		start();
+		duel_rules_join(&rules, A);
+		duel_rules_join(&rules, B);
+		to_fight();
+		duel_rules_died(&rules, B);
+		CHECK(step(TRUE, FALSE, 1.0f, 0.0f).winner == A, "A's round");
+		duel_rules_leave(&rules, A);
+		event = until(DUEL_RULES_EVENT_WAITING, 10);
+		CHECK(event.type == DUEL_RULES_EVENT_WAITING && event.fighter[0] == B && event.fighter[1] == NONE,
+			"B waits alone (event %d, %ld vs %ld)", event.type, event.fighter[0], event.fighter[1]);
+		CHECK(point_events == 1 && points[B] == 0, "no point for a quit between rounds (%d given)", point_events);
+		/* (and the last: nobody at all) */
+		duel_rules_leave(&rules, B);
+		CHECK(idle().type == DUEL_RULES_EVENT_NONE, "nobody, nothing said");
+		fighters_are(NONE, NONE);
 	}
 	else CASE("leave-waiting")
 	{
@@ -509,6 +631,15 @@ int main(int argc, char **argv)
 		CHECK(had.line_count == rules.line_count, "a line of %d read", had.line_count);
 		for (place = 0; place < rules.line_count; place++)
 			CHECK(had.line[place] == rules.line[place], "place %d read as %ld", place, had.line[place]);
+		/* (a round a fighter left, with its winner) */
+		end.cause = DUEL_RULES_CAUSE_LEFT;
+		end.tie = FALSE;
+		end.winner = 1;
+		end.loser = 0;
+		duel_rules_write(&rules, &end, buffer, sizeof(buffer));
+		CHECK(duel_rules_read(buffer, size, &had, &end_had) == size && end_had.cause == DUEL_RULES_CAUSE_LEFT &&
+			end_had.winner == 1 && end_had.loser == 0, "a left round's winner read: cause %d winner %ld loser %ld",
+			end_had.cause, end_had.winner, end_had.loser);
 	}
 	else CASE("wire-refused")
 	{

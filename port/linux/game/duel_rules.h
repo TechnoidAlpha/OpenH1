@@ -50,7 +50,8 @@ enum
 	DUEL_RULES_CAUSE_TIME_UP,
 	/* both died on the same tick: no point */
 	DUEL_RULES_CAUSE_BOTH_DIED,
-	/* a fighter left: no point */
+	/* a fighter left: the round to the one left in FIGHT, no point in
+	COUNTDOWN or with both gone */
 	DUEL_RULES_CAUSE_LEFT,
 	/* a fighter had no unit in time: no point */
 	DUEL_RULES_CAUSE_NO_SPAWN
@@ -107,7 +108,8 @@ struct duel_rules
 void duel_rules_reset(struct duel_rules *rules);
 /* a player in the game: to the back of the line */
 void duel_rules_join(struct duel_rules *rules, long slot);
-/* a player gone: out of the line, its order kept; a fighter's round void */
+/* a player gone: out of the line, its order kept; a fighter's round the
+other's in FIGHT, void in COUNTDOWN */
 void duel_rules_leave(struct duel_rules *rules, long slot);
 /* a fighter's death, recorded only in FIGHT: no point and no phase here,
 duel_rules_step decides */

@@ -19,6 +19,10 @@ struct game_engine *duel_engine_get(struct game_engine const *slayer);
 /* whether the host spawns a player now (game_engine_should_spawn_player):
 only a round's two fighters, once each, in the fight */
 boolean duel_should_spawn(long player_index);
+/* a Duel game still has a player: the one left alone waits for the next
+opponent, so the others' quitting does not end the game
+(game_engine_should_end_game) */
+boolean duel_waits_for_opponent(void);
 /* a player of a Duel game with no unit, waiting or out of the round, who
 watches (director.c's dead camera, dead_spectate.c) */
 boolean duel_player_waiting(long player_index);

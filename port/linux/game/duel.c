@@ -20,6 +20,10 @@ What the step says, the host does:
   win ends the match; at time up the other fighter's unit is ended outside
   the statistics as the round's survivor's is (below), so it counts as no
   death, but not silently: it falls with its death's animation and sound;
+- a fighter gone mid-fight (a quit, a time-out, a kick, a bot taken out): the
+  round and its point to the one left, who waits if nobody is in line. The
+  game stays open for the next to join (duel_waits_for_opponent, from
+  game_engine_should_end_game), where Slayer's ends with one player left;
 - while a countdown or the wait for players is on, any unit left (the last
   round's survivor) is ended silently and outside the statistics, so every
   round starts fresh.
@@ -263,6 +267,14 @@ boolean duel_should_spawn(
 	if (!duel_host() || !game_engine_in_play())
 		return FALSE;
 	return duel_rules_fighter_may_spawn(&duel.rules, duel_slot(player_index));
+}
+
+boolean duel_waits_for_opponent(
+	void)
+{
+	/* (the rules as this tick's update left them: a player still in the game
+	is a fighter or in the line) */
+	return duel_host() && (duel.rules.fighter[0] != NONE || duel.rules.line_count > 0);
 }
 
 /* ---- the host's rounds */
@@ -777,7 +789,12 @@ static boolean duel_lines(
 		else if (end->winner != NONE)
 		{
 			usnprintf(first, DUEL_LINE_SIZE - 1, L"%s WINS THE ROUND", name);
-			usnprintf(second, DUEL_LINE_SIZE - 1, L"%ld - %ld", duel_score(end->winner), duel_score(end->loser));
+			/* (a fighter who left: why it is over, not the score, which a
+			player who takes the slot of the one gone starts again at 0) */
+			if (end->cause == DUEL_RULES_CAUSE_LEFT)
+				usnprintf(second, DUEL_LINE_SIZE - 1, L"THE OTHER FIGHTER LEFT");
+			else
+				usnprintf(second, DUEL_LINE_SIZE - 1, L"%ld - %ld", duel_score(end->winner), duel_score(end->loser));
 		}
 		else
 		{

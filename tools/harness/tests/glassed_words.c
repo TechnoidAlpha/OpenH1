@@ -647,6 +647,22 @@ int main(int argc, char **argv)
 			duel_draw(0);
 			DRAWN(1, L"NO POINT");
 			DRAWN(1, L"BOTH FIGHTERS DIED");
+			/* (a fighter left: mid-fight the round is the other's, and why is said) */
+			duel.last_end.cause = DUEL_RULES_CAUSE_LEFT;
+			duel.last_end.winner = 1;
+			duel.last_end.loser = 0;
+			duel.last_end.tie = FALSE;
+			fake_view(view);
+			duel_draw(0);
+			DRAWN(1, L"MASTERCHIEF WINS THE ROUND");
+			DRAWN(1, L"THE OTHER FIGHTER LEFT");
+			inside("a fighter left");
+			duel.last_end.winner = NONE;
+			duel.last_end.loser = NONE;
+			fake_view(view);
+			duel_draw(0);
+			DRAWN(1, L"NO POINT");
+			DRAWN(1, L"A FIGHTER LEFT");
 		}
 		return 0;
 	}
