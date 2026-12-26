@@ -158,7 +158,8 @@ static boolean bots_royale_player_position(long player_index, real_point3d *posi
 	player = player_get(player_index);
 	if (player->unit_index == NONE)
 		return FALSE;
-	*position = object_get(player->unit_index)->object.position;
+	/* (a seated unit's own position is its place in the vehicle) */
+	object_get_origin(player->unit_index, position);
 	return TRUE;
 }
 
