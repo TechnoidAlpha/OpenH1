@@ -706,6 +706,7 @@ symbols in this file:
 #include "mcc_grenades.h" /* port: port/linux/game/mcc_grenades.h */
 #include "ragdolls.h" /* port: display.ragdolls (port/linux/game/ragdolls.c) */
 #include "glassed_ai.h" /* port: Glassed's drops rationed (port/linux/game/glassed_ai.c) */
+#include "royale.h" /* port: Glassed's squad-mates (port/linux/game/royale.c) */
 
 /* port: the control and animation impulses the host's actors give their
 units go to the clients' copies (port/linux/game/network_actors.c) */
@@ -3108,12 +3109,17 @@ boolean unit_can_enter_seat(
 			}
 			/* port: (but a hijacker taking a seat beside an enemy who
 			stays, and a client's seat as its host has it:
-			port/linux/game/vehicle_hijack.c) */
+			port/linux/game/vehicle_hijack.c; and a squad-mate in a Glassed
+			game, whose every player has a team of their own:
+			port/linux/game/royale.c) */
 			else if (unit->unit.player_index!=NONE &&
 				!vehicle_hijack_enemies_aboard_allowed() &&
 				game_team_is_enemy(
 					unit->object.owner_team_index,
-					child_object->object.owner_team_index))
+					child_object->object.owner_team_index) &&
+				!royale_glassed_mates(
+					unit->unit.player_index,
+					child_unit->unit.player_index))
 			{
 				result = FALSE;
 			}

@@ -412,6 +412,18 @@ long royale_squadmate_of(
 	return royale_player_of_slot(royale_rules_squadmate(&royale.rules, slot));
 }
 
+/* (each player of a Glassed game has a team of their own, so the teams alone
+call mates enemies; from the squads every machine has, so a client offers what
+its host allows) */
+boolean royale_glassed_mates(
+	long player_index,
+	long other_index)
+{
+	short squad = royale_glassed() ? royale_squad_of(player_index) : NONE;
+
+	return squad != NONE && player_index != other_index && squad == royale_squad_of(other_index);
+}
+
 short royale_squad_count(void) { return royale_active() ? royale.rules.squad_count : 0; }
 short royale_squads_alive(void) { return royale_active() ? royale.rules.squads_alive : 0; }
 
