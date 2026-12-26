@@ -769,6 +769,7 @@ int main(int argc, char **argv)
 
 		/* Host Controls' MAPS: the island alone for Glassed, a saved one
 		too, and never for another */
+		duel_on = FALSE;
 		host(1);
 		ui_widget_port_gametype_choose(PICK(SLAYER));
 		count = network_host_game_gametypes(&gametypes);
@@ -789,6 +790,21 @@ int main(int argc, char **argv)
 		count = network_host_game_gametypes(&gametypes);
 		CHECK(count == 4 && !strcmp(gametypes[2].name, "saved=ours"), "off, %d gametypes", count);
 		CHECK(!strcmp(map_names(2), "bloodgulch chillout "), "off, a saved gametype's maps: %s", map_names(2));
+		/* (Duel after Glassed, on every map; and in its place with Glassed
+		off, on every map still) */
+		glassed_on = duel_on = island_here = TRUE;
+		now += HOST_GAME_LISTS_INTERVAL;
+		count = network_host_game_gametypes(&gametypes);
+		CHECK(count == 6 && !strcmp(gametypes[2].name, "glassed") && !strcmp(gametypes[3].name, "duel"),
+			"Duel on, %d gametypes, the fourth %s", count, gametypes[3].name);
+		CHECK(!strcmp(map_names(2), "b30 "), "Duel on, Glassed's maps: %s", map_names(2));
+		CHECK(!strcmp(map_names(3), "bloodgulch chillout "), "Duel's maps: %s", map_names(3));
+		CHECK(!strcmp(map_names(4), "b30 "), "Duel on, a saved Glassed's maps: %s", map_names(4));
+		glassed_on = FALSE;
+		now += HOST_GAME_LISTS_INTERVAL;
+		count = network_host_game_gametypes(&gametypes);
+		CHECK(count == 5 && !strcmp(gametypes[2].name, "duel"), "Duel alone, %d gametypes", count);
+		CHECK(!strcmp(map_names(2), "bloodgulch chillout "), "Duel in Glassed's place, its maps: %s", map_names(2));
 		return 0;
 	}
 	CASE("playlist")

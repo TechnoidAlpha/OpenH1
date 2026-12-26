@@ -80,6 +80,14 @@ NEGATIVE_CONTROLS = {
     # ... Glassed listed while it is off
     "listed-off": ((HOST, "if (royale_glassed_enabled() && host_game.gametype_count", "if (host_game.gametype_count"),
                    "lists", "off, 5 gametypes"),
+    # ... Duel left out of them
+    "duel-left-out": ((HOST, "if (duel_enabled() && host_game.gametype_count", "if (FALSE && host_game.gametype_count"),
+                      "lists", "Duel on, 5 gametypes"),
+    # ... Duel listed while it is off
+    "duel-listed-off": ((HOST, "if (duel_enabled() && host_game.gametype_count", "if (host_game.gametype_count"),
+                        "lists", "6 gametypes, the third"),
+    # ... Duel taking the maps of the gametype whose place it has
+    "duel-in-glassed-place": ((HOST, "\t\tgametype->glassed = FALSE;\n", ""), "lists", "Duel in Glassed's place"),
     # the playlist not read again as game.glassed changes
     "playlist-not-read-again": ((HOST, " &&\n\t\thost_game.playlist_glassed == royale_glassed_enabled())", ")"), "playlist",
                                 "Glassed on and refused"),

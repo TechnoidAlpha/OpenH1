@@ -52,6 +52,7 @@ is tools/harness/tests/test_host_game.py's.
 #include "network_standard.h"
 #include "network_host_controls.h"
 #include "game_modes.h"
+#include "duel.h"
 #include "royale.h"
 #include "glassed_island.h"
 #include "network_coop.h"
@@ -1479,6 +1480,16 @@ static void host_game_lists_read(
 		snprintf(gametype->name, sizeof(gametype->name), "glassed");
 		host_game_gametype_shown(gametype->name, NULL, 0, gametype->shown, NUMBEROF(gametype->shown));
 		gametype->glassed = TRUE;
+	}
+	/* (and Duel, while game.duel offers it, on the maps every gametype has) */
+	if (duel_enabled() && host_game.gametype_count < MAXIMUM_HOST_GAME_GAMETYPES)
+	{
+		struct host_game_gametype *gametype = &host_game.gametypes[host_game.gametype_count++];
+
+		snprintf(gametype->name, sizeof(gametype->name), "duel");
+		host_game_gametype_shown(gametype->name, NULL, 0, gametype->shown, NUMBEROF(gametype->shown));
+		/* (its place was Glassed's or a saved one's as the list was read before) */
+		gametype->glassed = FALSE;
 	}
 	{
 		static char names[MAXIMUM_HOST_GAME_GAMETYPES][SERVER_GAMETYPE_SIZE];
