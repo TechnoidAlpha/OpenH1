@@ -1,10 +1,11 @@
 """The real duel_rules_* (port/linux/game/duel_rules.c): Duel's rounds and line. Winner stays on and the loser goes to
 the back; the challenger who wins becomes the champion; two players fight every round; every point is named by the
 step alone (time up gives exactly one, to the healthier or on a tie the champion; a double death on one tick none; a
-death outside the fight none); a fighter who leaves voids the round; a waiting player who leaves keeps the line in
-order and a new one goes to the back; the fight's clock runs from both fighters' units, and no unit in time voids the
-round; a dead fighter does not spawn again before the step; the pair of starts nearest the band; what the host
-sends a client (read whole, or refused) and the client's own counts, put right when they are far off."""
+death outside the fight none); a fighter who leaves mid-fight gives the one left the round, and in the countdown voids
+it; a waiting player who leaves keeps the line in order and a new one goes to the back; the fight's clock runs from both
+fighters' units, and no unit in time voids the round; a dead fighter does not spawn again before the step; the pair of
+starts nearest the band; what the host sends a client (read whole, or refused) and the client's own counts, put right
+when they are far off."""
 
 import re
 import sys
@@ -16,7 +17,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from harness import CHECK_FAILED, build, function, mutated, read, run  # noqa: E402
 
 CASES = ["winner-stays", "challenger-wins", "two-players", "time-up", "time-up-one-point", "both-die", "leave-fighter",
-         "leave-waiting", "join", "outside-fight", "late-spawn", "spawn-rule", "early-death", "start-pair", "wire", "wire-refused",
+         "leave-countdown", "leave-with-death", "leave-both", "leave-last", "leave-round-over", "leave-waiting", "join",
+         "outside-fight", "late-spawn", "spawn-rule", "early-death", "start-pair", "wire", "wire-refused",
          "client-clock"]
 
 # the interface the cases call, and the helpers it calls
@@ -76,12 +78,44 @@ NEGATIVE_CONTROLS = {
     # the round decided at the first recorded death: the second of the tick's deaths counts for nothing
     "first-death-decides": (("\trules->died[side] = TRUE;", "\trules->died[side] = !rules->died[1 - side];"),
                             "both-die", "both died"),
-    # the one left given a point
-    "leaver-point": (("if (rules->left)\n\t\t\tduel_rules_round_over(rules, NONE, NONE, DUEL_RULES_CAUSE_LEFT, event);"
-                      "\n\t\telse if (rules->died[0] && rules->died[1])",
-                      "if (rules->left)\n\t\t\tduel_rules_round_over(rules, rules->fighter[0], NONE, "
-                      "DUEL_RULES_CAUSE_LEFT, event);\n\t\telse if (rules->died[0] && rules->died[1])"),
-                     "leave-fighter", "void (cause"),
+    # nobody named the winner when a fighter leaves mid-fight
+    "leaver-void": (("duel_rules_round_over(rules, rules->fighter[0], NONE, DUEL_RULES_CAUSE_LEFT, event);",
+                     "duel_rules_round_over(rules, NONE, NONE, DUEL_RULES_CAUSE_LEFT, event);"), "leave-fighter",
+                    "the one left wins"),
+    # the leaver put in the line, who would be called up and never come
+    "leaver-in-line": (("duel_rules_round_over(rules, rules->fighter[0], NONE, DUEL_RULES_CAUSE_LEFT, event);",
+                        "duel_rules_round_over(rules, rules->fighter[0], rules->round_fighter[1], DUEL_RULES_CAUSE_LEFT, "
+                        "event);"),
+                       "leave-fighter", "B gone"),
+    # the leaver not named as the loser
+    "leaver-not-loser": (("event->loser = winner == NONE ? NONE :\n\t\trules->round_fighter[0] == winner ? "
+                          "rules->round_fighter[1] : rules->round_fighter[0];",
+                          "event->loser = winner != NONE ? to_back : NONE;"), "leave-fighter", "the one who left lost it"),
+    # the same with nobody waiting: the one left called to fight the one gone, not left to wait
+    "leaver-called-up": (("duel_rules_round_over(rules, rules->fighter[0], NONE, DUEL_RULES_CAUSE_LEFT, event);",
+                          "duel_rules_round_over(rules, rules->fighter[0], rules->round_fighter[1], "
+                          "DUEL_RULES_CAUSE_LEFT, event);"),
+                         "leave-last", "A waits alone"),
+    # the round's champion named the winner, gone or not
+    "gone-winner": (("duel_rules_round_over(rules, rules->fighter[0], NONE, DUEL_RULES_CAUSE_LEFT, event);",
+                     "duel_rules_round_over(rules, rules->round_fighter[0], NONE, DUEL_RULES_CAUSE_LEFT, event);"),
+                    "leave-both", "both gone: no point"),
+    # a winner who quits in the pause after the round kept as the champion
+    "gone-champion-kept": (("if (side == NONE)\n\t\treturn;\n\t/* (a fighter: the step",
+                            "if (side == NONE || rules->phase == DUEL_RULES_PHASE_ROUND_OVER)\n\t\treturn;\n"
+                            "\t/* (a fighter: the step"), "leave-round-over", "B waits alone"),
+    # a point for a quit before the fight
+    "countdown-walkover": (("duel_rules_round_over(rules, NONE, NONE, DUEL_RULES_CAUSE_LEFT, event);",
+                            "duel_rules_round_over(rules, rules->fighter[0], NONE, DUEL_RULES_CAUSE_LEFT, event);"),
+                           "leave-countdown", "void in the countdown"),
+    # a death of the same tick looked at before the leave, by sides that have moved
+    "death-before-leave": (("if (rules->left)\n\t\t\tduel_rules_round_over(rules, rules->fighter[0]",
+                            "if (rules->left && !rules->died[0] && !rules->died[1])\n"
+                            "\t\t\tduel_rules_round_over(rules, rules->fighter[0]"), "leave-with-death",
+                           "the one left's round"),
+    # the champion's place kept empty: the one left never the champion
+    "left-not-champion": (("\tif (side == 0)\n\t\trules->fighter[0] = rules->fighter[1];\n\trules->fighter[1] = NONE;",
+                           "\trules->fighter[side] = NONE;"), "leave-fighter", "the challenger left wins"),
     # the line reversed on a leave
     "line-reversed": (("\tif (place != NONE)\n\t\tduel_rules_line_remove(rules, place);",
                        "\tif (place != NONE)\n\t{\n\t\tshort at;\n\n\t\tduel_rules_line_remove(rules, place);\n"
@@ -119,6 +153,10 @@ NEGATIVE_CONTROLS = {
     "band-ignored": (("if (gap == best_gap && tie++ == pick)", "if (TRUE)"), "start-pair", "apart"),
     # (what the host sends) the round cut to a byte
     "round-cut": (("((unsigned long)buffer[4] << 16) |", "0 |"), "wire", "the round read"),
+    # (a client) a left round's winner refused: no state read until the next round
+    "left-winner-refused": (("buffer[8] > DUEL_RULES_CAUSE_NO_SPAWN ||", "buffer[8] > DUEL_RULES_CAUSE_NO_SPAWN || "
+                             "(buffer[8] == DUEL_RULES_CAUSE_LEFT && buffer[10] != 0xFF) ||"), "wire",
+                            "a left round's winner read"),
     # the line written without its room checked
     "line-unbounded": (("if (size < 13 + rules->line_count)", "if (size < 13)"), "wire", "written past its room"),
     # a player taken twice

@@ -25,9 +25,12 @@ holds from the moment FIGHT begins, before the clock starts: a fighter who
 dies before the other has spawned gives the other the point, though the
 other never had a unit. The loser
 goes to the back of the line and the winner stays as the champion. A
-fighter who leaves voids the round (no point; the one left stays as the
-champion); a waiting player who leaves is taken out of the line, its order
-kept; a player who joins goes to the back.
+fighter who leaves in FIGHT gives the one left the round, whatever else the
+tick recorded (the one left's death too: there is nobody else to give it
+to); in COUNTDOWN, before anyone has fought, the round is void. Either way
+the one left stays as the champion. Both gone in one tick is no point. A
+waiting player who leaves is taken out of the line, its order kept; a player
+who joins goes to the back.
 
 Nothing here reads a clock or a random of the game's: the same calls give
 the same rounds on every run.
@@ -148,7 +151,10 @@ static void duel_rules_round_over(
 	event->fighter[0] = rules->round_fighter[0];
 	event->fighter[1] = rules->round_fighter[1];
 	event->winner = winner;
-	event->loser = winner != NONE ? to_back : NONE;
+	/* (the other of the round's two, not to_back: a fighter who left lost it
+	too, and goes to no line) */
+	event->loser = winner == NONE ? NONE :
+		rules->round_fighter[0] == winner ? rules->round_fighter[1] : rules->round_fighter[0];
 	rules->last_winner = winner;
 	/* (the deaths recorded are spent here alone: one the step has not
 	decided on never waits for another round) */
@@ -248,8 +254,9 @@ void duel_rules_leave(
 		duel_rules_line_remove(rules, place);
 	if (side == NONE)
 		return;
-	/* (a fighter: the round is void, the step says so; the one left is the
-	champion) */
+	/* (a fighter: the step ends the round; the one left is the champion, in
+	fighter[0], NONE once both have left. died[] stays by the old sides: the
+	step looks at left before it) */
 	if (rules->phase == DUEL_RULES_PHASE_COUNTDOWN || rules->phase == DUEL_RULES_PHASE_FIGHT)
 		rules->left = TRUE;
 	if (side == 0)
@@ -302,7 +309,7 @@ void duel_rules_step(
 		break;
 	case DUEL_RULES_PHASE_FIGHT:
 		if (rules->left)
-			duel_rules_round_over(rules, NONE, NONE, DUEL_RULES_CAUSE_LEFT, event);
+			duel_rules_round_over(rules, rules->fighter[0], NONE, DUEL_RULES_CAUSE_LEFT, event);
 		else if (rules->died[0] && rules->died[1])
 			duel_rules_round_over(rules, NONE, rules->fighter[1], DUEL_RULES_CAUSE_BOTH_DIED, event);
 		else if (rules->died[0] || rules->died[1])
