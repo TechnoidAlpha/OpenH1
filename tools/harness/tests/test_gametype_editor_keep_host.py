@@ -25,7 +25,7 @@ TABLE = "port/linux/game/menu_table.h"
 MAP_GUARD = "\tcase HOST_SETUP_ROW_MAP:\n\t\tif (host_setup_map_kept())\n\t\t\treturn FALSE;\n"
 
 CASES = ["glassed-mode", "duel-mode", "glassed-rows", "glassed-vehicles", "glassed-covenant", "glassed-marines", "map-and-limits",
-         "duel-rounds", "offered",
+         "team-play", "duel-rounds", "offered",
          "select"]
 
 # a fault in the code, and the case that must catch it
@@ -81,6 +81,23 @@ NEGATIVE_CONTROLS = {
     "kills-for-glassed": (SETUP, ("else if (mode != _game_mode_glassed)", "else"), "map-and-limits"),
     # Duel's rounds said as kills
     "duel-kills": (SETUP, ("if (mode == _game_mode_duel)", "if (FALSE)"), "map-and-limits"),
+    # TEAM PLAY offered on every Slayer gametype (upstream's rows): Glassed and Duel made Slayer
+    "teams-offered": (SETUP, ("if (variant->universal_variant.teams || !gametype_free_for_all_only(options))", "if (1)"),
+                      "team-play"),
+    # ... gone from one on teams already: no way back
+    "teams-stuck": (SETUP, ("if (variant->universal_variant.teams || !gametype", "if (!gametype"), "team-play"),
+    # ... gone from every gametype
+    "teams-for-none": (FUNCTIONS, ("return options->mode == _game_mode_glassed || options->mode == _game_mode_duel;",
+                                   "return TRUE;"), "team-play"),
+    # ... Duel not known as free for all
+    "duel-on-teams": (FUNCTIONS, ("_game_mode_glassed || options->mode == _game_mode_duel;", "_game_mode_glassed;"),
+                      "team-play"),
+    # the editor's OK on TEAM PLAY's own screen
+    "teams-saved": (FUNCTIONS, ("if (edit_variant()->game_engine_index == game_engine_slayer && gametype_free",
+                                'if (named(list, "oce_mode_spinner", 0) && gametype_free'), "team-play"),
+    # ... another engine's teams taken off
+    "oddball-teams-lost": (FUNCTIONS, ("if (edit_variant()->game_engine_index == game_engine_slayer && gametype_free",
+                                       "if (gametype_free"), "team-play"),
     # Duel's rounds on the kills' list: 3 shown as 5
     "rounds-as-kills": (SETUP, ('"ROUNDS TO WIN", "duel_rounds_spinner"', '"ROUNDS TO WIN", "kills_to_win_spinner"'),
                         "duel-rounds"),
@@ -151,7 +168,7 @@ NEGATIVE_CONTROLS = {
 
 # the options the rows read: the game's own entries of menu_functions.c's gametype_options
 OPTIONS = ("oce_mode", "oce_hardcore", "br_bleed", "br_revive", "br_gulag", "gl_squad", "gl_vehicles", "gl_covenant",
-           "gl_marines", "kills_to_win", "duel_rounds")
+           "gl_marines", "team_play", "kills_to_win", "duel_rounds")
 
 
 def source(relative):
@@ -189,7 +206,8 @@ def generated(fault=None):
     entries = [re.search(r'\{ "' + name + r'_spinner",.*?\} \},', table, re.S).group(0) for name in OPTIONS]
     ours = "\n\n".join(function(functions, name) for name in (
         "gametype_option_named", "gametype_option_value", "gametype_option_value_set", "gametype_option_index",
-        "gametype_option_kept_name", "gametype_glassed_squads_text", "gametype_option_text_ours"))
+        "gametype_option_kept_name", "gametype_free_for_all_only", "gametype_glassed_squads_text",
+        "gametype_option_text_ours", "gametype_options_save"))
     screens = "\n\n".join([function(setup, name) for name in (
         "host_setup_map_kept", "host_setup_tab_available", "host_setup_row_add", "host_setup_coop_mode_any",
         "host_setup_rows_build",

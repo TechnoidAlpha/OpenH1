@@ -267,6 +267,14 @@ static boolean menu_tags_open(struct widget_instance *widget, struct event_recor
 
 static boolean campaign_fail(void) { return FALSE; }
 
+/* (the gametype editor's OK, gametype_options_save: the screen saved has MODE
+or not, and its spinners, TEAM PLAY's left at YES) */
+static boolean screen_has_mode;
+#define gametype_options_list(widget) ((struct widget_instance *)&test_variant)
+#define named(list, name, index) (!strcmp(name, "oce_mode_spinner") && screen_has_mode)
+#define vehicles_keep(list) ((void)0)
+#define gametype_options_each(list, save) (test_variant.universal_variant.teams = TRUE)
+
 /* (the GAMETYPE row's list: none to step to here) */
 #define MAXIMUM_GAMETYPES 100
 #define ustrcmp wcscmp
@@ -643,6 +651,59 @@ int main(int argc, char **argv)
 		CHECK(step_row(map, 1, TRUE) && !strcmp(screen_opened, HOST_SETUP_MAP_SCREEN), "A on co-op's MAP row opened %s",
 			screen_opened);
 		cooperative = FALSE;
+		return 0;
+	}
+	/* TEAM PLAY: no row on a Glassed or Duel gametype, which is Slayer on
+	teams; one on teams already has it, to turn them off; every other mode has
+	it as upstream has it. And the editor's OK, whichever screen it is on */
+	CASE("team-play")
+	{
+		static short const ours[] = { _game_mode_glassed, _game_mode_duel };
+		short index, mode, row;
+
+		for (index = 0; index < NUMBEROF(ours); index++)
+		{
+			gametype(ours[index], 0);
+			CHECK(row_labelled("TEAM PLAY") == NONE, "mode %d offered teams", ours[index]);
+			test_variant.universal_variant.teams = TRUE;
+			host_setup_rows_build();
+			row = row_labelled("TEAM PLAY");
+			CHECK(row != NONE && !strcmp(value_of(row), "YES"), "mode %d on teams with no way back", ours[index]);
+			CHECK(strstr(host_setup.rows[row].help, "free for all"), "mode %d's TEAM PLAY says: %s", ours[index],
+				host_setup.rows[row].help);
+			step_row(row, 1, FALSE);
+			host_setup_rows_build();
+			CHECK(!test_variant.universal_variant.teams && row_labelled("TEAM PLAY") == NONE, "mode %d left on teams",
+				ours[index]);
+			for (screen_has_mode = FALSE; screen_has_mode <= TRUE; screen_has_mode++)
+			{
+				CHECK(gametype_options_save(NULL) && !test_variant.universal_variant.teams,
+					"mode %d saved on teams (MODE's screen: %d)", ours[index], screen_has_mode);
+			}
+		}
+		for (mode = _game_mode_none; mode < NUMBER_OF_GAME_MODES; mode++)
+		{
+			if (mode == _game_mode_glassed || mode == _game_mode_duel)
+				continue;
+			gametype(mode, 0);
+			row = row_labelled("TEAM PLAY");
+			CHECK(row != NONE && !strcmp(host_setup.rows[row].help, "Play on Red vs. Blue teams or Free for All."),
+				"mode %d's TEAM PLAY row changed", mode);
+			screen_has_mode = FALSE;
+			gametype_options_save(NULL);
+			CHECK(test_variant.universal_variant.teams, "mode %d's TEAM PLAY not saved", mode);
+			screen_has_mode = TRUE;
+			gametype_options_save(NULL);
+			CHECK(test_variant.universal_variant.teams == (mode != _game_mode_gun_game && mode != _game_mode_royale),
+				"mode %d's teams by MODE's screen: %d", mode, test_variant.universal_variant.teams);
+		}
+		/* (another engine's row as it was, Glassed's mode left under it) */
+		gametype(_game_mode_glassed, 0);
+		test_variant.game_engine_index = game_engine_oddball;
+		host_setup_rows_build();
+		CHECK(row_labelled("TEAM PLAY") != NONE, "Oddball without TEAM PLAY");
+		gametype_options_save(NULL);
+		CHECK(test_variant.universal_variant.teams, "Oddball's TEAM PLAY not saved");
 		return 0;
 	}
 	/* Duel's ROUNDS TO WIN: what the match plays to (the built-in's 3), stepped

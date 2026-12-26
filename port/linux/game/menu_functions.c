@@ -16626,6 +16626,13 @@ static char const *gametype_option_kept_name(struct gametype_option const *optio
 	return NULL;
 }
 
+/* whether a gametype's mode is played free for all alone, on teams plain
+Slayer under its name (game_modes_variant_mode): Glassed's or Duel's */
+static boolean gametype_free_for_all_only(struct game_variant_options const *options)
+{
+	return options->mode == _game_mode_glassed || options->mode == _game_mode_duel;
+}
+
 /* Glassed's squads as the host screens say them (its options'
 glassed_squad: 1 solos, else two) */
 static char const *gametype_glassed_squads_text(long glassed_squad)
@@ -16900,10 +16907,13 @@ static boolean gametype_options_save(struct widget_instance *widget)
 	{
 		if (edit_options()->mode == _game_mode_infection)
 			edit_variant()->universal_variant.teams = TRUE;
-		else if (edit_options()->mode == _game_mode_gun_game || edit_options()->mode == _game_mode_royale ||
-			edit_options()->mode == _game_mode_glassed)
+		else if (edit_options()->mode == _game_mode_gun_game || edit_options()->mode == _game_mode_royale)
 			edit_variant()->universal_variant.teams = FALSE;
 	}
+	/* (Glassed's and Duel's too, by whichever screen: TEAM PLAY is on
+	another than MODE) */
+	if (edit_variant()->game_engine_index == game_engine_slayer && gametype_free_for_all_only(edit_options()))
+		edit_variant()->universal_variant.teams = FALSE;
 	return TRUE;
 }
 

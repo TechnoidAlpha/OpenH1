@@ -325,8 +325,16 @@ static void host_setup_rows_build(void)
 				host_setup_row_add(HOST_SETUP_ROW_OPTION, "KILLS TO WIN", "kills_to_win_spinner",
 					"Number of kills required to win the match.", 0, 0);
 			}
-			host_setup_row_add(HOST_SETUP_ROW_OPTION, "TEAM PLAY", "team_play_spinner",
-				"Play on Red vs. Blue teams or Free for All.", 0, 0);
+			/* (not Glassed's or Duel's, which on teams are plain Slayer; one on
+			teams already, by a file or another engine's row, has it to turn
+			them off) */
+			if (variant->universal_variant.teams || !gametype_free_for_all_only(options))
+			{
+				host_setup_row_add(HOST_SETUP_ROW_OPTION, "TEAM PLAY", "team_play_spinner",
+					gametype_free_for_all_only(options) ?
+					"This gametype is played free for all. On teams it is plain Slayer: set this to NO." :
+					"Play on Red vs. Blue teams or Free for All.", 0, 0);
+			}
 			if (mode != _game_mode_glassed)
 			{
 				host_setup_row_add(HOST_SETUP_ROW_OPTION, "TIME LIMIT", "time_limit_spinner",
