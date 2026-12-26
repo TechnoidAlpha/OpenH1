@@ -49,6 +49,54 @@ Track 4 — Unified GPU PBR Surface Derivation Layer:
 #define SURFACE_ARCH_LUT_COUNT 8u
 #define SURFACE_ARCH_PASS_COUNT 4u
 #define SURFACE_ARCH_RETRY_LIMIT 120u
+/* Opaque retail SENV tiles only. A shape/UV contract per tag keeps the three
+ * generated images together. Each map uses at most 16 entries. Reuse the existing
+ * hero BSP budget, descriptors and map lifetime. The historical hand-drawn CAD
+ * tiles remain an explicit HALO_HERO_BSP_ALIEN opt-in. */
+struct surface_fr_tile
+{
+	const char *name;
+	uint16_t width, height;
+	uint8_t bump_repeat;
+	float rough, metal, mineral, weather;
+	uint8_t trim, micro_repeat, micro_mean, copper;
+};
+
+static const struct surface_fr_tile surface_fr_tiles[] = {
+	/* tag, width, height, bump repeats (0 absent), rough, metal, mineral, weather, trim, micro repeats, micro mean (UNORM8), copper */
+	{ "levels/b30/shaders/decorative wide circle", 512, 512, 1, 0.385f, 0.47f, 0.12f, 0.10f, 0, 16, 173, 0 },
+	{ "levels/b30/shaders/metal flat generic", 256, 256, 1, 0.450f, 0.37f, 0.11f, 0.15f, 0, 16, 231, 0 },
+	{ "levels/b30/shaders/metal panels ext unearthed", 512, 512, 1, 0.560f, 0.24f, 0.65f, 0.85f, 0, 30, 231, 0 },
+	{ "levels/b30/shaders/metal panels generator", 512, 512, 1, 0.395f, 0.53f, 0.10f, 0.10f, 0, 16, 173, 0 },
+	{ "levels/b30/shaders/metal panels generic", 512, 512, 1, 0.510f, 0.30f, 0.36f, 0.19f, 0, 8, 231, 0 },
+	{ "levels/b30/shaders/metal panels generic ext", 512, 512, 0, 0.540f, 0.32f, 0.46f, 0.70f, 0, 16, 231, 0 },
+	{ "levels/b30/shaders/metal panels generic ext clean", 256, 256, 1, 0.430f, 0.45f, 0.10f, 0.16f, 0, 16, 231, 0 },
+	{ "levels/b30/shaders/metal plate floor", 256, 256, 1, 0.418f, 0.25f, 0.16f, 0.08f, 0, 8, 231, 0 },
+	{ "levels/b30/shaders/metal plate floor ext", 256, 256, 1, 0.380f, 0.43f, 0.38f, 0.59f, 0, 8, 231, 0 },
+	{ "levels/b30/shaders/metal strips decorative narrow", 256, 256, 1, 0.340f, 0.55f, 0.14f, 0.12f, 0, 16, 173, 0 },
+	{ "levels/b30/shaders/metal strips decorative wide", 512, 512, 1, 0.340f, 0.55f, 0.14f, 0.12f, 0, 16, 153, 0 },
+	{ "levels/b30/shaders/metal strips narrow", 512, 256, 1, 0.400f, 0.41f, 0.08f, 0.10f, 1, 16, 173, 0 },
+	{ "levels/b30/shaders/metal strips narrow ext", 512, 256, 0, 0.420f, 0.47f, 0.22f, 0.66f, 2, 16, 173, 0 },
+	{ "levels/b30/shaders/metal strips wide", 1024, 256, 1, 0.385f, 0.47f, 0.09f, 0.10f, 0, 16, 173, 0 },
+	{ "levels/b30/shaders/metal strips wide a", 1024, 256, 1, 0.395f, 0.45f, 0.15f, 0.20f, 0, 16, 173, 0 },
+	{ "levels/b40/shaders/b40_bridgeramp", 256, 256, 1, 0.360f, 0.51f, 0.14f, 0.14f, 0, 8, 231, 0 },
+	{ "levels/b40/shaders/b40_bridgeramp_mid", 256, 256, 1, 0.360f, 0.51f, 0.14f, 0.14f, 0, 8, 231, 0 },
+	{ "levels/b40/shaders/b40_cliffmetal", 256, 256, 8, 0.580f, 0.18f, 0.77f, 0.97f, 0, 0, 0, 0 },
+	{ "levels/b40/shaders/b40_generator broken", 512, 512, 1, 0.430f, 0.48f, 0.24f, 0.49f, 0, 16, 173, 0 },
+	{ "levels/b40/shaders/b40_metal panels generator", 512, 512, 1, 0.400f, 0.51f, 0.15f, 0.20f, 0, 16, 173, 0 },
+	{ "levels/b40/shaders/b40_metal plate floor ext", 256, 256, 1, 0.400f, 0.42f, 0.34f, 0.62f, 0, 16, 231, 0 },
+	{ "levels/b40/shaders/b40_metal strips narrow ext", 512, 256, 0, 0.420f, 0.47f, 0.22f, 0.66f, 2, 16, 231, 0 },
+	{ "levels/b40/shaders/b40_panels generic ext", 512, 512, 0, 0.540f, 0.32f, 0.46f, 0.70f, 0, 16, 231, 0 },
+	{ "levels/c20/shaders/c20column_strip", 128, 32, 1, 0.370f, 0.60f, 0.08f, 0.12f, 0, 0, 0, 0 },
+	{ "levels/c20/shaders/c20metal flat generic-x", 256, 256, 1, 0.290f, 0.68f, 0.07f, 0.08f, 0, 0, 0, 0 },
+	{ "levels/c20/shaders/metal flat generic-copper", 256, 256, 10, 0.300f, 0.71f, 0.03f, 0.17f, 0, 0, 0, 1 },
+	{ "levels/c20/shaders/metal flat generic-copper a", 256, 256, 1, 0.300f, 0.71f, 0.03f, 0.17f, 0, 0, 0, 1 },
+	{ "levels/c20/shaders/metal panels generator-copper", 512, 512, 1, 0.310f, 0.69f, 0.08f, 0.11f, 0, 16, 173, 1 },
+	{ "levels/c20/shaders/metal strips wide b", 1024, 256, 1, 0.300f, 0.67f, 0.10f, 0.13f, 0, 0, 0, 0 },
+};
+#define SURFACE_FR_COUNT (sizeof(surface_fr_tiles) / sizeof(surface_fr_tiles[0]))
+#define SURFACE_BSP_PROFILE_COUNT (XGPU_HERO_BSP_TOTAL_COUNT + SURFACE_FR_COUNT)
+
 #define SURFACE_HERO_BSP_ACTIVE_MAX 16u
 #define SURFACE_HERO_BSP_UNSC_SLOTS (SURFACE_HERO_BSP_ACTIVE_MAX * 3u)
 #define SURFACE_RECONSTRUCT_MAX 96u
@@ -532,7 +580,7 @@ static struct
 	uint32_t unsc_bsp_cad_count;
 	int unsc_bsp_scan_done;
 	int unsc_bsp_logged;
-	struct surface_bsp_entry unsc_bsp_cache[XGPU_HERO_BSP_TOTAL_COUNT];
+	struct surface_bsp_entry unsc_bsp_cache[SURFACE_BSP_PROFILE_COUNT];
 	uint8_t unsc_bsp_attached[PBR_MATERIALS_MAX];
 
 	/* Load-time Strike 1 analytical surface reconstruction cache (lt2_surface_reconstruct.comp) */
@@ -1374,25 +1422,25 @@ static int surface_synth_compute_ready(void)
 
 	if (synth.bsp_cad_set_layout == VK_NULL_HANDLE)
 	{
-		VkDescriptorSetLayoutBinding bindings[5];
+		VkDescriptorSetLayoutBinding bindings[7];
 		VkDescriptorSetLayoutCreateInfo linfo;
 		VkPushConstantRange push;
 		VkPipelineLayoutCreateInfo pinfo;
 		uint32_t k;
 
 		memset(bindings, 0, sizeof(bindings));
-		for (k = 0u; k < 5u; k++)
+		for (k = 0u; k < 7u; k++)
 		{
 			bindings[k].binding = k;
 			bindings[k].descriptorType = (k < 3u) ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE :
-				(k == 3u) ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER :
+				(k != 4u) ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER :
 				VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
 			bindings[k].descriptorCount = 1u;
 			bindings[k].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
 		}
 		memset(&linfo, 0, sizeof(linfo));
 		linfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-		linfo.bindingCount = 5u;
+		linfo.bindingCount = 7u;
 		linfo.pBindings = bindings;
 		if (synth.vkCreateDescriptorSetLayout(synth.vk_device, &linfo, NULL, &synth.bsp_cad_set_layout) != VK_SUCCESS)
 		{
@@ -7017,7 +7065,8 @@ static void surface_unsc_bsp_bake_dims(uint32_t prof, uint32_t *out_w, uint32_t 
 }
 
 static int surface_synth_bake_bsp_cad_profile(const struct bsp_cad_recipe *rec,
-	struct xgpu_vulkan_image *src_base, struct surface_bsp_entry *out_entry)
+	struct xgpu_vulkan_image *src_base, struct xgpu_vulkan_image *src_bump,
+	struct xgpu_vulkan_image *src_micro, struct surface_bsp_entry *out_entry)
 {
 	struct xgpu_vulkan_image_description idesc;
 	struct xgpu_vulkan_image *albedo_img = NULL, *normal_img = NULL, *orm_img = NULL;
@@ -7030,10 +7079,10 @@ static int surface_synth_bake_bsp_cad_profile(const struct bsp_cad_recipe *rec,
 	VkDescriptorPool pool = VK_NULL_HANDLE;
 	VkDescriptorSetAllocateInfo ainfo;
 	VkDescriptorSet set = VK_NULL_HANDLE;
-	VkDescriptorImageInfo di[4];
+	VkDescriptorImageInfo di[6];
 	VkDescriptorBufferInfo dbi;
-	VkWriteDescriptorSet writes[5];
-	struct xgpu_vulkan_image *reads[1];
+	VkWriteDescriptorSet writes[7];
+	struct xgpu_vulkan_image *reads[3];
 	struct xgpu_vulkan_image *writtens[3];
 	VkCommandBuffer cmd;
 	uint32_t ops_bytes;
@@ -7085,7 +7134,7 @@ static int surface_synth_bake_bsp_cad_profile(const struct bsp_cad_recipe *rec,
 	psizes[0].type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
 	psizes[0].descriptorCount = 3u;
 	psizes[1].type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-	psizes[1].descriptorCount = 1u;
+	psizes[1].descriptorCount = 3u;
 	psizes[2].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
 	psizes[2].descriptorCount = 1u;
 	memset(&pinfo, 0, sizeof(pinfo));
@@ -7114,7 +7163,14 @@ static int surface_synth_bake_bsp_cad_profile(const struct bsp_cad_recipe *rec,
 	di[3].sampler = synth.mask_sampler;
 	di[3].imageView = xgpu_vulkan_image_view(src_base);
 	di[3].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
-	if (di[3].imageView == VK_NULL_HANDLE)
+	/* Both optional bindings require valid views even for CAD. */
+	di[4] = di[3];
+	if (src_bump)
+		di[4].imageView = xgpu_vulkan_image_view(src_bump);
+	di[5] = di[3];
+	if (src_micro)
+		di[5].imageView = xgpu_vulkan_image_view(src_micro);
+	if (!di[3].imageView || !di[4].imageView || !di[5].imageView)
 		goto fail;
 
 	memset(&dbi, 0, sizeof(dbi));
@@ -7123,7 +7179,7 @@ static int surface_synth_bake_bsp_cad_profile(const struct bsp_cad_recipe *rec,
 	dbi.range = ops_bytes;
 
 	memset(writes, 0, sizeof(writes));
-	for (k = 0u; k < 5u; k++)
+	for (k = 0u; k < 7u; k++)
 	{
 		writes[k].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
 		writes[k].dstSet = set;
@@ -7134,10 +7190,10 @@ static int surface_synth_bake_bsp_cad_profile(const struct bsp_cad_recipe *rec,
 			writes[k].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
 			writes[k].pImageInfo = &di[k];
 		}
-		else if (k == 3u)
+		else if (k != 4u)
 		{
 			writes[k].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-			writes[k].pImageInfo = &di[3];
+			writes[k].pImageInfo = &di[k == 3u ? 3u : k - 1u];
 		}
 		else
 		{
@@ -7145,14 +7201,16 @@ static int surface_synth_bake_bsp_cad_profile(const struct bsp_cad_recipe *rec,
 			writes[k].pBufferInfo = &dbi;
 		}
 	}
-	synth.vkUpdateDescriptorSets(synth.vk_device, 5u, writes, 0u, NULL);
+	synth.vkUpdateDescriptorSets(synth.vk_device, 7u, writes, 0u, NULL);
 
 	reads[0] = src_base;
+	reads[1] = src_bump ? src_bump : src_micro;
+	reads[2] = src_micro;
 	writtens[0] = albedo_img;
 	writtens[1] = normal_img;
 	writtens[2] = orm_img;
 	xgpu_vulkan_outside_kernel("lt2_surface_bake_bsp_cad.comp");
-	cmd = xgpu_vulkan_outside_begin(reads, 1u, writtens, 3u);
+	cmd = xgpu_vulkan_outside_begin(reads, 1u + (src_bump != NULL) + (src_micro != NULL), writtens, 3u);
 	xgpu_vulkan_outside_kernel(NULL);
 
 	memset(&push, 0, sizeof(push));
@@ -7404,12 +7462,37 @@ fail:
 	return 0;
 }
 
+static uint32_t surface_bsp_profile(uint32_t mat_id, const char *name, int *burn)
+{
+	uint32_t p = xgpu_vulkan_scenery_hero_bsp_profile(name, burn);
+	const char *enable;
+
+	if (p != XGPU_HERO_BSP_NONE || !name || !name[0])
+		return p;
+	enable = getenv("HALO_FORERUNNER_BAKE");
+	if (enable && strcmp(enable, "0") == 0)
+		return XGPU_HERO_BSP_NONE;
+	for (p = 0; p < SURFACE_FR_COUNT; p++)
+	{
+		if (path_equal_folded(name, surface_fr_tiles[p].name))
+		{
+			struct xgpu_pbr_reconstruct_info info;
+			if (!xgpu_vulkan_lt2_material_reconstruct_info(mat_id, &info) ||
+				info.domain != PBR_DOMAIN_SENV || !info.is_arch || info.alpha_tested || info.bump_is_dx)
+				return XGPU_HERO_BSP_NONE;
+			*burn = 0;
+			return XGPU_HERO_BSP_TOTAL_COUNT + p;
+		}
+	}
+	return XGPU_HERO_BSP_NONE;
+}
+
 static void surface_synth_bake_unsc_bsp_frame(void)
 {
 	uint32_t gen, mat_id, p;
-	uint32_t prof_mat[XGPU_HERO_BSP_TOTAL_COUNT];
-	int prof_is_burn[XGPU_HERO_BSP_TOTAL_COUNT];
-	int prof_present[XGPU_HERO_BSP_TOTAL_COUNT];
+	uint32_t prof_mat[SURFACE_BSP_PROFILE_COUNT];
+	int prof_is_burn[SURFACE_BSP_PROFILE_COUNT];
+	int prof_present[SURFACE_BSP_PROFILE_COUNT];
 	int any_present = 0, pending = 0;
 
 	if (!surface_synth_enabled() || !surface_synth_arch_enabled() || !surface_synth_hero_bsp_unsc_enabled())
@@ -7444,8 +7527,8 @@ static void surface_synth_bake_unsc_bsp_frame(void)
 		if (xgpu_vulkan_lt2_material_scenery(mat_id, NULL) != XGPU_SCENERY_FAMILY_ARCH)
 			continue;
 		name = xgpu_vulkan_lt2_material_name(mat_id);
-		prof = xgpu_vulkan_scenery_hero_bsp_profile(name, &is_burn);
-		if (prof >= XGPU_HERO_BSP_TOTAL_COUNT)
+		prof = surface_bsp_profile(mat_id, name, &is_burn);
+		if (prof >= SURFACE_BSP_PROFILE_COUNT)
 			continue;
 		any_present = 1;
 		/* Prefer clean (non-burn) source bitmap for baking relief; burn variants still receive
@@ -7465,7 +7548,7 @@ static void surface_synth_bake_unsc_bsp_frame(void)
 		return;
 	}
 
-	for (p = 0u; p < XGPU_HERO_BSP_TOTAL_COUNT; p++)
+	for (p = 0u; p < SURFACE_BSP_PROFILE_COUNT; p++)
 	{
 		struct surface_bsp_entry *ue = &synth.unsc_bsp_cache[p];
 		struct xgpu_vulkan_image *src_base, *src_bump;
@@ -7490,9 +7573,68 @@ static void surface_synth_bake_unsc_bsp_frame(void)
 			bdesc->width > 1024u || bdesc->height > 1024u)
 			continue;
 
+		if (p >= XGPU_HERO_BSP_TOTAL_COUNT)
+		{
+			const struct surface_fr_tile *tile = &surface_fr_tiles[p - XGPU_HERO_BSP_TOTAL_COUNT];
+			const struct xgpu_vulkan_image_description *ndesc;
+			struct xgpu_vulkan_image *micro = NULL;
+			struct bsp_cad_recipe fr = { 0 };
+			struct bsp_cad_op finish = { { tile->rough, tile->metal, tile->mineral, tile->weather },
+				{ (float)tile->bump_repeat, (float)tile->trim, 0.0f, tile->micro_mean / 255.0f },
+				{ (float)tile->copper, 0.0f, 0.0f, 0.0f } };
+			uint32_t scale = tile->bump_repeat > 1u ? 8u : (tile->width <= 256u ? 4u : 2u);
+
+			if (bdesc->width != tile->width || bdesc->height != tile->height)
+				continue;
+			src_bump = NULL;
+			if (tile->bump_repeat)
+			{
+				src_bump = xgpu_vulkan_rt_material_map(prof_mat[p], XGPU_WORLD_RT_EVAL_MAP_BUMP);
+				if (!src_bump)
+				{
+					pending = 1;
+					continue;
+				}
+				ndesc = xgpu_vulkan_image_description(src_bump);
+				if (src_bump == src_base || !ndesc || ndesc->type != XGPU_VULKAN_IMAGE_2D ||
+					ndesc->width != tile->width || ndesc->height != tile->height)
+					continue;
+			}
+
+			if (tile->micro_repeat)
+			{
+				micro = xgpu_vulkan_rt_material_map(prof_mat[p], XGPU_WORLD_RT_EVAL_MAP_MICRO_DETAIL);
+				ndesc = micro ? xgpu_vulkan_image_description(micro) : NULL;
+				if (micro == src_base || micro == src_bump || !ndesc ||
+					ndesc->type != XGPU_VULKAN_IMAGE_2D || ndesc->width != ndesc->height ||
+					(ndesc->width != 128u && ndesc->width != 256u))
+					micro = NULL;
+				else
+					finish.b[2] = (float)tile->micro_repeat;
+			}
+			fr.bake_w = tile->width * scale;
+			fr.bake_h = tile->height * scale;
+			fr.base_mat = 11u; /* source-guided Forerunner finish */
+			fr.ops = &finish;
+			fr.op_count = 1u;
+			if (surface_synth_bake_bsp_cad_profile(&fr, src_base, src_bump, micro, ue))
+			{
+				host_logf(HOST_LOG_INFO, "surface_synth: Forerunner %s %ux%u bump=%u micro=%u slots=%u/%u/%u",
+					tile->name, fr.bake_w, fr.bake_h, tile->bump_repeat, micro ? tile->micro_repeat : 0u,
+					ue->albedo_slot, ue->norm_slot, ue->orm_slot);
+				synth.unsc_bsp_baked_count++;
+				synth.unsc_bsp_cad_count++;
+			}
+			else
+			{
+				host_logf(HOST_LOG_WARN, "surface_synth: Forerunner bake failed for %s", tile->name);
+			}
+			continue;
+		}
+
 		cad_rec = bsp_cad_find_recipe(p);
 		if (cad_rec && synth.bsp_cad_pipeline != VK_NULL_HANDLE &&
-			surface_synth_bake_bsp_cad_profile(cad_rec, src_base, ue))
+			surface_synth_bake_bsp_cad_profile(cad_rec, src_base, NULL, NULL, ue))
 		{
 			synth.unsc_bsp_baked_count++;
 			synth.unsc_bsp_cad_count++;
@@ -7526,8 +7668,8 @@ static void surface_synth_bake_unsc_bsp_frame(void)
 		if (xgpu_vulkan_lt2_material_scenery(mat_id, NULL) != XGPU_SCENERY_FAMILY_ARCH)
 			continue;
 		name = xgpu_vulkan_lt2_material_name(mat_id);
-		prof = xgpu_vulkan_scenery_hero_bsp_profile(name, &is_burn);
-		if (prof >= XGPU_HERO_BSP_TOTAL_COUNT)
+		prof = surface_bsp_profile(mat_id, name, &is_burn);
+		if (prof >= SURFACE_BSP_PROFILE_COUNT)
 			continue;
 		ue = &synth.unsc_bsp_cache[prof];
 		if (ue->normal_map && ue->orm_map && ue->norm_slot && ue->orm_slot)
@@ -7552,7 +7694,7 @@ static void surface_synth_bake_unsc_bsp_frame(void)
 		if (synth.unsc_bsp_baked_count > 0u && !synth.unsc_bsp_logged)
 		{
 			host_logf(HOST_LOG_INFO,
-				"surface_synth: baked %u Hero Arch 2K BSP tiles (%u CAD metadata 2K albedo+normal+ORM, %u fallback)",
+				"surface_synth: baked %u Hero Arch BSP tiles (%u albedo+normal+ORM, %u fallback)",
 				synth.unsc_bsp_baked_count, synth.unsc_bsp_cad_count,
 				synth.unsc_bsp_baked_count - synth.unsc_bsp_cad_count);
 			synth.unsc_bsp_logged = 1;
@@ -9716,7 +9858,7 @@ static void surface_synth_reset_internal(int preserve_fp_requests)
 	synth.arch_scenery_gen = 0u;
 	synth.arch_retry_frames = 0u;
 	synth.arch_scan_done = 0;
-	for (p = 0u; p < XGPU_HERO_BSP_TOTAL_COUNT; p++)
+	for (p = 0u; p < SURFACE_BSP_PROFILE_COUNT; p++)
 	{
 		if (synth.unsc_bsp_cache[p].albedo_map)
 		{

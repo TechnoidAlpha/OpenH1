@@ -1060,11 +1060,16 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
             r0 = pbr_detail_fn(det_fn, t0.rgb, r0);
         }
 
+        // Carry the existing micro sample through the POM albedo re-read.
+        // Forerunner brush/scratch maps are achromatic 565. The bake encodes
+        // the per-sheet mean correction in ORM.a. No second texture fetch.
+        float arch_micro = 1.0;
         // Micro detail map (ONLY if HAS_MICRO_MAP)
         if (has_micro && !(secondary_diffuse && mic_fn != 1u))
         {
             vec4 t3 = pbr_texel(hot.micro_slot, base_uv * cold.uv_scale_2,
                 ctx.dst_dx * cold.uv_scale_2, ctx.dst_dy * cold.uv_scale_2, false);
+            arch_micro = clamp(3.05 * t3.g - 1.025, 0.35, 1.95);
             r0 = pbr_detail_fn(mic_fn, r0, t3.rgb);
             r0a = pbr_reg(r0a * t3.a);
         }
@@ -1290,6 +1295,9 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
             float arch_rough;
             if (is_hero_synth_albedo)
             {
+                vec3 pom_tint = hot.base_tint;
+                if (ctx.is_primary && (hot.astra_prof >> 5u) == ARCH_FACTION_FORERUNNER)
+                    pom_tint *= arch_micro;
                 arch_hero_bsp_eval(
                     arch_quality, hot.astra_prof,
                     (hot.flags & PBR_MAT_ALPHA_TESTED) != 0u,
@@ -1298,7 +1306,7 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
                     base_uv, ctx.dst_dx, ctx.dst_dy, ctx.has_derivs,
                     ctx.world_pos, ctx.eye, ctx.view_dir, ctx.geo_n,
                     ctx.tbn, ctx.dpx, ctx.dpy, ctx.dnx, ctx.dny, max(ctx.cone_width, 1.0e-5),
-                    hot.base_tint, max(diffuse, vec3(0.0)), spec_tint,
+                    pom_tint, max(diffuse, vec3(0.0)), spec_tint,
                     arch_diff, arch_n, arch_rough, arch_f0, arch_f90);
             }
             else
