@@ -1400,7 +1400,8 @@ void xgpu_vulkan_rt_mesh_indexed(uint32_t id, const void *data, uint32_t size, i
 	record[0] = corners_at;
 	record[1] = attributes_at;
 	record[2] = materials_at;
-	record[3] = header->opaque_count;
+	/* VisBuf must draw the refined opaque range, including newly inserted triangles. */
+	record[3] = opaque_count;
 	rt_hit_write(RT_HIT_MESH + id * 4u, record, 4);
 	{
 		uint32_t scene_mesh[SCENE_MESH_WORDS];
