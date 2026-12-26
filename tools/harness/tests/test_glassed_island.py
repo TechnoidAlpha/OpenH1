@@ -140,6 +140,11 @@ NEGATIVE_CONTROLS = {
     # Glassed off played as Slayer
     "off-plays": ((ISLAND, "\tif (!enabled)\n\t\treturn _glassed_island_entry_off;\n", ""), "rotation",
                   "b30:glassed not refused"),
+    # ... a server's owner not told that it has to start again, or a player told to
+    "off-no-restart": ((ISLAND, "\"%s\", halo_server_mode() ?\n\t\t\t\"Glassed is off", "\"%s\", FALSE ?\n\t\t\t\"Glassed is off"),
+                       "rotation", "b30:glassed not refused"),
+    "off-restart-all": ((ISLAND, "\"%s\", halo_server_mode() ?\n\t\t\t\"Glassed is off", "\"%s\", TRUE ?\n\t\t\t\"Glassed is off"),
+                        "rotation", "a player told to restart a server"),
     # ... and on a Legacy server
     "legacy-plays": ((ISLAND, "\tif (legacy)\n\t\treturn _glassed_island_entry_legacy;\n", ""), "rotation",
                      "b30:glassed not refused"),
