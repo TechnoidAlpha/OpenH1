@@ -151,6 +151,20 @@ NEGATIVE_CONTROLS = {
     # ... and on a Legacy server
     "legacy-plays": ((ISLAND, "\tif (legacy)\n\t\treturn _glassed_island_entry_legacy;\n", ""), "rotation",
                      "b30:glassed not refused"),
+    # Duel off played as Slayer
+    "duel-off-plays": ((ISLAND, "\t\tif (!duel_enabled())\n", "\t\tif (FALSE)\n"), "rotation",
+                       "chillout:duel not refused"),
+    # ... and on a Legacy server
+    "duel-legacy-plays": ((ISLAND, "\t\telse if (legacy)\n", "\t\telse if (FALSE)\n"), "rotation",
+                          "chillout:duel not refused"),
+    # ... every gametype refused with it
+    "duel-off-refuses-all": ((ISLAND, " &&\n\t\toptions->mode == _game_mode_duel)", ")"), "rotation", "refused: Duel is"),
+    # ... said over the island's own reason
+    "duel-off-over-island": ((ISLAND, "if (!entry->rejected[0] && variant->game_engine_index", "if (variant->game_engine_index"),
+                             "rotation", "b30:duel not refused"),
+    # the playlist not read again as game.duel changes
+    "playlist-duel-not-read-again": ((HOST, " && host_game.playlist_duel == duel_enabled() &&", " &&"), "playlist",
+                                     "Duel on and refused"),
     # host_map's Glassed on a lobby the PC menus did not set up: the map rule off
     "host-map-unpicked": ((ISLAND, "too) */\n\tglassed_island.picked = TRUE;\n", "too) */\n"), "host-map-first",
                           "a map picked after host_map's Glassed took it"),

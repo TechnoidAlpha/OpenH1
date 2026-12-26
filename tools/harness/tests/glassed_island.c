@@ -821,6 +821,16 @@ int main(int argc, char **argv)
 		playlist = network_host_game_playlist();
 		CHECK(!playlist->entries[0].rejected[0], "Glassed on and refused: %s", playlist->entries[0].rejected);
 		CHECK(!playlist->entries[1].rejected[0], "CTF refused: %s", playlist->entries[1].rejected);
+		/* (and as game.duel does) */
+		snprintf(playlist_text, sizeof(playlist_text), "chillout:duel,chillout:ctf");
+		duel_on = FALSE;
+		playlist = network_host_game_playlist();
+		CHECK(strstr(playlist->entries[0].rejected, "game.duel") && !playlist->entries[1].rejected[0], "Duel off and played");
+		duel_on = TRUE;
+		playlist = network_host_game_playlist();
+		CHECK(!playlist->entries[0].rejected[0], "Duel on and refused: %s", playlist->entries[0].rejected);
+		snprintf(playlist_text, sizeof(playlist_text), "b30:glassed,chillout:ctf,chillout:glassed,b30:duel");
+		playlist = network_host_game_playlist();
 		CHECK(playlist->entries[2].rejected[0] && playlist->entries[3].rejected[0], "Glassed or Duel on the wrong map");
 		CHECK(network_host_game_lobby_take(FALSE) && glassed_island_hosting(), "the playlist's Glassed not taken");
 		CHECK(!strcmp(lobby_map(), GLASSED_ISLAND_LEVEL), "the playlist's Glassed on %s", lobby_map());
@@ -952,7 +962,19 @@ int main(int argc, char **argv)
 		server_mode = TRUE;
 		CHECK_REFUSED("b30:glassed", "Legacy");
 		CHECK_PLAYS("bloodgulch:ctf");
+		CHECK_REFUSED("chillout:duel", "Duel is not a Legacy game's");
+		CHECK_PLAYS("chillout:royale");
 		standard = TRUE;
+		CHECK_PLAYS("chillout:duel");
+		/* (Duel off: said, on a server how to start it again) */
+		duel_on = FALSE;
+		CHECK_REFUSED("chillout:duel", "then restart the server");
+		server_mode = FALSE;
+		CHECK_REFUSED("chillout:duel", "game.duel = true turns it on");
+		CHECK_REFUSED("b30:duel", "campaign level");
+		CHECK_PLAYS("chillout:ctf");
+		CHECK_PLAYS("b30:glassed");
+		duel_on = TRUE;
 		island_here = FALSE;
 		CHECK_REFUSED("b30:glassed", "no map b30");
 		return 0;
@@ -969,6 +991,11 @@ int main(int argc, char **argv)
 		CHECK(!network_host_game_change("b30:duel", _host_game_now, NONE, reason, sizeof(reason)) &&
 			strstr(reason, "campaign level"), "Duel on the island: %s", reason);
 		CHECK_MAP(CHILL_OUT, "a refusal changed the map to %s", lobby_map());
+		duel_on = FALSE;
+		CHECK(!network_host_game_change("bloodgulch:duel", _host_game_now, NONE, reason, sizeof(reason)) &&
+			strstr(reason, "game.duel"), "Duel off: %s", reason);
+		CHECK_MAP(CHILL_OUT, "a refusal changed the map to %s", lobby_map());
+		duel_on = TRUE;
 		CHECK(!network_host_game_change("bloodgulch:glassed", _host_game_now, NONE, reason, sizeof(reason)) &&
 			strstr(reason, "only on The Silent Cartographer"), "Glassed elsewhere: %s", reason);
 		CHECK(network_host_game_change("b30:glassed", _host_game_now, NONE, reason, sizeof(reason)), "refused: %s", reason);

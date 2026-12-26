@@ -1114,7 +1114,10 @@ a rotation that long is saved whole and read back after a restart.
   `infection`, `gun_game`, `hardcore`, `hardcore_ctf`, `hardcore_oddball`,
   `hardcore_king`), a gametype file's name (`gametypes/<name>.toml`), or
   `file=<name>` (a gametype a player's game saved, below). A gametype's
-  name is letters, digits, `_`, `-` and `.`, in any case.
+  name is letters, digits, `_`, `-` and `.`, in any case. `duel`
+  (`bloodgulch:duel`) needs `game.duel = true` in `config.toml`, read as the
+  server starts, and is not a Legacy game's: an entry of it is refused
+  otherwise.
 - A rule is a gametype rule's name or its short name (`score`, `time`,
   `weapons`, `ff`...; `GET /api/gametypes`'s schema lists them), with a
   value it takes; a rule of another game engine than the gametype's is

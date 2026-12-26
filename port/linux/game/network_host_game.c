@@ -104,9 +104,10 @@ static struct
 	struct server_rotation playlist;
 	char playlist_text[SERVER_ROTATION_MAXIMUM_TEXT];
 	boolean playlist_read;
-	/* (game.glassed as it was when the playlist was read: it says whether a
-	Glassed entry can be played) */
+	/* (game.glassed and game.duel as they were when the playlist was read:
+	they say whether a Glassed or a Duel entry can be played) */
 	boolean playlist_glassed;
+	boolean playlist_duel;
 	/* its entry played last (NONE: none yet) */
 	long index;
 	/* a change asked for: now or after this game, and the playlist's entry
@@ -734,7 +735,7 @@ struct server_rotation const *network_host_game_playlist(
 	char const *text = config_string("network.host_playlist");
 	long index;
 
-	if (host_game.playlist_read && !strcmp(text, host_game.playlist_text) &&
+	if (host_game.playlist_read && !strcmp(text, host_game.playlist_text) && host_game.playlist_duel == duel_enabled() &&
 		host_game.playlist_glassed == royale_glassed_enabled())
 		return &host_game.playlist;
 	snprintf(host_game.playlist_text, sizeof(host_game.playlist_text), "%s", text);
@@ -753,6 +754,7 @@ struct server_rotation const *network_host_game_playlist(
 		host_game.index = NONE;
 	host_game.playlist_read = TRUE;
 	host_game.playlist_glassed = royale_glassed_enabled();
+	host_game.playlist_duel = duel_enabled();
 	return &host_game.playlist;
 }
 

@@ -67,7 +67,8 @@ lobby put right from then on as if Glassed was picked in the menus */
 void glassed_island_map_left(char const *level);
 
 /* a rotation's entry, resolved, with its gametype built: rejected, and why,
-if it is Glassed somewhere else or something else on the island */
+if it is Glassed somewhere else or something else on the island, or Glassed
+or Duel where it is off or the server's games are Legacy */
 void glassed_island_check_entry(struct server_entry *entry, struct game_variant const *variant,
 	struct game_variant_options const *options);
 
