@@ -44,6 +44,7 @@ _message_valid) are tools/harness/tests/test_host_rules.py's.
 #include "text/unicode.h"
 #include "network_distributed.h"
 #include "network_standard.h"
+#include "glassed_island.h"
 #include "network_host_controls.h"
 #include "network_host_game.h"
 #include "network_host_rules.h"
@@ -274,6 +275,17 @@ static boolean host_rules_custom_vehicles(
 	return FALSE;
 }
 
+/* whether the rule is the vehicles' and the gametype Glassed, which makes its
+own (royale_vehicles.c): a set changed in its game would take every one nobody
+rides, and what the campaign level places is none of the fire's */
+static boolean host_rules_vehicles_glassed(
+	short rule,
+	struct game_variant const *variant,
+	struct game_variant_options const *options)
+{
+	return (rule == _host_rule_vehicles || rule == _host_rule_vehicles_blue) && glassed_island_variant(variant, options);
+}
+
 /* the game's OpenCE machines */
 static short host_rules_opence_machines(
 	void)
@@ -313,7 +325,8 @@ short network_host_rules_rows(
 	{
 		if ((rule == _host_rule_vehicles_blue && !variant.universal_variant.teams) ||
 			((rule == _host_rule_primary || rule == _host_rule_secondary) && options.loadout != _loadout_custom) ||
-			(rule == _host_rule_weapon_set && options.loadout == _loadout_custom))
+			(rule == _host_rule_weapon_set && options.loadout == _loadout_custom) ||
+			host_rules_vehicles_glassed(rule, &variant, &options))
 		{
 			continue;
 		}
@@ -560,6 +573,8 @@ static boolean host_rules_apply(
 {
 	struct network_game_server *server = global_network_game_server_get();
 
+	if (host_rules_vehicles_glassed(rule, variant, options))
+		return FALSE;
 	if (host_rules_lobby())
 	{
 		if (network_game_server_playing(server) || network_game_server_port_start_sent(server))
@@ -731,6 +746,13 @@ boolean network_host_rules_console(
 			team++;
 		side = !strncmp(team, "blue", 4) ? 1 : 0;
 		*result = FALSE;
+		if (network_host_rules_available() && host_rules_current(&variant, &options) &&
+			host_rules_vehicles_glassed(_host_rule_vehicles, &variant, &options))
+		{
+			console_warning("host_vehicles: not in Glassed, which has its own (Server Setup's VEHICLES rule, before the "
+				"game, leaves them out)");
+			return TRUE;
+		}
 		if (set != NONE && network_host_rules_available() && host_rules_current(&variant, &options) &&
 			(!side || variant.universal_variant.teams))
 		{
