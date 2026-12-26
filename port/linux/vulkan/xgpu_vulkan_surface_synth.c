@@ -667,6 +667,14 @@ static struct
 	struct xgpu_vulkan_image *beach_mask_img;
 	uint32_t beach_mask_rocks;
 	float beach_mask_box[4];
+
+	/* Chunked map-load flush accounting (prevents single-submit TDR & transient VRAM spikes) */
+	int flush_limit_checked;
+	uint64_t flush_limit_bytes;
+	uint64_t batch_bytes;
+	uint32_t batch_jobs;
+	uint32_t batch_flushes;
+	int in_frame;
 } synth;
 
 static int surface_synth_enabled(void)
@@ -1057,6 +1065,70 @@ static void synth_retire_drain(void)
 		if (synth.retire[i].used && synth.retire[i].serial <= done)
 			synth_retire_destroy_slot(&synth.retire[i]);
 	}
+}
+
+/* Flush & drain surface_synth GPU work in bounded chunks during map load so dozens of
+ * procedural PBR bakes + Toksvig mips + RGBA16F->RGBA8 repacks never pile into one giant
+ * vkQueueSubmit() or pin ~1+ GiB of dead RGBA16F staging VRAM simultaneously (preventing
+ * Windows 2 s WDDM TDR / PCIe spilling on 8 GB GPUs). Zero overhead on steady-state frames. */
+#define SURFACE_SYNTH_FLUSH_DEFAULT_BYTES (48ULL * 1024ULL * 1024ULL)
+#define SURFACE_SYNTH_FLUSH_DEFAULT_JOBS  6u
+#define SURFACE_RECONSTRUCT_BATCH_MAX     4u
+
+static uint64_t surface_synth_flush_limit_bytes(void)
+{
+	if (!synth.flush_limit_checked)
+	{
+		const char *env = getenv("HALO_SURFACE_SYNTH_FLUSH_MB");
+
+		synth.flush_limit_checked = 1;
+		synth.flush_limit_bytes = SURFACE_SYNTH_FLUSH_DEFAULT_BYTES;
+		if (env && env[0] != '\0')
+		{
+			if (strcmp(env, "0") == 0 || strcmp(env, "off") == 0 || strcmp(env, "false") == 0)
+				synth.flush_limit_bytes = 0ULL;
+			else
+			{
+				char *end = NULL;
+				unsigned long mb = strtoul(env, &end, 10);
+
+				if (end && end != env && *end == '\0' && mb > 0ul)
+				{
+					if (mb < 8ul)
+						mb = 8ul;
+					else if (mb > 2048ul)
+						mb = 2048ul;
+					synth.flush_limit_bytes = (uint64_t)mb * 1024ULL * 1024ULL;
+				}
+			}
+		}
+	}
+	return synth.flush_limit_bytes;
+}
+
+static void surface_synth_flush_batch(void)
+{
+	if (!synth.in_frame || (synth.batch_jobs == 0u && synth.batch_bytes == 0ULL))
+		return;
+	xgpu_vulkan_wait(xgpu_vulkan_fence());
+	synth_retire_drain();
+	synth.batch_bytes = 0ULL;
+	synth.batch_jobs = 0u;
+	synth.batch_flushes++;
+}
+
+static void surface_synth_account_work(uint64_t bytes)
+{
+	uint64_t limit;
+
+	if (!synth.in_frame)
+		return;
+	limit = surface_synth_flush_limit_bytes();
+	synth.batch_bytes += bytes;
+	synth.batch_jobs++;
+	if (limit > 0ULL &&
+		(synth.batch_bytes >= limit || synth.batch_jobs >= SURFACE_SYNTH_FLUSH_DEFAULT_JOBS))
+		surface_synth_flush_batch();
 }
 
 static void synth_retire_push(VkDescriptorPool pool, VkPipeline pipeline,
@@ -1979,10 +2051,24 @@ static void surface_synth_repack_sampled_rgba8(struct xgpu_vulkan_image **imgs, 
 
 	xgpu_vulkan_outside_end(cmd);
 
-	for (k = 0u; k < n; k++)
 	{
-		xgpu_vulkan_image_destroy(src_list[k]);
-		imgs[idx_map[k]] = dst_list[k];
+		uint64_t transient_bytes = 0ULL;
+
+		for (k = 0u; k < n; k++)
+		{
+			const struct xgpu_vulkan_image_description *sdesc = xgpu_vulkan_image_description(src_list[k]);
+
+			if (sdesc)
+			{
+				uint64_t bpp = (sdesc->format == XGPU_VULKAN_FORMAT_RGBA16F) ? 8ULL : 4ULL;
+				uint64_t m0 = (uint64_t)sdesc->width * (uint64_t)sdesc->height * bpp;
+
+				transient_bytes += (sdesc->levels > 1u) ? (m0 + (m0 / 3ULL)) : m0;
+			}
+			xgpu_vulkan_image_destroy(src_list[k]);
+			imgs[idx_map[k]] = dst_list[k];
+		}
+		surface_synth_account_work(transient_bytes);
 	}
 }
 
@@ -7946,6 +8032,7 @@ static void surface_synth_reconstruct_frame(void)
 	struct xgpu_vulkan_image *reads[SURFACE_RECONSTRUCT_MAX * 2u];
 	struct xgpu_vulkan_image *writtens[SURFACE_RECONSTRUCT_MAX * 2u + 1u];
 	uint32_t read_count = 0u, written_count = 0u, attached_mats = 0u;
+	uint64_t flush_limit = surface_synth_flush_limit_bytes();
 	double t0_ms, t_disp_ms, t_end_ms;
 	const char *bench_env;
 
@@ -8206,7 +8293,7 @@ static void surface_synth_reconstruct_frame(void)
 		job_count--;
 	}
 
-	/* 3. Batch-allocate outputs, single shared transient R32F height scratch, and dispatch in ONE submit. */
+	/* 3. Batch-allocate outputs, single shared transient R32F height scratch, and dispatch in bounded submits. */
 	if (job_count > 0u)
 	{
 		VkDescriptorPoolSize psizes[2];
@@ -8216,6 +8303,11 @@ static void surface_synth_reconstruct_frame(void)
 		VkCommandBuffer cmd;
 		VkImageView retire_views[SURFACE_RECONSTRUCT_MAX * 2u + 1u];
 		uint32_t retire_view_count = 0u;
+		uint32_t batch_start = 0u;
+		uint32_t batch_limit = (flush_limit > 0ULL) ? SURFACE_RECONSTRUCT_BATCH_MAX : job_count;
+
+		if (flush_limit > 0ULL)
+			surface_synth_flush_batch();
 
 		t0_ms = surface_synth_now_ms();
 		bench_env = getenv("HALO_SURFACE_RECONSTRUCT_BENCH");
@@ -8330,53 +8422,89 @@ static void surface_synth_reconstruct_frame(void)
 				writes[k].pImageInfo = &di[k];
 			}
 			synth.vkUpdateDescriptorSets(synth.vk_device, 5u, writes, 0u, NULL);
-
-			reads[read_count++] = jobs[i].src_base;
-			if (jobs[i].src_bump && jobs[i].src_bump != jobs[i].src_base)
-				reads[read_count++] = jobs[i].src_bump;
-			writtens[written_count++] = jobs[i].albedo_map;
-			writtens[written_count++] = jobs[i].normal_map;
 		}
-		writtens[written_count++] = height_scratch;
 
-		xgpu_vulkan_outside_kernel("lt2_surface_reconstruct.comp");
-		cmd = xgpu_vulkan_outside_begin(reads, read_count, writtens, written_count);
-		xgpu_vulkan_outside_kernel(NULL);
-
-		synth.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, synth.reconstruct_pipeline);
-		for (i = 0u; i < job_count; i++)
+		while (batch_start < job_count)
 		{
-			struct surface_reconstruct_push push;
+			uint32_t batch_end = batch_start;
+			uint64_t chunk_bytes = 0ULL;
 
-			if (i > 0u)
+			read_count = 0u;
+			written_count = 0u;
+			while (batch_end < job_count && (batch_end - batch_start) < batch_limit)
 			{
-				/* Serialize writes to the shared transient R32F height scratch (zero WAW hazard). */
-				VkMemoryBarrier mbar;
+				uint64_t jb = surface_reconstruct_job_vram_bytes(&jobs[batch_end]);
 
-				memset(&mbar, 0, sizeof(mbar));
-				mbar.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-				mbar.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-				mbar.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-				synth.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-					VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0u, 1u, &mbar, 0u, NULL, 0u, NULL);
+				if (batch_end > batch_start && flush_limit > 0ULL && (chunk_bytes + jb) > flush_limit)
+					break;
+				reads[read_count++] = jobs[batch_end].src_base;
+				if (jobs[batch_end].src_bump && jobs[batch_end].src_bump != jobs[batch_end].src_base)
+					reads[read_count++] = jobs[batch_end].src_bump;
+				writtens[written_count++] = jobs[batch_end].albedo_map;
+				writtens[written_count++] = jobs[batch_end].normal_map;
+				chunk_bytes += jb;
+				batch_end++;
 			}
-			memset(&push, 0, sizeof(push));
-			push.dst[0] = (int32_t)jobs[i].dst_w;
-			push.dst[1] = (int32_t)jobs[i].dst_h;
-			push.flags = jobs[i].flags;
-			push.flat_limit = 6.5f / 127.0f;
-			push.offset[0] = 0;
-			push.offset[1] = 0;
-			synth.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
-				synth.reconstruct_pipe_layout, 0u, 1u, &sets[i], 0u, NULL);
-			synth.vkCmdPushConstants(cmd, synth.reconstruct_pipe_layout,
-				VK_SHADER_STAGE_COMPUTE_BIT, 0u, (uint32_t)sizeof(push), &push);
-			synth.vkCmdDispatch(cmd, (jobs[i].dst_w + 15u) / 16u, (jobs[i].dst_h + 15u) / 16u, 1u);
-			total_px += (uint64_t)jobs[i].dst_w * (uint64_t)jobs[i].dst_h;
-		}
-		xgpu_vulkan_outside_end(cmd);
+			writtens[written_count++] = height_scratch;
 
-		/* Retire descriptor pool, mip-0 storage views, and transient R32F height scratch cleanly. */
+			xgpu_vulkan_outside_kernel("lt2_surface_reconstruct.comp");
+			cmd = xgpu_vulkan_outside_begin(reads, read_count, writtens, written_count);
+			xgpu_vulkan_outside_kernel(NULL);
+
+			synth.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, synth.reconstruct_pipeline);
+			for (i = batch_start; i < batch_end; i++)
+			{
+				struct surface_reconstruct_push push;
+
+				if (i > batch_start)
+				{
+					/* Serialize writes to the shared transient R32F height scratch (zero WAW hazard). */
+					VkMemoryBarrier mbar;
+
+					memset(&mbar, 0, sizeof(mbar));
+					mbar.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+					mbar.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+					mbar.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+					synth.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+						VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0u, 1u, &mbar, 0u, NULL, 0u, NULL);
+				}
+				memset(&push, 0, sizeof(push));
+				push.dst[0] = (int32_t)jobs[i].dst_w;
+				push.dst[1] = (int32_t)jobs[i].dst_h;
+				push.flags = jobs[i].flags;
+				push.flat_limit = 6.5f / 127.0f;
+				push.offset[0] = 0;
+				push.offset[1] = 0;
+				synth.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+					synth.reconstruct_pipe_layout, 0u, 1u, &sets[i], 0u, NULL);
+				synth.vkCmdPushConstants(cmd, synth.reconstruct_pipe_layout,
+					VK_SHADER_STAGE_COMPUTE_BIT, 0u, (uint32_t)sizeof(push), &push);
+				synth.vkCmdDispatch(cmd, (jobs[i].dst_w + 15u) / 16u, (jobs[i].dst_h + 15u) / 16u, 1u);
+				total_px += (uint64_t)jobs[i].dst_w * (uint64_t)jobs[i].dst_h;
+			}
+			xgpu_vulkan_outside_end(cmd);
+
+			/* Generate hardware mip chains for albedo (box) and normal+spec (unnormalized vector average ->
+			 * automatic Toksvig length shortening on distant carved slopes while keeping flat footprints 1.0). */
+			for (i = batch_start; i < batch_end; i++)
+			{
+				xgpu_vulkan_image_make_levels(jobs[i].albedo_map, 1);
+				xgpu_vulkan_image_make_levels(jobs[i].normal_map, 1);
+			}
+
+			if (flush_limit > 0ULL && batch_end < job_count)
+			{
+				xgpu_vulkan_wait(xgpu_vulkan_fence());
+				synth_retire_drain();
+				synth.batch_flushes++;
+			}
+			batch_start = batch_end;
+		}
+
+		t_disp_ms = surface_synth_now_ms();
+
+		/* Retire descriptor pool, mip-0 storage views, and transient R32F height scratch cleanly
+		 * against the final chunk's serial, then flush & reclaim. */
 		for (i = 0u; i < job_count; i++)
 		{
 			retire_views[retire_view_count++] = jobs[i].aview;
@@ -8407,18 +8535,13 @@ static void surface_synth_reconstruct_frame(void)
 		xgpu_vulkan_image_destroy(height_scratch);
 		height_scratch = NULL;
 
-		t_disp_ms = surface_synth_now_ms();
-
-		/* Generate hardware mip chains for albedo (box) and normal+spec (unnormalized vector average ->
-		 * automatic Toksvig length shortening on distant carved slopes while keeping flat footprints 1.0). */
-		for (i = 0u; i < job_count; i++)
+		if (bench_sync || flush_limit > 0ULL)
 		{
-			xgpu_vulkan_image_make_levels(jobs[i].albedo_map, 1);
-			xgpu_vulkan_image_make_levels(jobs[i].normal_map, 1);
-		}
-
-		if (bench_sync)
 			xgpu_vulkan_wait(xgpu_vulkan_fence());
+			synth_retire_drain();
+			if (flush_limit > 0ULL)
+				synth.batch_flushes++;
+		}
 		t_end_ms = surface_synth_now_ms();
 
 		/* Register bindless host slots and publish into synth.reconstruct_cache[] only after mips are ready. */
@@ -8549,7 +8672,7 @@ attach_materials:
 			"surface_synth: Strike 1 reconstructed %u pairs (%u/%u cached, %u mats, %.1f MiPx, %.1f MiB, record=%.2f ms, %s=%.2f ms)",
 			job_count, synth.reconstruct_count, SURFACE_RECONSTRUCT_MAX, attached_mats,
 			(double)total_px / 1048576.0, (double)total_vram / (1024.0 * 1024.0),
-			t_disp_ms - t0_ms, bench_sync ? "gpu_wait_total" : "cpu_total", t_end_ms - t0_ms);
+			t_disp_ms - t0_ms, (bench_sync || flush_limit > 0ULL) ? "gpu_wait_total" : "cpu_total", t_end_ms - t0_ms);
 		synth.reconstruct_logged = 1;
 	}
 
@@ -10125,6 +10248,9 @@ static void surface_synth_reset_internal(int preserve_fp_requests)
 	synth.sampler = VK_NULL_HANDLE;
 	synth.mask_sampler = VK_NULL_HANDLE;
 	synth.linear_sampler = VK_NULL_HANDLE;
+	synth.batch_bytes = 0ULL;
+	synth.batch_jobs = 0u;
+	synth.batch_flushes = 0u;
 	synth.failed = 0;
 }
 
@@ -10136,6 +10262,10 @@ void xgpu_vulkan_surface_synth_reset(void)
 void xgpu_vulkan_surface_synth_frame(uint64_t frame)
 {
 	synth.frame = frame;
+	synth.in_frame = 1;
+	synth.batch_bytes = 0ULL;
+	synth.batch_jobs = 0u;
+	synth.batch_flushes = 0u;
 	synth_retire_drain();
 	surface_synth_bake_humans_frame();
 	surface_synth_bake_chief_frame();
@@ -10167,6 +10297,12 @@ void xgpu_vulkan_surface_synth_frame(uint64_t frame)
 	surface_synth_reconstruct_frame();
 	surface_synth_publish_trellis_rocks_frame();
 	surface_synth_publish_beach_scan_frame();
+	if (surface_synth_flush_limit_bytes() > 0ULL)
+		surface_synth_flush_batch();
+	if (synth.batch_flushes > 0u)
+		host_logf(HOST_LOG_INFO, "surface_synth: flushed %u load-bake batches (reclaimed transient staging VRAM)",
+			synth.batch_flushes);
+	synth.in_frame = 0;
 }
 
 static int surface_synth_ready(void)
