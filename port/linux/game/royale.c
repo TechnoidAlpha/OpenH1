@@ -368,6 +368,16 @@ enum royale_phase royale_phase(
 	return royale.rules.phase >= ROYALE_RULES_PHASE_RESULTS ? ROYALE_PHASE_RESULTS : (enum royale_phase)royale.rules.phase;
 }
 
+boolean royale_player_watching(
+	long player_index)
+{
+	enum royale_player_state state = royale_player_state(player_index);
+
+	/* (ROYALE_PHASE_NONE outside Royale: below every phase) */
+	return royale_phase() >= ROYALE_PHASE_INSERTION && (state == ROYALE_PLAYER_NONE ||
+		state == ROYALE_PLAYER_SPECTATING || state == ROYALE_PLAYER_ELIMINATED);
+}
+
 long royale_phase_time(void) { return royale_active() ? royale.rules.phase_time : 0; }
 long royale_match_time(void) { return royale_active() ? royale.rules.match_time : 0; }
 

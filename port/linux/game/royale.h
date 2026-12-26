@@ -101,6 +101,10 @@ enum royale_player_state
 };
 
 enum royale_player_state royale_player_state(long player_index);
+/* out of the fight or never in it, once the drop has begun: one who watches
+(they may have no death to their name: a late joiner, or one put out before
+their unit came). FALSE in every other game */
+boolean royale_player_watching(long player_index);
 /* lanes move players between their own states: insertion (IN_PELICAN ->
 FALLING -> ALIVE), gulag (GULAG -> ALIVE on a win, ELIMINATED on a loss).
 Core moves ALIVE -> DOWNED -> ALIVE / GULAG / ELIMINATED. */
