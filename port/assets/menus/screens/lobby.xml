@@ -58,7 +58,7 @@ touchscreen; the host's LOBBY TEXT CHAT has it on or off for everyone. -->
 		<text text="{coop.listing}" lines="2" if="coop.listing"/>
 		<text text="{coop.link}" if="coop.link" when="pointer"/>
 		<text text="{coop.problem}" lines="2" if="coop.problem"/>
-		<choice label="MAP" value="{lobby.map}" left="lobby map left" right="lobby map right" do="lobby map pick" if="lobby.host.map"/>
+		<choice label="MAP" value="{lobby.map}" left="lobby map left" right="lobby map right" do="lobby map pick" if="lobby.host.map" dim="lobby.map.kept"/>
 		<choice label="MODE" value="{lobby.gametype}" left="lobby gametype left" right="lobby gametype right" do="lobby gametype pick" if="lobby.host.mp"/>
 		<choice label="HOST" value="{lobby.access}" left="lobby access left" right="lobby access right" if="lobby.access.shown"/>
 		<choice label="BOTS" value="{lobby.bots}" left="lobby bots left" right="lobby bots right" if="lobby.bots.shown" dim="lobby.bots.count.locked"/>

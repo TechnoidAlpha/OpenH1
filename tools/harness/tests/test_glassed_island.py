@@ -251,6 +251,14 @@ WIRING = {
     "limits-hidden": (CONTROLS, "host_game_rows_read", "!glassed_island_hosting()", (
         "case _host_game_score_limit:", "case _host_game_time_limit:", "!glassed_island_hosting()",
         "case _host_game_lock_teams:")),
+    # the lobby's MAP, whose arrows and list would change only the map kept for the next gametype
+    "lobby-map-kept": (LOBBY, "pc_menu_lobby_action", 'if (!strncmp(name, "lobby map ", 10) && glassed_island_hosting())', (
+        'if (!strncmp(name, "lobby map ", 10) && glassed_island_hosting())', "return FALSE;",
+        'if (!strcmp(name, "lobby map pick"))', "host_lobby_open_map_picker(", 'if (!strncmp(name, "lobby map ", 10))',
+        "ui_widget_port_multiplayer_map_choose(next)")),
+    # ... and dimmed
+    "lobby-map-dimmed": (LOBBY, "pc_menu_lobby_value", "yes = glassed_island_hosting();", (
+        '!strcmp(name, "lobby.map.kept")', "yes = glassed_island_hosting();")),
     # ... and its MAPS, the chosen gametype's
     "maps-by-gametype": (CONTROLS, "host_entries_read", "network_host_game_gametype_maps(host_menu.gametype,", (
         "network_host_game_gametype_maps(host_menu.gametype, &host_menu.maps)",)),
@@ -294,3 +302,15 @@ def test_wiring(name):
     code = function(source(where), caller)
     assert wired(code, texts), f"{caller} of {where} no longer has {texts}"
     assert not wired(mutated(code, ours, ""), texts), f"the test cannot see {ours} gone from {caller}"
+
+
+def map_choice_faults(text):
+    """the lobby's MAP choice has the binding that dims it"""
+    choice = re.search(r'<choice label="MAP"[^>]*>', text)
+    return not choice or 'dim="lobby.map.kept"' not in choice.group(0)
+
+
+def test_lobby_map_choice_dims():
+    text = source("port/assets/menus/screens/lobby.xml")
+    assert not map_choice_faults(text)
+    assert map_choice_faults(mutated(text, ' dim="lobby.map.kept"', ""))

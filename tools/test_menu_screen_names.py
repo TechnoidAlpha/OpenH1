@@ -1,5 +1,5 @@
 """Every hand-written screen (port/assets/menus/screens) names only bindings the game gives the screens'
-reader (screen_binding_names in port/linux/game/menu_screen.c): a text's {name} and an if="name". The reader
+reader (screen_binding_names in port/linux/game/menu_screen.c): a text's {name}, an if="name" and a dim="name". The reader
 refuses a whole file for one unknown name (port/linux/src/menu_screens.c, text_check and binding_check), so a
 screen whose binding is missing from the list does not open. Negative control: a name taken out of the list is
 caught."""
@@ -24,8 +24,8 @@ def screen_names(path):
     named = []
     for element in ET.parse(path).iter():
         for attribute, value in element.attrib.items():
-            if attribute == "if":
-                named.append((value, f"<{element.tag} if>"))
+            if attribute in ("if", "dim"):
+                named.append((value, f"<{element.tag} {attribute}>"))
             for name in re.findall(r"\{([^{}]*)\}", value):
                 named.append((name, f"<{element.tag} {attribute}>"))
     return named
@@ -44,3 +44,4 @@ def test_screens_name_known_bindings():
 def test_missing_binding_caught():
     names = binding_names(ENGINE.read_text())
     assert ("goat_settings.xml", "goat.vr", "<tab if>") in unknown(names - {"goat.vr"})
+    assert ("lobby.xml", "lobby.map.kept", "<choice dim>") in unknown(names - {"lobby.map.kept"})
