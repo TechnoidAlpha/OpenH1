@@ -5,7 +5,9 @@ The new host screens keep what the gametype editor keeps
 (gametype_editor_keep.c): Host Server Setup's rows (host_server_setup_menu.inc's
 host_setup_rows_build, host_setup_cell and host_setup_step_row) on a Glassed
 or Duel gametype show its mode's name and leave it as it is, an offered mode
-still steps, and Glassed's rules tab has its SQUADS, GULAG, VEHICLES and COVENANT rows; Host
+still steps, and Glassed's rules tab has its SQUADS, GULAG, VEHICLES and
+COVENANT rows; the server tab's MAP row shows Glassed's island and stays on it
+(host_setup_map_kept), and is another gametype's to step and to browse; Host
 Gametype Select's detail (host_gametype_select_menu.inc's
 pc_menu_host_gt_value) says Glassed's squads. test_gametype_editor_keep_host.py
 takes the code (under_test_types.inc, under_test.inc).
@@ -15,6 +17,11 @@ takes the code (under_test_types.inc, under_test.inc).
 #include <wchar.h>
 
 #include "harness.h"
+
+#ifndef _WIN32
+#include <strings.h>
+#define _stricmp strcasecmp
+#endif
 
 typedef unsigned short word;
 #define PIN(x, low, high) ((x) < (low) ? (low) : (x) > (high) ? (high) : (x))
@@ -30,6 +37,7 @@ typedef unsigned short word;
 
 struct game_variant
 {
+	wchar_t human_readable_game_description[12];
 	long game_engine_index;
 	union
 	{
@@ -65,6 +73,7 @@ struct game_variant_options
 static struct game_variant test_variant;
 static struct game_variant_options test_options;
 static boolean royale_on;
+static boolean cooperative;
 static int sounds;
 
 static struct game_variant *edit_variant(void) { return &test_variant; }
@@ -74,9 +83,9 @@ static struct game_variant_options *edit_options(void) { return &test_options; }
 /* ---------- the rest of the screens' world, stubbed */
 
 struct widget_instance;
+struct event_record;
 
 #define MENU_TABLE_TEXT_LENGTH 64
-#define MENU_TABLE_OPENS_PLAIN 1
 struct menu_table_cell
 {
 	unsigned short text[MENU_TABLE_TEXT_LENGTH];
@@ -106,14 +115,13 @@ static boolean host_setup_setting_info(char const *spinner, struct pc_menu_setti
 	return FALSE;
 }
 
-#define PASSWORD_LENGTH 16
 #define TEXT_FIELD_LENGTH 64
-#define _multiplayer_mode_host_internet 2
 static struct
 {
 	wchar_t game_name[32];
 	char game_password[PASSWORD_LENGTH + 1];
 	short mode;
+	short last_host_mode;
 	short bank_count;
 } multiplayer;
 
@@ -141,6 +149,7 @@ static short *server_settings_maximum_players_index(void) { return &server_setti
 static short const server_settings_game_modes[4];
 
 #define SOUND_CURSOR 0
+#define SOUND_FORWARD 1
 #define ui_play_audio_feedback_sound(sound) (sounds++)
 #define platform_log(...) ((void)0)
 #define setting_write(setting, value) TRUE
@@ -160,13 +169,18 @@ static short const server_settings_game_modes[4];
 #define p2p_set_hosting_public(public) ((void)0)
 #define config_boolean(name) FALSE
 #define config_string(name) ""
-#define hosting_cooperative() FALSE
+#define hosting_cooperative() (cooperative)
 #define server_settings_local_game() TRUE
 #define server_settings_internet_host() FALSE
 #define server_settings_private() FALSE
 #define server_settings_private_set(private) ((void)0)
 #define server_settings_game_mode() 0
 #define server_settings_game_mode_set(mode) ((void)0)
+#define host_setup_has_remote_players() FALSE
+#define network_game_accept_remote_connections(accept) ((void)0)
+#define p2p_set_hosting_allowed(allowed) ((void)0)
+#define gametype_setup_begin() ((void)0)
+#define gametype_setup_end() ((void)0)
 
 /* (Host gametype select's: the chosen gametype is test_variant and
 test_options; game_modes_variant_mode as game_modes.c has it, its settings
@@ -174,7 +188,15 @@ on) */
 #define GAMETYPE_BANK_STANDARD 0
 #define ROW_TEXT_LENGTH 64
 #define _gametype_picture_unknown 0
-static struct { short search_matches; char search[32]; short bank; short chosen; } host_gt;
+static struct
+{
+	short search_matches;
+	char search[32];
+	short bank;
+	short chosen;
+	boolean picker;
+	boolean picker_from_lobby;
+} host_gt;
 #define host_gt_searching() FALSE
 #define host_gt_tab_id(bank) "goath1"
 #define host_gt_has_custom() FALSE
@@ -198,6 +220,56 @@ static void lobby_board_map_text(char const *level, wchar_t *text, short size)
 {
 	wcscpy(text, !strcmp(level, GLASSED_ISLAND_LEVEL) ? L"The Silent Cartographer" : L"?");
 }
+
+/* (the hosted game's map, the maps the MAP row steps through, and what its
+presses did: the map chosen, NONE for none, and the screen opened) */
+struct network_game
+{
+	struct { char name[64]; } map;
+};
+
+static struct network_game hosted_game;
+static struct { boolean picker; boolean picker_from_lobby; } host_map;
+static char const *const multiplayer_maps[] =
+{
+	"levels\\test\\a", "levels\\test\\b", "levels\\test\\c", "levels\\test\\d"
+};
+static short map_chosen;
+static int screens_opened;
+static char const *screen_opened;
+
+static void *global_network_game_server_get(void) { return &hosted_game; }
+static struct network_game *network_game_server_get_game(void *server) { return server; }
+
+static short ui_widget_port_multiplayer_maps(char const *const **names, short *last_used)
+{
+	*names = multiplayer_maps;
+	*last_used = 0;
+	return NUMBEROF(multiplayer_maps);
+}
+
+static boolean ui_widget_port_multiplayer_map_choose(short level_index)
+{
+	map_chosen = level_index;
+	return TRUE;
+}
+
+static boolean menu_tags_open(struct widget_instance *widget, struct event_record *event, char const *screen,
+	boolean *deleted)
+{
+	screens_opened++;
+	screen_opened = screen;
+	*deleted = TRUE;
+	return TRUE;
+}
+
+static boolean campaign_fail(void) { return FALSE; }
+
+/* (the GAMETYPE row's list: none to step to here) */
+#define MAXIMUM_GAMETYPES 100
+#define ustrcmp wcscmp
+static short ui_widget_port_gametypes(long *indices, short maximum, short *last_used) { return 0; }
+static boolean ui_widget_port_gametype_choose(long profile_index) { return FALSE; }
 
 #define game_variant_options_default(variant, options) ((void)0)
 
@@ -262,6 +334,14 @@ static short row_labelled(char const *label)
 	return NONE;
 }
 
+/* a row pressed: left (-1), right (1) or A (activate) */
+static boolean step_row(short index, short delta, boolean activate)
+{
+	boolean widget_deleted = FALSE;
+
+	return host_setup_step_row(NULL, NULL, index, delta, activate, &widget_deleted);
+}
+
 /* a row's value as the screen shows it */
 static char const *value_of(short index)
 {
@@ -303,15 +383,64 @@ static void check_kept(short mode, char const *name)
 		CHECK(row != NONE, "no SPECIAL MODE row");
 		CHECK(!strcmp(value_of(row), name), "%s shown as %s (game.royale %s)", name, value_of(row),
 			royale_on ? "on" : "off");
-		host_setup_step_row(NULL, row, -1, FALSE);
+		step_row(row, -1, FALSE);
 		CHECK(test_options.mode == mode, "left set %s's mode to %d", name, test_options.mode);
-		host_setup_step_row(NULL, row, 1, FALSE);
+		step_row(row, 1, FALSE);
 		CHECK(test_options.mode == mode, "right set %s's mode to %d", name, test_options.mode);
-		host_setup_step_row(NULL, row, 1, TRUE);
+		step_row(row, 1, TRUE);
 		CHECK(test_options.mode == mode, "A set %s's mode to %d", name, test_options.mode);
 		CHECK(!test_variant.universal_variant.teams, "%s made a team game", name);
 		CHECK(!strcmp(value_of(row), name), "%s shown as %s after the presses", name, value_of(row));
 	}
+}
+
+/* the server tab of the gametype as it is, its game on that map: its MAP row */
+static short server_map_row(char const *level)
+{
+	short row;
+
+	snprintf(hosted_game.map.name, sizeof(hosted_game.map.name), "%s", level);
+	map_chosen = NONE;
+	screens_opened = 0;
+	screen_opened = "";
+	host_map.picker = FALSE;
+	host_setup.returning_from_picker = FALSE;
+	host_setup.return_row_kind = NONE;
+	host_setup.tab = HOST_SETUP_TAB_SERVER;
+	host_setup_rows_build();
+	row = row_labelled("MAP");
+	CHECK(row != NONE && host_setup.rows[row].kind == HOST_SETUP_ROW_MAP, "no MAP row on the server tab");
+	return row;
+}
+
+/* what the MAP row's place is marked as opening */
+static short opens_of(short index)
+{
+	struct menu_table_cell cell;
+
+	memset(&cell, 0, sizeof(cell));
+	host_setup_cell(index, "value", FALSE, &cell);
+	return cell.opens;
+}
+
+/* a gametype's MAP row with the map its host's to choose: left and right step
+it, and A opens the list */
+static void check_map_free(char const *name)
+{
+	short map = server_map_row(multiplayer_maps[1]);
+
+	CHECK(!strcmp(host_setup.rows[map].help, "The map to play. Press Enter or A to browse all maps (Stock, Custom, MCC, "
+		"Co-op), or Left/Right to cycle."), "%s's MAP row says: %s", name, host_setup.rows[map].help);
+	CHECK(opens_of(map) == MENU_TABLE_OPENS_LIST, "%s's MAP row not marked as a list", name);
+	CHECK(step_row(map, 1, FALSE) && map_chosen == 2, "right on %s's MAP row chose %d", name, map_chosen);
+	CHECK(step_row(map, -1, FALSE) && map_chosen == 0, "left on %s's MAP row chose %d", name, map_chosen);
+	CHECK(!screens_opened, "%s's MAP row opened %s for a step", name, screen_opened);
+	map_chosen = NONE;
+	CHECK(step_row(map, 1, TRUE) && screens_opened == 1 && !strcmp(screen_opened, HOST_SETUP_MAP_SCREEN),
+		"A on %s's MAP row opened %s", name, screen_opened);
+	CHECK(host_map.picker && host_setup.returning_from_picker && host_setup.return_row_kind == HOST_SETUP_ROW_MAP,
+		"%s's map list does not come back to the MAP row", name);
+	CHECK(map_chosen == NONE, "A on %s's MAP row chose %d", name, map_chosen);
 }
 
 int main(int argc, char **argv)
@@ -344,13 +473,13 @@ int main(int argc, char **argv)
 		CHECK(row_labelled("BLEED OUT") == NONE && row_labelled("REVIVE TIME") == NONE,
 			"Glassed given Royale's downs, which it has none of");
 		CHECK(!strcmp(value_of(squads), "SQUADS OF TWO"), "squads of two shown as %s", value_of(squads));
-		host_setup_step_row(NULL, squads, 1, FALSE);
+		step_row(squads, 1, FALSE);
 		CHECK(test_options.glassed_squad == 1, "right did not make solos (%d)", test_options.glassed_squad);
 		CHECK(!strcmp(value_of(squads), "SOLOS"), "solos shown as %s", value_of(squads));
-		host_setup_step_row(NULL, squads, -1, FALSE);
+		step_row(squads, -1, FALSE);
 		CHECK(test_options.glassed_squad == 0, "left did not make squads of two (%d)", test_options.glassed_squad);
 		CHECK(!strcmp(value_of(gulag), "ON"), "the gulag shown as %s", value_of(gulag));
-		host_setup_step_row(NULL, gulag, 1, FALSE);
+		step_row(gulag, 1, FALSE);
 		CHECK(!test_options.royale_gulag && !strcmp(value_of(gulag), "OFF"), "the gulag not turned off");
 		CHECK(test_options.mode == _game_mode_glassed, "Glassed's rows changed its mode");
 		return 0;
@@ -367,11 +496,11 @@ int main(int argc, char **argv)
 		CHECK(vehicles != NONE, "Glassed's rules tab without VEHICLES");
 		CHECK(vehicles == row_labelled("GULAG") + 1, "VEHICLES not below GULAG");
 		CHECK(!strcmp(value_of(vehicles), "ON"), "vehicles on shown as %s", value_of(vehicles));
-		host_setup_step_row(NULL, vehicles, 1, FALSE);
+		step_row(vehicles, 1, FALSE);
 		CHECK(test_options.glassed_left_out == FLAG(_glassed_left_out_vehicles_bit),
 			"right did not turn vehicles off (%d)", test_options.glassed_left_out);
 		CHECK(!strcmp(value_of(vehicles), "OFF"), "vehicles off shown as %s", value_of(vehicles));
-		host_setup_step_row(NULL, vehicles, 1, FALSE);
+		step_row(vehicles, 1, FALSE);
 		CHECK(test_options.glassed_left_out == 0, "right again did not turn vehicles on (%d)",
 			test_options.glassed_left_out);
 		CHECK(!strcmp(value_of(vehicles), "ON"), "vehicles on again shown as %s", value_of(vehicles));
@@ -395,15 +524,15 @@ int main(int argc, char **argv)
 		CHECK(covenant != NONE, "Glassed's rules tab without COVENANT");
 		CHECK(covenant == vehicles + 1, "COVENANT not below VEHICLES");
 		CHECK(!strcmp(value_of(covenant), "ON"), "the Covenant on shown as %s", value_of(covenant));
-		host_setup_step_row(NULL, covenant, 1, FALSE);
+		step_row(covenant, 1, FALSE);
 		CHECK(test_options.glassed_left_out == FLAG(_glassed_left_out_covenant_bit),
 			"right did not turn the Covenant off alone (%d)", test_options.glassed_left_out);
 		CHECK(!strcmp(value_of(covenant), "OFF") && !strcmp(value_of(vehicles), "ON"),
 			"the Covenant off shown as %s, the vehicles as %s", value_of(covenant), value_of(vehicles));
-		host_setup_step_row(NULL, vehicles, 1, FALSE);
+		step_row(vehicles, 1, FALSE);
 		CHECK(test_options.glassed_left_out == (FLAG(_glassed_left_out_covenant_bit) |
 			FLAG(_glassed_left_out_vehicles_bit)), "both off not both flags (%d)", test_options.glassed_left_out);
-		host_setup_step_row(NULL, covenant, 1, FALSE);
+		step_row(covenant, 1, FALSE);
 		CHECK(test_options.glassed_left_out == FLAG(_glassed_left_out_vehicles_bit),
 			"right again did not turn the Covenant on, the vehicles kept off (%d)", test_options.glassed_left_out);
 		CHECK(!strcmp(value_of(covenant), "ON"), "the Covenant on again shown as %s", value_of(covenant));
@@ -427,15 +556,15 @@ int main(int argc, char **argv)
 		CHECK(marines != NONE, "Glassed's rules tab without MARINES");
 		CHECK(marines == covenant + 1, "MARINES not below COVENANT");
 		CHECK(!strcmp(value_of(marines), "ON"), "the Marines on shown as %s", value_of(marines));
-		host_setup_step_row(NULL, marines, 1, FALSE);
+		step_row(marines, 1, FALSE);
 		CHECK(test_options.glassed_left_out == FLAG(_glassed_left_out_marines_bit),
 			"right did not turn the Marines off alone (%d)", test_options.glassed_left_out);
 		CHECK(!strcmp(value_of(marines), "OFF") && !strcmp(value_of(covenant), "ON"),
 			"the Marines off shown as %s, the Covenant as %s", value_of(marines), value_of(covenant));
-		host_setup_step_row(NULL, covenant, 1, FALSE);
+		step_row(covenant, 1, FALSE);
 		CHECK(test_options.glassed_left_out == (FLAG(_glassed_left_out_marines_bit) |
 			FLAG(_glassed_left_out_covenant_bit)), "both off not both flags (%d)", test_options.glassed_left_out);
-		host_setup_step_row(NULL, marines, 1, FALSE);
+		step_row(marines, 1, FALSE);
 		CHECK(test_options.glassed_left_out == FLAG(_glassed_left_out_covenant_bit),
 			"right again did not turn the Marines on, the Covenant kept off (%d)", test_options.glassed_left_out);
 		CHECK(!strcmp(value_of(marines), "ON"), "the Marines on again shown as %s", value_of(marines));
@@ -445,7 +574,8 @@ int main(int argc, char **argv)
 		CHECK(row_labelled("MARINES") == NONE, "Royale given Glassed's MARINES row");
 		return 0;
 	}
-	/* Glassed's MAP row, locked; no score or time, which do not end it; and
+	/* Glassed's MAP row (the server tab's), its island and locked, another
+	gametype's its host's; no score or time, which do not end Glassed; and
 	Duel's score, which counts rounds */
 	CASE("map-and-limits")
 	{
@@ -454,13 +584,30 @@ int main(int argc, char **argv)
 
 		royale_on = FALSE;
 		gametype(_game_mode_glassed, 0);
-		map = row_labelled("MAP");
-		CHECK(map != NONE && map == row_labelled("GAME ENGINE") + 1, "Glassed's MAP row at %d", map);
-		CHECK(!strcmp(value_of(map), "THE SILENT CARTOGRAPHER"), "the map shown as %s", value_of(map));
+		map = server_map_row(GLASSED_ISLAND_LEVEL);
+		CHECK(map == 0 && row_labelled("GAMETYPE") == 1, "Glassed's MAP row at %d", map);
+		CHECK(!strcmp(host_setup.rows[map].help, "Glassed is always played on The Silent Cartographer. Another gametype "
+			"gets your own map back."), "Glassed's MAP row says: %s", host_setup.rows[map].help);
+		CHECK(!strcmp(value_of(map), "The Silent Cartographer"), "the map shown as %s", value_of(map));
+		CHECK(opens_of(map) == MENU_TABLE_OPENS_NONE, "Glassed's MAP row marked as a list");
 		before = test_options;
-		CHECK(!host_setup_step_row(NULL, map, 1, FALSE) && !host_setup_step_row(NULL, map, -1, FALSE) &&
-			!host_setup_step_row(NULL, map, 1, TRUE), "the MAP row stepped");
-		CHECK(!memcmp(&before, &test_options, sizeof(before)), "the MAP row changed an option");
+		sounds = 0;
+		CHECK(!step_row(map, 1, FALSE) && !step_row(map, -1, FALSE) && map_chosen == NONE, "the MAP row stepped (to %d)",
+			map_chosen);
+		CHECK(!step_row(map, 1, TRUE) && !screens_opened && !host_map.picker && !host_setup.returning_from_picker,
+			"A on the MAP row opened %s", screen_opened);
+		CHECK(!sounds && !memcmp(&before, &test_options, sizeof(before)), "the MAP row changed an option");
+		/* (co-op, the gametype edited before it left as Glassed: its list opens,
+		and its map does not step, as upstream has it) */
+		cooperative = TRUE;
+		map = server_map_row(GLASSED_ISLAND_LEVEL);
+		CHECK(opens_of(map) == MENU_TABLE_OPENS_LIST, "co-op's MAP row not marked as a list");
+		CHECK(!step_row(map, 1, FALSE) && map_chosen == NONE, "co-op's MAP row stepped (to %d)", map_chosen);
+		CHECK(step_row(map, 1, TRUE) && !strcmp(screen_opened, HOST_SETUP_MAP_SCREEN), "A on co-op's MAP row opened %s",
+			screen_opened);
+		cooperative = FALSE;
+		gametype(_game_mode_glassed, 0);
+		CHECK(row_labelled("MAP") == NONE, "a second MAP row on Glassed's rules tab");
 		CHECK(row_labelled("KILLS TO WIN") == NONE && row_labelled("ROUNDS TO WIN") == NONE &&
 			row_labelled("TIME LIMIT") == NONE, "Glassed given a score or time limit");
 		CHECK(!strstr(host_setup.rows[row_labelled("SPECIAL MODE")].help, "SWAT"), "Glassed's SPECIAL MODE offers SWAT");
@@ -472,11 +619,13 @@ int main(int argc, char **argv)
 		gametype(_game_mode_duel, 0);
 		CHECK(row_labelled("ROUNDS TO WIN") != NONE && row_labelled("KILLS TO WIN") == NONE, "Duel's score not rounds");
 		CHECK(row_labelled("TIME LIMIT") != NONE && row_labelled("MAP") == NONE, "Duel's rows not its own");
+		check_map_free("Duel");
 		/* (Glassed's mode on teams is Slayer) */
 		gametype(_game_mode_glassed, 0);
 		test_variant.universal_variant.teams = TRUE;
 		host_setup_rows_build();
 		CHECK(row_labelled("MAP") == NONE && row_labelled("KILLS TO WIN") != NONE, "Team Slayer's rows Glassed's");
+		check_map_free("Team Slayer");
 		for (mode = _game_mode_none; mode < NUMBER_OF_GAME_MODES; mode++)
 		{
 			if (mode == _game_mode_glassed || mode == _game_mode_duel)
@@ -485,6 +634,7 @@ int main(int argc, char **argv)
 			CHECK(row_labelled("MAP") == NONE && row_labelled("KILLS TO WIN") != NONE && row_labelled("TIME LIMIT") != NONE,
 				"mode %d's rows changed", mode);
 			CHECK(strstr(host_setup.rows[row_labelled("SPECIAL MODE")].help, "SWAT"), "mode %d's SPECIAL MODE", mode);
+			check_map_free("another mode");
 		}
 		/* (Royale's GULAG row as it was) */
 		gametype(_game_mode_royale, 0);
@@ -502,12 +652,12 @@ int main(int argc, char **argv)
 		row = row_labelled("SPECIAL MODE");
 		CHECK(!strcmp(value_of(row), "ROYALE"), "Royale shown as %s", value_of(row));
 		CHECK(row_labelled("BLEED OUT") != NONE && row_labelled("SQUADS") == NONE, "Royale's rows not its own");
-		host_setup_step_row(NULL, row, 1, FALSE);
+		step_row(row, 1, FALSE);
 		CHECK(test_options.mode == _game_mode_none, "right from Royale gave %d, not NONE", test_options.mode);
 		gametype(_game_mode_swat, 0);
 		row = row_labelled("SPECIAL MODE");
 		CHECK(!strcmp(value_of(row), "SWAT"), "SWAT shown as %s", value_of(row));
-		host_setup_step_row(NULL, row, 1, FALSE);
+		step_row(row, 1, FALSE);
 		CHECK(test_options.mode == _game_mode_infection, "right from SWAT gave %d", test_options.mode);
 		/* (Royale's own, hidden with game.royale off, as upstream has it) */
 		royale_on = FALSE;

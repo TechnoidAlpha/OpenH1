@@ -1,8 +1,10 @@
 """The new host screens keep what the gametype editor keeps (gametype_editor_keep): on Host Server Setup
 (host_server_setup_menu.inc) a Glassed or Duel gametype's SPECIAL MODE row shows its mode's name, and its left, right
 and A leave the mode as it is (menu_functions.c's gametype_option_kept_name), while an offered mode still steps;
-Glassed's rules tab has its SQUADS, GULAG, VEHICLES, COVENANT and MARINES rows (each ON on its flag's 0); and Host Gametype Select (host_gametype_select_menu.inc) says
-Glassed's squads as the gametype's rules do."""
+Glassed's rules tab has its SQUADS, GULAG, VEHICLES, COVENANT and MARINES rows (each ON on its flag's 0); the server
+tab's MAP row shows Glassed's island and neither steps nor opens the map list (host_setup_map_kept), and does both for
+another gametype; and Host Gametype Select (host_gametype_select_menu.inc) says Glassed's squads as the gametype's
+rules do."""
 
 import re
 import sys
@@ -16,6 +18,11 @@ from harness import CHECK_FAILED, build, enum_with, function, mutated, read, run
 FUNCTIONS = "port/linux/game/menu_functions.c"
 SETUP = "port/linux/game/host_server_setup_menu.inc"
 SELECT = "port/linux/game/host_gametype_select_menu.inc"
+MAPS = "port/linux/game/host_map_select_menu.inc"
+TABLE = "port/linux/game/menu_table.h"
+
+# the MAP row's guard, in host_setup_step_row
+MAP_GUARD = "\tcase HOST_SETUP_ROW_MAP:\n\t\tif (host_setup_map_kept())\n\t\t\treturn FALSE;\n"
 
 CASES = ["glassed-mode", "duel-mode", "glassed-rows", "glassed-vehicles", "glassed-covenant", "glassed-marines", "map-and-limits",
          "offered",
@@ -39,8 +46,37 @@ NEGATIVE_CONTROLS = {
     "no-glassed-rows": (SETUP, ("else if (options->mode == _game_mode_glassed)",
                                 "else if (options->mode == NUMBER_OF_GAME_MODES)"), "glassed-rows"),
     # Glassed without its MAP row
-    "no-map-row": (SETUP, ("\t\tif (mode == _game_mode_glassed)\n\t\t{\n\t\t\thost_setup_row_add(HOST_SETUP_ROW_MAP",
-                           "\t\tif (FALSE)\n\t\t{\n\t\t\thost_setup_row_add(HOST_SETUP_ROW_MAP"), "map-and-limits"),
+    "no-map-row": (SETUP, ("\t\thost_setup_row_add(HOST_SETUP_ROW_MAP, ",
+                           "\t\tif (mode != _game_mode_glassed)\n\t\t\thost_setup_row_add(HOST_SETUP_ROW_MAP, "),
+                   "map-and-limits"),
+    # ... its help upstream's, of a map to browse
+    "map-help-lost": (SETUP, ('mode == _game_mode_glassed ?\n\t\t\t"Glassed is always', 'FALSE ?\n\t\t\t"Glassed is always'),
+                      "map-and-limits"),
+    # ... every gametype's help the island's
+    "map-help-for-all": (SETUP, ('mode == _game_mode_glassed ?\n\t\t\t"Glassed is always',
+                                 'TRUE ?\n\t\t\t"Glassed is always'), "map-and-limits"),
+    # the island not known as a map kept
+    "map-not-kept": (SETUP, ("return variant && options && game_modes_variant_mode(variant, options) == "
+                             "_game_mode_glassed;", "return FALSE;"), "map-and-limits"),
+    # every gametype's map kept: the row stuck
+    "map-always-kept": (SETUP, ("return variant && options && game_modes_variant_mode(variant, options) == "
+                                "_game_mode_glassed;", "return TRUE;"), "map-and-limits"),
+    # co-op's map kept by the gametype edited before it
+    "map-kept-in-coop": (SETUP, ("hosting_cooperative() ? NULL : edit_variant()", "edit_variant()"), "map-and-limits"),
+    # the MAP row's guard gone (upstream's row: Glassed's map stepped and browsed)
+    "map-unguarded": (SETUP, (MAP_GUARD, "\tcase HOST_SETUP_ROW_MAP:\n"), "map-and-limits"),
+    # ... for left and right alone
+    "map-steps": (SETUP, (MAP_GUARD, MAP_GUARD.replace("kept()", "kept() && activate")), "map-and-limits"),
+    # ... for A alone
+    "map-list-opens": (SETUP, (MAP_GUARD, MAP_GUARD.replace("kept()", "kept() && !activate")), "map-and-limits"),
+    # Glassed's map marked as a list to open
+    "map-marked-as-list": (SETUP, ("\t\tif (!host_setup_map_kept())\n", ""), "map-and-limits"),
+    # another gametype's step choosing the map it has
+    "map-step-stays": (SETUP, ("ui_widget_port_multiplayer_map_choose(next)", "ui_widget_port_multiplayer_map_choose(cur)"),
+                       "map-and-limits"),
+    # ... and its A opening the gametypes
+    "map-opens-gametypes": (SETUP, ("HOST_SETUP_MAP_SCREEN, widget_deleted", "HOST_MAP_GAMETYPE_SCREEN, widget_deleted"),
+                            "map-and-limits"),
     # ... with a score to win
     "kills-for-glassed": (SETUP, ("else if (mode != _game_mode_glassed)", "else"), "map-and-limits"),
     # Duel's rounds said as kills
@@ -129,6 +165,11 @@ def generated(fault=None):
         re.search(r"^#define WIDGET_NAME_LENGTH .*$", functions, re.M).group(0),
         re.search(r"^#define VEHICLE_PRESET_PC .*$", functions, re.M).group(0),
         re.search(r"^#define VEHICLE_PRESET_CUSTOM .*$", functions, re.M).group(0),
+        re.search(r"^#define PASSWORD_LENGTH .*$", functions, re.M).group(0),
+        enum_with(functions, "_multiplayer_mode_host_internet"),
+        enum_with(source(TABLE), "MENU_TABLE_OPENS_PAGE"),
+        re.search(r"^#define HOST_MAP_GAMETYPE_SCREEN .*$", source(MAPS), re.M).group(0),
+        re.search(r"^#define HOST_SETUP_MAP_SCREEN .*$", setup, re.M).group(0),
         re.search(r"^#define HOST_SETUP_MAX_ROWS .*$", setup, re.M).group(0),
         enum_with(setup, "HOST_SETUP_TAB_SERVER"),
         enum_with(setup, "HOST_SETUP_ROW_HEADING"),
@@ -141,7 +182,8 @@ def generated(fault=None):
         "gametype_option_named", "gametype_option_value", "gametype_option_value_set", "gametype_option_index",
         "gametype_option_kept_name", "gametype_glassed_squads_text", "gametype_option_text_ours"))
     screens = "\n\n".join([function(setup, name) for name in (
-        "host_setup_tab_available", "host_setup_row_add", "host_setup_coop_mode_any", "host_setup_rows_build",
+        "host_setup_map_kept", "host_setup_tab_available", "host_setup_row_add", "host_setup_coop_mode_any",
+        "host_setup_rows_build",
         "host_setup_option_text", "host_setup_is_heading", "host_setup_cell", "host_setup_step_row")] +
         [function(select, "pc_menu_host_gt_value")])
     code = {
