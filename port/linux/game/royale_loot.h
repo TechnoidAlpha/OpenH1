@@ -100,4 +100,12 @@ anyway (given again on the fall) */
 boolean royale_loot_purge_spares(long object_index, long const *placed, short placed_count, long const *held,
 	short held_count, long const *kits, short kit_count);
 
+/* whether the host sweeps this tick: once before the ground loot is placed,
+then each second of the lobby and the drop (scripts and BSP loads place the
+map's own late), but not while a Glassed lobby waits for its first player
+with its clock held at 0; and no more once a Glassed game's guards are out
+(guards: how many units it follows, glassed_ai_covenant_units), whose drops
+are no one's to list */
+boolean royale_loot_sweeps(boolean placed, short phase, long phase_time, long second_ticks, short guards);
+
 #endif

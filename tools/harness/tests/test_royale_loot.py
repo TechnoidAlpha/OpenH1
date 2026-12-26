@@ -1,5 +1,6 @@
 """Royale's loot plan (port/linux/game/royale_loot.c): the rarity tiers' weights, the kinds a map has, the supply pods,
-and determinism: the same seed gives every machine the same plan, another seed another."""
+and determinism: the same seed gives every machine the same plan, another seed another; and the host's sweep of the map's
+own items, which stops once a Glassed game's guards are out, so what they drop stays."""
 
 import re
 import sys
@@ -10,7 +11,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from harness import CHECK_FAILED, build, constant, enum_with, function, mutated, read, run, structure  # noqa: E402
 
-CASES = ["determinism", "tiers", "available", "pods", "stable", "pod-clock", "kit", "sweep", "prize"]
+CASES = ["determinism", "tiers", "available", "pods", "stable", "pod-clock", "kit", "sweep", "sweep-clock", "prize"]
 
 # a fault each, and the case that must catch it
 NEGATIVE_CONTROLS = {
@@ -41,6 +42,13 @@ NEGATIVE_CONTROLS = {
                      "return ROYALE_LOOT_KIT_GIVE;"), "kit"),
     # the old sweep: only loot's spared
     "drops-swept": ((" || royale_loot_listed(held, held_count, object_index);", ";"), "sweep"),
+    # the guards not looked at: what they drop is swept within a second while anyone still lands
+    "guards-ignored": ((" || guards > 0)", ")"), "sweep-clock"),
+    "guards-not-asked": (("glassed_ai_covenant_units(&guards)", "(guards = NULL, 0)"), "sweep-clock"),
+    # the ground loot placed among the map's own
+    "first-sweep-lost": (("\tif (!placed)\n\t\treturn TRUE;\n", "\n"), "sweep-clock"),
+    # a lobby held at 0 swept each tick
+    "held-lobby-swept": ((" && !(phase == ROYALE_PHASE_LOBBY && phase_time == 0);", ";"), "sweep-clock"),
 }
 
 
@@ -71,10 +79,16 @@ def generated(fault=None):
         enum_with(royale, "ROYALE_PHASE_NONE = -1"), enum_with(royale, "ROYALE_PLAYER_NONE = -1"),
         enum_with(header, "ROYALE_LOOT_KIT_LEAVE = 0"),
         function(loot, "royale_loot_pod_fall_start"), function(loot, "royale_loot_kit_action"),
-        function(loot, "royale_loot_listed"), function(loot, "royale_loot_purge_spares")])
+        function(loot, "royale_loot_listed"),
+        # (the sweep's rules: what it spares, and when it comes)
+        loot[loot.index("boolean royale_loot_purge_spares("):loot.index("/* ---------- the game */")]])
+    tick = function(loot, "royale_loot_tick")
     if fault:
-        code = mutated(code, *fault)
-    return (("generated.inc", code),)
+        if fault[0] in tick:
+            tick = mutated(tick, *fault)
+        else:
+            code = mutated(code, *fault)
+    return ("generated.inc", code), ("tick.inc", tick)
 
 
 def test_random_constants():
