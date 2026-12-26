@@ -80,6 +80,9 @@ NEGATIVE_CONTROLS = {
     "duel-clock": (("L\"DUEL  ROUND %ld   %ld:%02ld\", rules->round, seconds / 60, seconds % 60",
                     "L\"DUEL  ROUND %ld   %ld\", rules->round, seconds"), "duel", "\"DUEL  ROUND 2   1:00\" said 0 times"),
     "duel-tie": (("if (end->tie)", "if (0)"), "duel", "TAKES THE POINT\" said 0 times"),
+    # a round won by a quit said as two numbers, as a kill's is
+    "duel-left-unsaid": (("if (end->cause == DUEL_RULES_CAUSE_LEFT)", "if (0)"), "duel",
+                         "\"THE OTHER FIGHTER LEFT\" said 0 times"),
     "duel-unfitted": (("\troyale_hud_fitted_text(&bounds, text, color);\n}",
                        "\tdraw_string_set_draw_mode(hud_get_font_index(), NONE, 2, 0, color);\n"
                        "\trasterizer_draw_unicode_string(&bounds, NULL, NULL, 0, text);\n}"), "duel", "does not fit a view"),

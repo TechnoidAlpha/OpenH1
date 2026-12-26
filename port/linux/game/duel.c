@@ -777,7 +777,12 @@ static boolean duel_lines(
 		else if (end->winner != NONE)
 		{
 			usnprintf(first, DUEL_LINE_SIZE - 1, L"%s WINS THE ROUND", name);
-			usnprintf(second, DUEL_LINE_SIZE - 1, L"%ld - %ld", duel_score(end->winner), duel_score(end->loser));
+			/* (a fighter who left: why it is over, not the score, which a
+			player who takes the slot of the one gone starts again at 0) */
+			if (end->cause == DUEL_RULES_CAUSE_LEFT)
+				usnprintf(second, DUEL_LINE_SIZE - 1, L"THE OTHER FIGHTER LEFT");
+			else
+				usnprintf(second, DUEL_LINE_SIZE - 1, L"%ld - %ld", duel_score(end->winner), duel_score(end->loser));
 		}
 		else
 		{
