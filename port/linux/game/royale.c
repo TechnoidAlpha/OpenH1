@@ -202,6 +202,9 @@ static struct
 	ticks such a player has waited on a spawn asked for */
 	long unitless_ticks[ROYALE_RULES_MAXIMUM_SLOTS];
 	long spawn_waited_ticks[ROYALE_RULES_MAXIMUM_SLOTS];
+	/* the host's: the player who holds each slot, NONE before anyone (a
+	player keeps theirs all match: royale_take_player) */
+	long slot_player[ROYALE_RULES_MAXIMUM_SLOTS];
 	/* the host's: the clock's bytes at the end of the state last written
 	(royale_network_state_clock_size); a client's: the host's clock taken */
 	long clock_bytes;
@@ -765,6 +768,7 @@ static boolean royale_initialize_for_new_map(
 		royale.bled_unit[slot] = NONE;
 		royale.unitless_ticks[slot] = 0;
 		royale.spawn_waited_ticks[slot] = 0;
+		royale.slot_player[slot] = NONE;
 	}
 	royale_beacon_clear();
 	royale.started = FALSE;
@@ -874,6 +878,7 @@ void royale_reset(
 		royale.bled_unit[slot] = NONE;
 		royale.unitless_ticks[slot] = 0;
 		royale.spawn_waited_ticks[slot] = 0;
+		royale.slot_player[slot] = NONE;
 	}
 	royale_map_reset();
 	royale_loot_reset();
@@ -1708,6 +1713,27 @@ static boolean royale_spawn_wait_holds(
 	return ++*waited < ROYALE_SPAWN_WAIT_SECONDS * TICKS_PER_SECOND;
 }
 
+/* (the host's) the slot's player now. Another than it had, after the lobby,
+starts with nothing of the one who left: a slot is a player's index, which
+the next to join takes */
+static void royale_take_player(
+	long slot,
+	long player_index)
+{
+	if (royale.slot_player[slot] == player_index)
+		return;
+	royale.slot_player[slot] = player_index;
+	if (royale.rules.phase == ROYALE_RULES_PHASE_LOBBY)
+		return;
+	if (royale.rules.slots[slot].state != ROYALE_RULES_NONE)
+		platform_log("royale: slot %ld has a new player, watching, match tick %ld", slot, royale.rules.match_time);
+	royale_rules_new_player(&royale.rules, &royale.settings, slot);
+	royale.spawn_requested[slot] = FALSE;
+	royale.bled_unit[slot] = NONE;
+	royale.unitless_ticks[slot] = 0;
+	royale.spawn_waited_ticks[slot] = 0;
+}
+
 static void royale_host_tick(
 	void)
 {
@@ -1729,7 +1755,10 @@ static void royale_host_tick(
 		if (player->quit_out_of_game)
 			royale_rules_leave(&royale.rules, &royale.settings, slot, royale_gulag_proc);
 		else
+		{
+			royale_take_player(slot, iterator.datum_index);
 			royale_rules_join(&royale.rules, slot);
+		}
 	}
 	for (slot = 0; slot < ROYALE_RULES_MAXIMUM_SLOTS; slot++)
 	{

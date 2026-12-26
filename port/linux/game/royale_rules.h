@@ -128,6 +128,10 @@ void royale_rules_reset(struct royale_rules *rules);
 void royale_rules_join(struct royale_rules *rules, long slot);
 void royale_rules_leave(struct royale_rules *rules, struct royale_rules_settings const *settings, long slot,
 	royale_rules_gulag_proc gulag);
+/* after the LOBBY: another player in the slot of one who left, who has
+nothing of theirs (their squad, kills or gulag). The one before leaves first,
+if they had not. Nothing in the LOBBY, where a slot's player joins */
+void royale_rules_new_player(struct royale_rules *rules, struct royale_rules_settings const *settings, long slot);
 /* one tick: the phases' clock; downed slots bleed out or are revived
 (reviver[slot]: the squadmate's slot holding the revive this tick, NONE
 none); events[slot] gets each slot's ROYALE_RULES_EVENT_* (zeroed first).

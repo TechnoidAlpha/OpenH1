@@ -357,6 +357,35 @@ void royale_rules_leave(
 	royale_rules_count_squads(rules, settings);
 }
 
+void royale_rules_new_player(
+	struct royale_rules *rules,
+	struct royale_rules_settings const *settings,
+	long slot)
+{
+	struct royale_rules_slot *entry;
+	long other;
+
+	if (!royale_rules_valid_slot(slot) || rules->phase == ROYALE_RULES_PHASE_LOBBY)
+		return;
+	/* (the one before leaves first, so their squad is counted without them) */
+	royale_rules_leave(rules, settings, slot, NULL);
+	entry = &rules->slots[slot];
+	entry->state = ROYALE_RULES_NONE;
+	entry->squad = SLOT_NONE;
+	entry->kills = 0;
+	entry->downed_by = SLOT_NONE;
+	entry->downed_ticks = 0;
+	entry->revive_ticks = 0;
+	entry->reviver = SLOT_NONE;
+	entry->reclaimer = ROYALE_RULES_RECLAIMER_NONE;
+	/* (nor is one they downed the new player's kill) */
+	for (other = 0; other < ROYALE_RULES_MAXIMUM_SLOTS; other++)
+	{
+		if (rules->slots[other].downed_by == slot)
+			rules->slots[other].downed_by = SLOT_NONE;
+	}
+}
+
 boolean royale_rules_can_be_downed(
 	struct royale_rules const *rules,
 	long slot)
