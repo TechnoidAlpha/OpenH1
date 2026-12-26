@@ -1,6 +1,7 @@
 """The bots of a game in progress as people come and go (source/networking/network_server_manager.c): a Royale or
 Glassed round keeps the bots it began with, since one who joins in play only watches; a full game gives up a bot that
-is out before one in the fight, and a person's squadmate last (port/linux/game/royale.c); a Duel fighter stays to the
+is out before one in the fight, and a person's squadmate last (port/linux/game/royale.c), and one the bots
+fill starts with places over its people's most, so it is not full; a Duel fighter stays to the
 end of the round (port/linux/game/duel.c); every other game's bots leave and come back as before."""
 
 import re
@@ -13,7 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from harness import CHECK_FAILED, build, constant, enum_with, function, mutated, read, run, structure  # noqa: E402
 
 CASES = ["joiner-in-play", "leaver-in-play", "lobby-phase", "no-people", "full-out-first", "full-order", "duel-line",
-         "slayer"]
+         "slayer", "room-kept", "numbers-agree", "people-capped", "other-room", "top"]
 
 SERVER = "source/networking/network_server_manager.c"
 ROYALE = "port/linux/game/royale.c"
@@ -22,7 +23,9 @@ FUNCTIONS = [
     (ROYALE, "royale_slot"), (ROYALE, "royale_bots_settled"), (ROYALE, "royale_leave_rank_rule"),
     (ROYALE, "royale_bot_leave_rank"), (DUEL, "duel_player_in_round"),
     (SERVER, "network_game_server_port_bot_player"), (SERVER, "network_game_server_port_bots_census"),
-    (SERVER, "network_game_server_port_bots_human_maximum"), (SERVER, "network_game_server_port_bots_room"),
+    (SERVER, "network_game_server_lobby_is_open"), (SERVER, "network_game_server_port_bots_human_maximum"),
+    (SERVER, "network_game_server_port_bots_round_kept"), (SERVER, "network_game_server_port_bots_start_room"),
+    (SERVER, "network_game_server_port_bots_room"),
     (SERVER, "network_game_server_port_bots_wanted"), (SERVER, "network_game_server_port_bots_team"),
     (SERVER, "network_game_server_port_bots_leaver"), (SERVER, "network_game_server_port_bots_leave"),
     (SERVER, "network_game_server_port_bots_ingame"), (SERVER, "network_game_server_port_bots_make_room"),
@@ -51,6 +54,14 @@ NEGATIVE_CONTROLS = {
                          ["full-order"]),
     "fighter-taken": (("duel_player_in_round(network_game_server_port_bot_player(&server->game.players[slot]))",
                        "FALSE"), "network_game_server_port_bots_ingame", ["duel-line"]),
+    # (as it was: a game of 16 filled to 16 is full, and each joiner costs a bot)
+    "no-room": (("room = MIN(PIN(bots_wanted_count(), 0, BOTS_MAXIMUM), MIN(bots_fill_to(), human_maximum));",
+                 "room = 0;"), "network_game_server_port_bots_start_room", ["room-kept", "numbers-agree"]),
+    # (the host's number changed while the clients' stay)
+    "written-in-play": (("network_game_server_port_bots_round_kept(server) && !network_game_server_lobby_is_open(server)",
+                         "FALSE"), "network_game_server_port_bots_room", ["numbers-agree"]),
+    "room-for-all": (("(mode == _game_mode_royale || mode == _game_mode_glassed)", "(TRUE || mode)"),
+                     "network_game_server_port_bots_round_kept", ["other-room"]),
 }
 
 
@@ -96,3 +107,17 @@ def test_negative_control(control, case):
     status, output = run(build("server_bots_round", generated(fault, name)), case)
     assert status == CHECK_FAILED, \
         f"server_bots_round with a fault ({control}) passed '{case}': the test cannot see it"
+
+
+START = "\t\tnetwork_game_server_port_bots_start_room(server);\n\t\tif (network_game_server_send_game_settings_to_all_machines("
+
+
+def room_before_the_settings(text):
+    """the start sets the room once, just before the settings every machine starts with"""
+    return text.count(START) == 1
+
+
+def test_the_start_sets_the_room():
+    text = function(read(SERVER), "network_game_server_start_network_game")
+    assert room_before_the_settings(text)
+    assert not room_before_the_settings(mutated(text, "\t\tnetwork_game_server_port_bots_start_room(server);\n", ""))

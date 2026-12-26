@@ -2012,7 +2012,10 @@ before a player is in (the lobby's own first player).
   (and its most players), so in a network game a bot leaves as a player
   joins and comes back as one leaves, in the lobby and in the game in
   progress. A player who joins a game the bots fill takes a bot's place at
-  once (network_game_server_port_bots_make_room). Off (ADD), the bots stay,
+  once (network_game_server_port_bots_make_room). A Royale or Glassed round
+  starts with a place over the players' most for each bot it may have
+  (network_game_server_port_bots_start_room), so one who joins it to watch
+  takes no bot's place. Off (ADD), the bots stay,
   and a network game's most players are its players' alone: the game takes
   as many more as it has bots (network_game_server_port_bots_room).
 - In a game in progress, a bot leaves (one at a time: of the team with more
@@ -2111,6 +2114,33 @@ static long network_game_server_port_bots_human_maximum(
 	return network_game_server_bots.human_maximum;
 }
 
+/* a network game whose round keeps its bots (Royale, Glassed) */
+static boolean network_game_server_port_bots_round_kept(
+	struct network_game_server *server)
+{
+	short mode = game_modes_variant_mode(&server->game.variant, &server->game.variant_options);
+
+	return !network_game_is_splitscreen_local() && (mode == _game_mode_royale || mode == _game_mode_glassed);
+}
+
+/* (the start of a game, before its settings go out) a Royale or Glassed
+round the bots fill takes the most bots FILL TO can ask for over its players'
+most, so there is a place for each person who joins to watch, and no bot
+leaves for them. People are held to the players' most still
+(network_game_server_has_room_for_player), and the lobby shows that one */
+static void network_game_server_port_bots_start_room(
+	struct network_game_server *server)
+{
+	long human_maximum = network_game_server_port_bots_human_maximum(server);
+	long room;
+
+	if (!network_game_server_port_bots_round_kept(server) || !bots_make_room())
+		return;
+	room = MIN(PIN(bots_wanted_count(), 0, BOTS_MAXIMUM), MIN(bots_fill_to(), human_maximum));
+	server->game.maximum_players = (byte)MIN(human_maximum + room, MAXIMUM_NETWORK_PLAYER_COUNT);
+	network_game_server_bots.written_maximum = server->game.maximum_players;
+}
+
 /* the game's most players for that many bots: its players' and, in a network
 game whose bots do not make room for players, as many more as it has bots
 (as far as the session holds); TRUE if that changed it */
@@ -2123,6 +2153,10 @@ static boolean network_game_server_port_bots_room(
 	byte maximum = (byte)MIN(human_maximum + room, MAXIMUM_NETWORK_PLAYER_COUNT);
 	boolean changed = server->game.maximum_players != maximum;
 
+	/* (not once a Royale or Glassed round has started: each machine keeps
+	the number it was started with, and adds no player past it) */
+	if (network_game_server_port_bots_round_kept(server) && !network_game_server_lobby_is_open(server))
+		return FALSE;
 	server->game.maximum_players = maximum;
 	network_game_server_bots.written_maximum = maximum;
 	return changed;
@@ -2765,6 +2799,7 @@ boolean network_game_server_start_network_game(
 		A machine still downloading the map is left out of this start, and so
 		are its players: they spawn when it joins, not while it is downloading. */
 		network_game_server_hold_map_fetcher_players(server);
+		network_game_server_port_bots_start_room(server);
 		if (network_game_server_send_game_settings_to_all_machines(server, &server->game, sizeof(server->game)) &&
 			((message = create_network_game_message(
 				_message_server_begin_game,

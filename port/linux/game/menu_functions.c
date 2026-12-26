@@ -7105,6 +7105,7 @@ boolean network_game_client_advertised_game_is_valid(struct advertised_game *gam
 short network_game_client_get_state(void *client, short *state_data);
 struct network_game *network_game_client_get_game(void *client);
 struct network_game *network_game_server_get_game(void *server);
+long network_game_server_port_bots_humans(void *server, long *bots, long *maximum);
 short network_game_client_get_local_machine_index(void);
 short network_game_client_get_seconds_to_game_start(void *client);
 /* (the lobby's team change and start, as the Xbox's pregame's: lobby_menu.inc) */

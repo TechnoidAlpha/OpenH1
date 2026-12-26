@@ -6,7 +6,8 @@ The bots of a game in progress as people come and go
 people make one number, so a person who joined took a bot out of the game:
 in a Royale or Glassed round, where they can only watch, a bot still in the
 fight, and in Duel one of the two fighting. A round keeps its bots now, and a
-game with no free place gives up one that is out first.
+game with no free place gives up one that is out first. One the bots fill
+starts with places to spare, a number every machine keeps from the start.
 test_server_bots_round.py takes the constants (config.inc), the server's
 records (records.inc), Royale's and Duel's rules (rules.inc) and the code
 (under_test.inc).
@@ -333,6 +334,30 @@ static void passes(int count)
 	}
 }
 
+/* the game starts: every machine takes the host's record as it is then, and
+keeps its number */
+static long started_maximum;
+
+static void starts(void)
+{
+	server.state = _network_game_server_state_pregame;
+	server.sent_start_game_message = FALSE;
+	network_game_server_port_bots_start_room(&server);
+	started_maximum = server.game.maximum_players;
+	server.sent_start_game_message = TRUE;
+	server.state = _network_game_server_state_ingame;
+}
+
+/* the host's number the clients' still, and every player it has added there
+too (network_game_add_player refuses one past the number) */
+static void clients_agree(char const *when)
+{
+	CHECK(server.game.maximum_players == started_maximum, "%s: the host takes %d, its clients %ld", when,
+		server.game.maximum_players, started_maximum);
+	CHECK(server.game.player_count <= started_maximum, "%s: %d players, the clients take %ld", when,
+		server.game.player_count, started_maximum);
+}
+
 static short const round_modes[] = { _game_mode_royale, _game_mode_glassed };
 
 /* ---------- the cases */
@@ -512,6 +537,112 @@ static void case_slayer(void)
 	CHECK(quits == 1 && quit_slot == 3, "%d bots left, slot %ld, not the larger team's lowest score", quits, quit_slot);
 }
 
+/* 16 places filled to 16: one who joins in play has a place, and all the
+bots, every one alive, stay; back in the lobby the number is the people's */
+static void case_room_kept(void)
+{
+	int index;
+
+	for (index = 0; index < 2; index++)
+	{
+		game(round_modes[index], 1, 15, 16, 16, FALSE);
+		starts();
+		round_in_play();
+		CHECK(started_maximum == 32, "mode %d: starts with room for %ld", round_modes[index], started_maximum);
+		CHECK(person_joins(1), "mode %d: refused with 15 bots in the game", round_modes[index]);
+		passes(200);
+		CHECK(!quits && census_now().bots == 15, "mode %d: %d bots left for one who watches", round_modes[index], quits);
+		clients_agree("a joiner");
+		server.state = _network_game_server_state_pregame;
+		server.sent_start_game_message = FALSE;
+		CHECK(network_game_server_port_bots_room(&server, 15) && server.game.maximum_players == 16,
+			"mode %d: the lobby shows %d places", round_modes[index], server.game.maximum_players);
+	}
+}
+
+/* a game started full of people, one gone in the round's lobby and a bot in
+their place, then another person in play; and FILL TO raised in the round's
+lobby: the host's number is the clients' all along */
+static void case_numbers_agree(void)
+{
+	game(_game_mode_glassed, 16, 0, 16, 16, FALSE);
+	starts();
+	royale.settings.lobby_ticks = 30000;
+	royale.rules.phase = ROYALE_RULES_PHASE_LOBBY;
+	passes(2);
+	person_leaves(3);
+	passes(200);
+	CHECK(joins == 1 && census_now().bots == 1, "%d bots came for the one who left", joins);
+	clients_agree("a bot in the round's lobby");
+	round_in_play();
+	CHECK(person_joins(20), "%s", "refused with 15 people in a game of 16");
+	passes(200);
+	CHECK(!quits, "%s", "the bot left for one who watches");
+	clients_agree("a person in play");
+	game(_game_mode_glassed, 1, 7, 16, 8, FALSE);
+	starts();
+	royale.settings.lobby_ticks = 30000;
+	royale.rules.phase = ROYALE_RULES_PHASE_LOBBY;
+	settings.fill_to = 16;
+	passes(2000);
+	CHECK(census_now().bots == 15, "%d bots once FILL TO was raised", (int)census_now().bots);
+	clients_agree("FILL TO raised in the round's lobby");
+	round_in_play();
+	CHECK(person_joins(20), "%s", "refused with one person in the game");
+	clients_agree("a person in play");
+}
+
+/* the people's most is the host's still */
+static void case_people_capped(void)
+{
+	game(_game_mode_glassed, 16, 0, 16, 16, FALSE);
+	starts();
+	round_in_play();
+	CHECK(server.game.maximum_players > 16, "%s", "no places over the people's");
+	CHECK(!person_joins(20), "%s", "a seventeenth person in a game of 16");
+}
+
+/* the other games' number as it was: FILL TO's the people's, ADD's with its
+bots, in play too */
+static void case_other_room(void)
+{
+	static short const modes[] = { _game_mode_none, _game_mode_duel };
+	int index;
+
+	for (index = 0; index < 2; index++)
+	{
+		game(modes[index], 1, 15, 16, 16, FALSE);
+		starts();
+		CHECK(started_maximum == 16, "mode %d: starts with room for %ld", modes[index], started_maximum);
+	}
+	game(_game_mode_none, 1, 4, 16, 16, FALSE);
+	settings.make_room = FALSE;
+	settings.count = 4;
+	server.state = _network_game_server_state_pregame;
+	network_game_server_port_bots_room(&server, 4);
+	starts();
+	CHECK(started_maximum == 20, "ADD 4: starts with room for %ld", started_maximum);
+	settings.count = 3;
+	passes(1);
+	CHECK(quits == 1 && server.game.maximum_players == 19, "ADD's number in play is %d", server.game.maximum_players);
+}
+
+/* the session's most: no places over it, so the game is full, and the bot
+out goes first */
+static void case_top(void)
+{
+	game(_game_mode_glassed, 64, 64, 128, 128, FALSE);
+	starts();
+	round_in_play();
+	CHECK(started_maximum == 128, "starts with room for %ld", started_maximum);
+	royale.rules.slots[100].state = royale.rules.slots[101].state = ROYALE_RULES_ELIMINATED;
+	scores[100] = 6400;
+	scores[101] = 6401;
+	/* (a second player of the first machine) */
+	CHECK(person_joins(0), "%s", "refused with 64 bots in the game");
+	CHECK(quits == 1 && quit_slot == 100, "%d bots left, slot %ld, not the one out", quits, quit_slot);
+}
+
 int main(int argc, char **argv)
 {
 	const char *name = argc > 1 ? argv[1] : "";
@@ -524,6 +655,11 @@ int main(int argc, char **argv)
 	else if (!strcmp(name, "full-order")) case_full_order();
 	else if (!strcmp(name, "duel-line")) case_duel_line();
 	else if (!strcmp(name, "slayer")) case_slayer();
+	else if (!strcmp(name, "room-kept")) case_room_kept();
+	else if (!strcmp(name, "numbers-agree")) case_numbers_agree();
+	else if (!strcmp(name, "people-capped")) case_people_capped();
+	else if (!strcmp(name, "other-room")) case_other_room();
+	else if (!strcmp(name, "top")) case_top();
 	else
 	{
 		fprintf(stderr, "no case %s\n", name);
