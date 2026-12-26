@@ -597,15 +597,6 @@ int main(int argc, char **argv)
 		CHECK(!step_row(map, 1, TRUE) && !screens_opened && !host_map.picker && !host_setup.returning_from_picker,
 			"A on the MAP row opened %s", screen_opened);
 		CHECK(!sounds && !memcmp(&before, &test_options, sizeof(before)), "the MAP row changed an option");
-		/* (co-op, the gametype edited before it left as Glassed: its list opens,
-		and its map does not step, as upstream has it) */
-		cooperative = TRUE;
-		map = server_map_row(GLASSED_ISLAND_LEVEL);
-		CHECK(opens_of(map) == MENU_TABLE_OPENS_LIST, "co-op's MAP row not marked as a list");
-		CHECK(!step_row(map, 1, FALSE) && map_chosen == NONE, "co-op's MAP row stepped (to %d)", map_chosen);
-		CHECK(step_row(map, 1, TRUE) && !strcmp(screen_opened, HOST_SETUP_MAP_SCREEN), "A on co-op's MAP row opened %s",
-			screen_opened);
-		cooperative = FALSE;
 		gametype(_game_mode_glassed, 0);
 		CHECK(row_labelled("MAP") == NONE, "a second MAP row on Glassed's rules tab");
 		CHECK(row_labelled("KILLS TO WIN") == NONE && row_labelled("ROUNDS TO WIN") == NONE &&
@@ -640,6 +631,16 @@ int main(int argc, char **argv)
 		gametype(_game_mode_royale, 0);
 		CHECK(!strcmp(host_setup.rows[row_labelled("GULAG")].help,
 			"Give eliminated players a 1v1 second chance in the Gulag."), "Royale's GULAG row changed");
+		/* (co-op, the gametype edited before it left as Glassed: its list opens,
+		and its map does not step, as upstream has it) */
+		gametype(_game_mode_glassed, 0);
+		cooperative = TRUE;
+		map = server_map_row(GLASSED_ISLAND_LEVEL);
+		CHECK(opens_of(map) == MENU_TABLE_OPENS_LIST, "co-op's MAP row not marked as a list");
+		CHECK(!step_row(map, 1, FALSE) && map_chosen == NONE, "co-op's MAP row stepped (to %d)", map_chosen);
+		CHECK(step_row(map, 1, TRUE) && !strcmp(screen_opened, HOST_SETUP_MAP_SCREEN), "A on co-op's MAP row opened %s",
+			screen_opened);
+		cooperative = FALSE;
 		return 0;
 	}
 	CASE("offered")
