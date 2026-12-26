@@ -33,6 +33,9 @@ NEGATIVE_CONTROLS = {
     "dead-hunter": (("if (input->hunter_living[index])", "if (1)"), "model", "a dead Hunter drawn"),
     # the gulag never shown closed
     "gulag-open": (("if (model->count > before && input->gulag_closed)", "if (0)"), "model", "the gulag"),
+    # a gulag drawn where there is none, and the map's key not told whether there is
+    "gulag-always": (("\tif (input->have_gulag)\n", "\tif (1)\n"), "model", "a gulag drawn in a match with none"),
+    "gulag-untold": (("model->have_gulag = input->have_gulag;", ";"), "model", "says it has none"),
     # the seconds to a fall rounded down (0.1 s to go is 0)
     "seconds-down": (("*seconds = (short)MIN((fall_start - now + ticks_per_second - 1) / MAX(ticks_per_second, 1), 32767);",
                       "*seconds = (short)MIN((fall_start - now) / MAX(ticks_per_second, 1), 32767);"),

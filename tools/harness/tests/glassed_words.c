@@ -57,6 +57,8 @@ static struct
 } duel;
 
 static boolean royale_glassed(void) { return fake_glassed; }
+static boolean fake_gulag = TRUE;
+static boolean royale_gulag_played(void) { return fake_gulag; }
 static boolean royale_active(void) { return TRUE; }
 static enum royale_player_state royale_player_state(long player_index) { return fake_state; }
 static char const *royale_map_door_line(long player_index) { return fake_door; }
@@ -607,6 +609,24 @@ int main(int argc, char **argv)
 		fake_none_left = TRUE;
 		cinema_draw_report(2);
 		DRAWN(1, L"NO ONE LEFT");
+		/* (the gametype's GULAG off: no heading for one; Royale's report as
+		it was, whatever its option) */
+		fake_gulag = FALSE;
+		fake_view(0);
+		cinema_draw_report(2);
+		DRAWN(0, L"GULAG");
+		DRAWN(1, L"PLAYER");
+		fake_match(TRUE, 2);
+		fake_phase_time = 9 * TICKS_PER_SECOND;
+		fake_view(0);
+		cinema_draw_report(2);
+		DRAWN(0, L"GULAG");
+		DRAWN(2, L"PLAYER");
+		fake_match(FALSE, 2);
+		fake_phase_time = 9 * TICKS_PER_SECOND;
+		fake_view(0);
+		cinema_draw_report(2);
+		DRAWN(2, L"RECLAIMER");
 		return 0;
 	}
 	CASE("duel")

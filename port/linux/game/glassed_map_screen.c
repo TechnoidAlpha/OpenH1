@@ -1104,10 +1104,19 @@ static void glassed_map_marker_words(
 		glassed_map_text(view, layout->map_x0, top, x - beside - layout->map_x0, 1, size, color, 1.0f, text);
 }
 
-/* the key from y down: each picture as it is on the map, and what it is;
-how far down it goes */
+/* a row of the key is of something this match has */
+static boolean glassed_map_key_has(
+	struct glassed_screen_model const *model,
+	short kind)
+{
+	return kind != GLASSED_SCREEN_MARKER_GULAG || model->have_gulag;
+}
+
+/* the key from y down: each picture as it is on the map, and what it is, for
+what this match has; how far down it goes */
 static real glassed_map_key(
 	struct glassed_map_view const *view,
+	struct glassed_screen_model const *model,
 	real y,
 	real beam_turn)
 {
@@ -1134,15 +1143,24 @@ static real glassed_map_key(
 	real tall = layout->compact ? GLASSED_MAP_COMPACT_KEY_ROW : GLASSED_MAP_KEY_ROW * scale;
 	real half_height = 0.5f * glassed_map_text_height(size);
 	real x = layout->column_x0;
+	short count = 0;
 	short index;
 
+	for (index = 0; index < (short)NUMBEROF(rows); index++)
+	{
+		if (glassed_map_key_has(model, rows[index].kind))
+			count++;
+	}
 	/* (none in a view too small for it: split screen's on a 4:3 screen) */
-	if (y + tall * (real)NUMBEROF(rows) > layout->y1)
+	if (y + tall * (real)count > layout->y1)
 		return y;
-	for (index = 0; index < (short)NUMBEROF(rows); index++, y += tall)
+	for (index = 0; index < (short)NUMBEROF(rows); index++)
 	{
 		real middle = y + 0.5f * tall;
 
+		/* (the rows under one left out close up) */
+		if (!glassed_map_key_has(model, rows[index].kind))
+			continue;
 		switch (index)
 		{
 		case 6:
@@ -1175,6 +1193,7 @@ static real glassed_map_key(
 		}
 		glassed_map_text(view, x + 25.0f * scale, middle - half_height, layout->column_x1 - x - 25.0f * scale, 0,
 			size, GLASSED_MAP_PALE, 1.0f, rows[index].name);
+		y += tall;
 	}
 	return y;
 }
@@ -1250,8 +1269,8 @@ static real glassed_map_column_line(
 }
 
 /* the column's words from y down: how far the fire is, the way to safe
-ground, the gulag's closing, the next surge and its clock; how far down
-they go */
+ground, the gulag's closing (in a match that has one), the next surge and
+its clock; how far down they go */
 static real glassed_map_words(
 	struct glassed_map_view const *view,
 	struct glassed_screen_model const *model,
@@ -1302,12 +1321,15 @@ static real glassed_map_words(
 			y = glassed_map_column_line(view, y, GLASSED_MAP_TEXT, text);
 		}
 	}
-	if (beam.gulag_closed_ticks != NONE)
-		y = glassed_map_column_line(view, y, GLASSED_MAP_TEXT, L"The gulag is closed.");
-	else if (glassed && glassed->gulag_closes_at_surge > 0)
+	if (model->have_gulag)
 	{
-		usnprintf(text, NUMBEROF(text) - 1, L"Surge %d closes the gulag.", glassed->gulag_closes_at_surge);
-		y = glassed_map_column_line(view, y, GLASSED_MAP_TEXT, text);
+		if (beam.gulag_closed_ticks != NONE)
+			y = glassed_map_column_line(view, y, GLASSED_MAP_TEXT, L"The gulag is closed.");
+		else if (glassed && glassed->gulag_closes_at_surge > 0)
+		{
+			usnprintf(text, NUMBEROF(text) - 1, L"Surge %d closes the gulag.", glassed->gulag_closes_at_surge);
+			y = glassed_map_column_line(view, y, GLASSED_MAP_TEXT, text);
+		}
 	}
 	if (beam.surge <= 0 || beam.surges <= 0)
 		return y;
@@ -1520,7 +1542,7 @@ static void glassed_map_screen(
 	if (layout->compact)
 	{
 		/* (the key under the words) */
-		glassed_map_key(view, glassed_map_words(view, model, layout->column_y) + GLASSED_MAP_COMPACT_MARGIN, beam_turn);
+		glassed_map_key(view, model, glassed_map_words(view, model, layout->column_y) + GLASSED_MAP_COMPACT_MARGIN, beam_turn);
 		glassed_map_action(view);
 		return;
 	}
@@ -1546,7 +1568,7 @@ static void glassed_map_screen(
 			glassed_map_text(view, layout->x1 - 412.0f * scale, footer, 400.0f * scale, 1, layout->text, GLASSED_MAP_PALE,
 				1.0f, L"TAP, THEN HOLD FOR SCORES");
 		}
-		y = glassed_map_key(view, layout->column_y, beam_turn) + 3.0f * scale;
+		y = glassed_map_key(view, model, layout->column_y, beam_turn) + 3.0f * scale;
 		menu_shape_rounded_box(layout->column_x0, y, layout->column_x1, y + scale, 0.0f, 0.0f,
 			glassed_map_color(view, GLASSED_MAP_BLUE, 1.0f), 0);
 		glassed_map_words(view, model, y + 5.0f * scale);

@@ -84,6 +84,7 @@ struct glassed_screen_model
 	real ring_v;
 	real radius; /* world units: the fire's reach now, and at its target */
 	real target_radius;
+	boolean have_gulag; /* the match has one (the key's row and the map's words of it) */
 	short count;
 	struct glassed_screen_marker markers[GLASSED_SCREEN_MAXIMUM_MARKERS];
 };
@@ -125,6 +126,7 @@ struct glassed_screen_input
 	boolean beacon_taken[GLASSED_SCREEN_MAXIMUM_BEACONS];
 	boolean beacon_called[GLASSED_SCREEN_MAXIMUM_BEACONS];
 	boolean squad_call_spent;
+	/* the gulag, if the match has one: its centre, closed or not */
 	boolean have_gulag;
 	real gulag_x;
 	real gulag_y;

@@ -10,7 +10,8 @@ glassed_screen_squad_shown); the fire's ring point and
 its reach now and at its target (a ring's alone; its sweep done, all of
 the land); each beacon, whether the fire took it, whether a call is held
 at it, and whether the viewer's squad's call is spent; the gulag's centre
-and whether it is closed; the pods with their state and seconds to their
+and whether it is closed (none with the gametype's GULAG off:
+royale_gulag_played); the pods with their state and seconds to their
 fall; the boss's units while they live. The map screen
 (glassed_map_screen.c) draws it, and its log line (every
 GLASSED_SCREEN_LOG_SECONDS, the first local player's) tells it.
@@ -198,6 +199,7 @@ void glassed_screen_model_make(
 	short index;
 
 	memset(model, 0, sizeof(*model));
+	model->have_gulag = input->have_gulag;
 	/* you and your facing */
 	if (input->viewer_living)
 	{
@@ -641,7 +643,7 @@ boolean glassed_screen_model_build(
 		input.beacon_count++;
 	}
 	input.squad_call_spent = royale_beacon_call_spent(squad);
-	input.have_gulag = TRUE;
+	input.have_gulag = royale_gulag_played();
 	input.gulag_x = 0.5f * (config->gulag.bounds.minimum.x + config->gulag.bounds.maximum.x);
 	input.gulag_y = 0.5f * (config->gulag.bounds.minimum.y + config->gulag.bounds.maximum.y);
 	input.gulag_closed = royale_beam_gulag_closed();

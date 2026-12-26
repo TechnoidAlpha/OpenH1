@@ -13,7 +13,8 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from harness import CHECK_FAILED, build, enum_with, function, mutated, read, run, structure  # noqa: E402
 
-CASES = ["clock", "walk", "steady", "run", "hud-arrow", "watching", "key", "beam", "markers", "hunters", "no-island", "action", "downed",
+CASES = ["clock", "walk", "steady", "run", "hud-arrow", "watching", "key", "gulag-off", "beam",
+         "markers", "hunters", "no-island", "action", "downed",
          "action-words", "up", "log"]
 
 # (the nearest land asked for, and left as it is when there is none to give)
@@ -78,6 +79,15 @@ NEGATIVE_CONTROLS = {
                     "beside SUPPLY POD"),
     "key-whole": (("glassed_map_line(view, x, middle, x + 7.0f * scale, middle, glassed_map_color(view, GLASSED_MAP_NEXT, 1.0f));",
                    ";"), "key", "NEXT SURGE in 1 pieces"),
+    # (GULAG off) the key's row of it kept, or its place left empty; the map's words of it, and the HUD's
+    "gulag-off-key": (("return kind != GLASSED_SCREEN_MARKER_GULAG || model->have_gulag;", "return TRUE;"), "gulag-off",
+                      "GULAG off in the key 1 times"),
+    "gulag-off-gap": (("\t\tif (!glassed_map_key_has(model, rows[index].kind))\n\t\t\tcontinue;\n",
+                       "\t\tif (!glassed_map_key_has(model, rows[index].kind))\n\t\t{\n\t\t\ty += tall;\n\t\t\tcontinue;\n\t\t}\n"),
+                      "gulag-off", "SUPPLY POD 0.0 higher"),
+    "gulag-off-said": (("\tif (model->have_gulag)\n", "\tif (1)\n"), "gulag-off", "the map's words of a gulag off"),
+    "gulag-off-hud": (("closed = royale_gulag_played() && beam.", "closed = beam."), "gulag-off",
+                      "the HUD says 1 times that a gulag off"),
     # (the beam's arrow) pointing back, or left in the middle
     "beam-back": (("*turn = glassed_map_turn(dx, dy);", "*turn = glassed_map_turn(-dx, -dy);"), "beam", "the arrow points"),
     "beam-middle": (("\t*arrow_x = middle_x + dx * part;", "\t*arrow_x = middle_x;\n\tpart = 0.0f;"), "beam",

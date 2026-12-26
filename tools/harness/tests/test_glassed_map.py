@@ -226,6 +226,8 @@ CALLS = {
                                     "glassed_map_marker_label(view, &model->markers[index], marker_x[index], marker_y[index]);"),
     "the fire's distance is the ring's": (SCREEN, "glassed_map_words",
                                           "glassed_map_fire_metres(ring.x, ring.y, model->radius, origin.x, origin.y)"),
+    "the gulag is on it if the match has one": ("port/linux/game/glassed_screen.c", "glassed_screen_model_build",
+                                                "\tinput.have_gulag = royale_gulag_played();\n"),
     "the red is refreshed": (SCREEN, "glassed_map_screen", "wash = glassed_map_wash("),
     "the fire's front is drawn": (SCREEN, "glassed_map_screen",
                                   "glassed_map_ring(view, ring_x, ring_y, model->radius * layout->units_per_world, FALSE,"),

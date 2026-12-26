@@ -424,6 +424,7 @@ int main(int argc, char **argv)
 			"a beacon being called at: flags %d", beacons[1]->flags);
 		CHECK(gulag && near(gulag->u, 88.5f / 183.0f) && near(gulag->v, 56.25f / 156.5f) &&
 			gulag->flags == FLAG(GLASSED_SCREEN_GULAG_CLOSED_BIT), "the gulag");
+		CHECK(model.have_gulag, "the model of a match with a gulag says it has none");
 		CHECK(pods[0] && pods[1] && pods[2], "the pods");
 		CHECK(pods[0]->state == GLASSED_SCREEN_POD_WAITING && pods[0]->seconds == 10, "pod 0: %d in %d", pods[0]->state,
 			pods[0]->seconds);
@@ -442,6 +443,12 @@ int main(int argc, char **argv)
 		input.fire_running = FALSE;
 		glassed_screen_model_make(&input, &model);
 		CHECK(model.fire == GLASSED_SCREEN_FIRE_NONE && model.radius == 0.0f, "no beam: fire %d", model.fire);
+		/* a match with no gulag: no marker of one */
+		input.have_gulag = FALSE;
+		glassed_screen_model_make(&input, &model);
+		CHECK(!model.have_gulag, "the model of a match with no gulag says it has one");
+		for (index = 0; index < model.count; index++)
+			CHECK(model.markers[index].kind != GLASSED_SCREEN_MARKER_GULAG, "a gulag drawn in a match with none");
 		return 0;
 	}
 	CASE("callout-host")
