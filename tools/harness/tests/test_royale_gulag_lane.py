@@ -1,5 +1,6 @@
 """The game's side of Royale's gulag (port/linux/game/royale_gulag.c): a client knows each one's squad in the host's
-line, which does not send them, so every machine agrees who can fight whom."""
+line, which does not send them, so every machine agrees who can fight whom; and the host's line stands still once a
+Glassed round is decided, so no one is spawned behind the results."""
 
 import re
 import sys
@@ -10,7 +11,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from harness import CHECK_FAILED, build, constant, enum_with, function, mutated, read, run, structure  # noqa: E402
 
-CASES = ["client-squads", "died-squads"]
+CASES = ["client-squads", "died-squads", "results-still", "results-royale", "play-default", "results-leave"]
 
 # a fault, the case that must catch it, and the check's message it must fail at
 NEGATIVE_CONTROLS = {
@@ -22,6 +23,16 @@ NEGATIVE_CONTROLS = {
     "royale-squads-noted": (("if (royale_glassed() && VALID_INDEX(DATUM_INDEX_TO_ABSOLUTE_INDEX(player_index)",
                              "if (VALID_INDEX(DATUM_INDEX_TO_ABSOLUTE_INDEX(player_index)"), "client-squads",
                             "Royale's line given squads"),
+    # the line's clock runs on behind the results
+    "results-run-on": (("if (!royale_glassed() || royale_phase() != ROYALE_PHASE_RESULTS)", "if (1)"), "results-still",
+                       "a unit asked for behind the results"),
+    # Royale's line stopped too
+    "royale-still": (("if (!royale_glassed() || royale_phase() != ROYALE_PHASE_RESULTS)",
+                      "if (royale_phase() != ROYALE_PHASE_RESULTS)"), "results-royale", "Royale's win by default"),
+    # the line stopped before the round is decided
+    "endgame-still": (("if (!royale_glassed() || royale_phase() != ROYALE_PHASE_RESULTS)",
+                       "if (!royale_glassed() || royale_phase() < ROYALE_PHASE_ENDGAME)"), "play-default",
+                      "a win by default in the endgame"),
 }
 
 

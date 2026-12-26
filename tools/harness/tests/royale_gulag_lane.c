@@ -122,6 +122,28 @@ static void client_line(boolean glassed, byte const *buffer, long size)
 	royale_gulag_take_network_state();
 }
 
+static void ticks(long count)
+{
+	for (; count > 0; count--)
+	{
+		fake_time++;
+		royale_gulag_tick();
+	}
+}
+
+#define ALONE_TICKS ((long)(ROYALE_GULAG_ALONE_SECONDS * TICKS_PER_SECOND))
+
+/* the host's: one waits alone, a tick short of the win by default, as a
+phase comes */
+static void alone_until(boolean glassed, enum royale_phase phase)
+{
+	match(FALSE, glassed);
+	royale_gulag_player_died(player(0), NONE);
+	ticks(ALONE_TICKS - 1);
+	CHECK(!fake_spawns[0], "a win by default before its time");
+	fake_phase = phase;
+}
+
 int main(int argc, char **argv)
 {
 	const char *case_name = argc > 1 ? argv[1] : "";
@@ -166,6 +188,43 @@ int main(int argc, char **argv)
 		match(FALSE, FALSE);
 		royale_gulag_player_died(player(2), NONE);
 		CHECK(royale_gulag.queue.squad[2] == 0xFF, "Royale's line given a squad");
+		return 0;
+	}
+	CASE("results-still")
+	{
+		/* the round decided: they wait on in the line, and are not spawned */
+		alone_until(TRUE, ROYALE_PHASE_RESULTS);
+		ticks(30 * TICKS_PER_SECOND);
+		CHECK(!fake_spawns[0], "a unit asked for behind the results");
+		CHECK(royale_gulag_queue_place(&royale_gulag.queue, player(0)) == 0, "out of the line in the results");
+		return 0;
+	}
+	CASE("results-royale")
+	{
+		/* (Royale's line runs on, as it did) */
+		alone_until(FALSE, ROYALE_PHASE_RESULTS);
+		ticks(1);
+		CHECK(fake_spawns[0] == 1, "Royale's win by default in the results: %ld units asked for", fake_spawns[0]);
+		return 0;
+	}
+	CASE("play-default")
+	{
+		alone_until(TRUE, ROYALE_PHASE_PLAY);
+		ticks(1);
+		CHECK(fake_spawns[0] == 1, "a win by default in play: %ld units asked for", fake_spawns[0]);
+		alone_until(TRUE, ROYALE_PHASE_ENDGAME);
+		ticks(1);
+		CHECK(fake_spawns[0] == 1, "a win by default in the endgame: %ld units asked for", fake_spawns[0]);
+		return 0;
+	}
+	CASE("results-leave")
+	{
+		/* (one who quits in the results still leaves the line) */
+		alone_until(TRUE, ROYALE_PHASE_RESULTS);
+		ticks(5);
+		fake_players[0].quit_out_of_game = TRUE;
+		ticks(1);
+		CHECK(!royale_gulag.queue.waiting_count, "a player who quit still in the line");
 		return 0;
 	}
 	fprintf(stderr, "no case %s\n", case_name);

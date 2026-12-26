@@ -561,8 +561,14 @@ void royale_gulag_tick(
 			royale_gulag_queue_leave(&royale_gulag.queue, player_index);
 	}
 
-	royale_gulag_queue_step(&royale_gulag.queue, royale_seconds_to_ticks(ROYALE_GULAG_ALONE_SECONDS),
-		royale_seconds_to_ticks(ROYALE_GULAG_FIGHT_SECONDS), &event);
+	/* (Glassed's: the round decided, the line stands still, so no default
+	win spawns its player behind the results) */
+	event.type = ROYALE_GULAG_EVENT_NONE;
+	if (!royale_glassed() || royale_phase() != ROYALE_PHASE_RESULTS)
+	{
+		royale_gulag_queue_step(&royale_gulag.queue, royale_seconds_to_ticks(ROYALE_GULAG_ALONE_SECONDS),
+			royale_seconds_to_ticks(ROYALE_GULAG_FIGHT_SECONDS), &event);
+	}
 	if (event.type != ROYALE_GULAG_EVENT_NONE)
 	{
 		error(_error_silent, "royale gulag: %s %ld %ld (%d waiting)", event.type == ROYALE_GULAG_EVENT_FIGHT ? "fight" :
