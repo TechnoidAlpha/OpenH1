@@ -122,7 +122,16 @@ static const struct surface_cov_tile surface_cov_tiles[] = {
 };
 #define SURFACE_COV_COUNT (sizeof(surface_cov_tiles) / sizeof(surface_cov_tiles[0]))
 #define SURFACE_COV_FIRST (XGPU_HERO_BSP_TOTAL_COUNT + SURFACE_FR_COUNT)
-#define SURFACE_BSP_PROFILE_COUNT (SURFACE_COV_FIRST + SURFACE_COV_COUNT)
+#define SURFACE_MP_FIRST (SURFACE_COV_FIRST + SURFACE_COV_COUNT)
+
+/* Append after all existing IDs. Variants 1 = circuit, 2 = violet, 3 = smooth plate. */
+static const struct surface_arch_tile surface_mp_tiles[] = {
+	{ "levels/b30/shaders/tech dense circuits", 256, 256, 1, 0.680f, 0.08f, 0.88f, 0.74f, 1, 0, 0, 0 },
+	{ "levels/test/chillout/shaders/chillout metal flat", 256, 256, 1, 0.368f, 0.38f, 1.25f, 0.00f, 2, 16, 231, 0 },
+	{ "levels/test/chillout/shaders/chillout plate floor", 256, 256, 0, 0.258f, 0.65f, 0.00f, 0.00f, 3, 0, 0, 0 },
+};
+#define SURFACE_MP_COUNT (sizeof(surface_mp_tiles) / sizeof(surface_mp_tiles[0]))
+#define SURFACE_BSP_PROFILE_COUNT (SURFACE_MP_FIRST + SURFACE_MP_COUNT)
 
 #define SURFACE_HERO_BSP_ACTIVE_MAX 16u
 #define SURFACE_HERO_BSP_UNSC_SLOTS (SURFACE_HERO_BSP_ACTIVE_MAX * 3u)
@@ -7499,15 +7508,42 @@ static uint32_t surface_arch_opaque(uint32_t mat_id, int *burn, uint32_t profile
 	return profile;
 }
 
-static uint32_t surface_bsp_profile(uint32_t mat_id, const char *name, int *burn)
+/* Rat Race reuses a campaign circuit tag. Keep the campaign optically unchanged. */
+static int surface_has_rat_cave(void)
+{
+	uint32_t id;
+	for (id = 0u; id < PBR_MATERIALS_MAX; ++id)
+	{
+		const char *name = xgpu_vulkan_lt2_material_name(id);
+		if (name && path_equal_folded(name, "levels/test/ratrace/shaders/rat cave floor"))
+			return 1;
+	}
+	return 0;
+}
+
+static uint32_t surface_bsp_profile(uint32_t mat_id, const char *name, int *burn, int mp)
 {
 	uint32_t p = xgpu_vulkan_scenery_hero_bsp_profile(name, burn);
 	const char *enable;
+	int forerunner, covenant;
 
 	if (p != XGPU_HERO_BSP_NONE || !name || !name[0])
 		return p;
+	/* Only the bake inputs match. Keep each tag's own reflection and glow. */
+	if (mp)
+	{
+		if (path_equal_folded(name, "levels/test/chillout/shaders/chillout f-runner strips narrow"))
+			name = "levels/b30/shaders/metal strips narrow";
+		else if (path_equal_folded(name, "levels/test/chillout/shaders/chillout f-runner strips wide"))
+			name = "levels/b30/shaders/metal strips wide";
+		else if (path_equal_folded(name, "levels/test/chillout/shaders/chillout metal strips narrow"))
+			name = "levels/a50/shaders/covenant metal strips narrow";
+		else if (path_equal_folded(name, "levels/test/chillout/shaders/chillout metal strips wide"))
+			name = "levels/a50/shaders/covenant metal strips wide";
+	}
 	enable = getenv("HALO_FORERUNNER_BAKE");
-	if (!enable || strcmp(enable, "0") != 0)
+	forerunner = !enable || strcmp(enable, "0") != 0;
+	if (forerunner)
 	{
 		for (p = 0; p < SURFACE_FR_COUNT; p++)
 			if (path_equal_folded(name, surface_fr_tiles[p].name))
@@ -7516,22 +7552,36 @@ static uint32_t surface_bsp_profile(uint32_t mat_id, const char *name, int *burn
 			return surface_arch_opaque(mat_id, burn, XGPU_HERO_BSP_TOTAL_COUNT + p);
 	}
 	enable = getenv("HALO_COVENANT_BAKE");
-	if (!enable || strcmp(enable, "0") != 0)
+	covenant = !enable || strcmp(enable, "0") != 0;
+	if (covenant)
 	{
 		for (p = 0; p < SURFACE_COV_COUNT; p++)
 			if (path_equal_folded(name, surface_cov_tiles[p].tile.name))
 				return surface_arch_opaque(mat_id, burn, SURFACE_COV_FIRST + p);
+	}
+	if (mp)
+	{
+		for (p = 0; p < SURFACE_MP_COUNT; ++p)
+		{
+			const struct surface_arch_tile *tile = &surface_mp_tiles[p];
+			if (!path_equal_folded(name, tile->name))
+				continue;
+			if (tile->variant == 1u ? (forerunner && surface_has_rat_cave()) : covenant)
+				return surface_arch_opaque(mat_id, burn, SURFACE_MP_FIRST + p);
+		}
 	}
 	return XGPU_HERO_BSP_NONE;
 }
 
 static void surface_synth_bake_unsc_bsp_frame(void)
 {
-	uint32_t gen, mat_id, p;
+	uint32_t gen, mat_id, p, pass, job, count = 0u;
+	uint32_t order[SURFACE_BSP_PROFILE_COUNT];
 	uint32_t prof_mat[SURFACE_BSP_PROFILE_COUNT];
 	int prof_is_burn[SURFACE_BSP_PROFILE_COUNT];
 	int prof_present[SURFACE_BSP_PROFILE_COUNT];
-	int any_present = 0, pending = 0;
+	int any_present = 0, pending = 0, mp_enabled;
+	const char *mp_env;
 
 	if (!surface_synth_enabled() || !surface_synth_arch_enabled() || !surface_synth_hero_bsp_unsc_enabled())
 		return;
@@ -7552,6 +7602,8 @@ static void surface_synth_bake_unsc_bsp_frame(void)
 		(synth.bsp_cad_pipeline == VK_NULL_HANDLE && synth.unsc_bsp_pipeline == VK_NULL_HANDLE))
 		return;
 
+	mp_env = getenv("HALO_MP_ARCH_BAKE");
+	mp_enabled = !mp_env || strcmp(mp_env, "0") != 0;
 	memset(prof_present, 0, sizeof(prof_present));
 	memset(prof_mat, 0, sizeof(prof_mat));
 	memset(prof_is_burn, 0, sizeof(prof_is_burn));
@@ -7565,13 +7617,30 @@ static void surface_synth_bake_unsc_bsp_frame(void)
 		if (xgpu_vulkan_lt2_material_scenery(mat_id, NULL) != XGPU_SCENERY_FAMILY_ARCH)
 			continue;
 		name = xgpu_vulkan_lt2_material_name(mat_id);
-		prof = surface_bsp_profile(mat_id, name, &is_burn);
+		prof = surface_bsp_profile(mat_id, name, &is_burn, mp_enabled);
 		if (prof >= SURFACE_BSP_PROFILE_COUNT)
 			continue;
 		any_present = 1;
+		/* A local alias can supply the source only in the absence of the
+		 * original. Allocate alias-only profiles after the existing tiles. */
+		if (prof >= XGPU_HERO_BSP_TOTAL_COUNT && prof < SURFACE_MP_FIRST)
+		{
+			const char *canonical = prof < SURFACE_COV_FIRST ?
+				surface_fr_tiles[prof - XGPU_HERO_BSP_TOTAL_COUNT].name :
+				surface_cov_tiles[prof - SURFACE_COV_FIRST].tile.name;
+			if (!path_equal_folded(name, canonical))
+			{
+				if (!prof_present[prof])
+				{
+					prof_present[prof] = 2;
+					prof_mat[prof] = mat_id;
+				}
+				continue;
+			}
+		}
 		/* Prefer clean (non-burn) source bitmap for baking relief; burn variants still receive
 		 * the baked relief while preserving their own scorched retail albedo! */
-		if (!prof_present[prof] || (prof_is_burn[prof] && !is_burn))
+		if (prof_present[prof] != 1 || (prof_is_burn[prof] && !is_burn))
 		{
 			prof_present[prof] = 1;
 			prof_mat[prof] = mat_id;
@@ -7586,14 +7655,21 @@ static void surface_synth_bake_unsc_bsp_frame(void)
 		return;
 	}
 
-	for (p = 0u; p < SURFACE_BSP_PROFILE_COUNT; p++)
+	for (pass = 1u; pass <= 2u; ++pass)
+		for (p = 0u; p < SURFACE_BSP_PROFILE_COUNT; ++p)
+			if (prof_present[p] == (int)pass)
+				order[count++] = p;
+
+	for (job = 0u; job < count; ++job)
 	{
-		struct surface_bsp_entry *ue = &synth.unsc_bsp_cache[p];
+		struct surface_bsp_entry *ue;
 		struct xgpu_vulkan_image *src_base, *src_bump;
 		const struct xgpu_vulkan_image_description *bdesc;
 		const struct bsp_cad_recipe *cad_rec;
 
-		if (!prof_present[p] || (ue->normal_map && ue->orm_map && ue->norm_slot && ue->orm_slot))
+		p = order[job];
+		ue = &synth.unsc_bsp_cache[p];
+		if (ue->normal_map && ue->orm_map && ue->norm_slot && ue->orm_slot)
 			continue;
 		if (synth.unsc_bsp_baked_count >= SURFACE_HERO_BSP_ACTIVE_MAX)
 			break;
@@ -7613,9 +7689,10 @@ static void surface_synth_bake_unsc_bsp_frame(void)
 
 		if (p >= XGPU_HERO_BSP_TOTAL_COUNT)
 		{
-			const struct surface_cov_tile *cov = p >= SURFACE_COV_FIRST ? &surface_cov_tiles[p - SURFACE_COV_FIRST] : NULL;
-			const struct surface_arch_tile *tile = cov ? &cov->tile : &surface_fr_tiles[p - XGPU_HERO_BSP_TOTAL_COUNT];
-			const char *family = cov ? "Covenant" : "Forerunner";
+			const struct surface_arch_tile *mp = p >= SURFACE_MP_FIRST ? &surface_mp_tiles[p - SURFACE_MP_FIRST] : NULL;
+			const struct surface_cov_tile *cov = !mp && p >= SURFACE_COV_FIRST ? &surface_cov_tiles[p - SURFACE_COV_FIRST] : NULL;
+			const struct surface_arch_tile *tile = mp ? mp : cov ? &cov->tile : &surface_fr_tiles[p - XGPU_HERO_BSP_TOTAL_COUNT];
+			const char *family = mp ? "MP" : cov ? "Covenant" : "Forerunner";
 			uint32_t divisor = cov ? cov->bump_div : 1u;
 			const struct xgpu_vulkan_image_description *ndesc;
 			struct xgpu_vulkan_image *micro = NULL;
@@ -7623,7 +7700,7 @@ static void surface_synth_bake_unsc_bsp_frame(void)
 			struct bsp_cad_op finish = { { tile->rough, tile->metal, tile->param0, tile->param1 },
 				{ (float)tile->bump_repeat, (float)tile->variant, 0.0f, tile->micro_mean / 255.0f },
 				{ (float)tile->copper, 0.0f, 0.0f, 0.0f } };
-			uint32_t scale = tile->bump_repeat > 1u ? 8u : (tile->width <= 256u ? 4u : 2u);
+			uint32_t scale = tile->bump_repeat > 1u || (mp && (mp->variant == 1u || mp->variant == 2u)) ? 8u : (tile->width <= 256u ? 4u : 2u);
 
 			if (bdesc->width != tile->width || bdesc->height != tile->height)
 				continue;
@@ -7655,7 +7732,7 @@ static void surface_synth_bake_unsc_bsp_frame(void)
 			}
 			fr.bake_w = tile->width * scale;
 			fr.bake_h = tile->height * scale;
-			fr.base_mat = cov ? 12u : 11u;
+			fr.base_mat = mp ? 13u : cov ? 12u : 11u;
 			fr.ops = &finish;
 			fr.op_count = 1u;
 			if (surface_synth_bake_bsp_cad_profile(&fr, src_base, src_bump, micro, ue))
@@ -7709,7 +7786,7 @@ static void surface_synth_bake_unsc_bsp_frame(void)
 		if (xgpu_vulkan_lt2_material_scenery(mat_id, NULL) != XGPU_SCENERY_FAMILY_ARCH)
 			continue;
 		name = xgpu_vulkan_lt2_material_name(mat_id);
-		prof = surface_bsp_profile(mat_id, name, &is_burn);
+		prof = surface_bsp_profile(mat_id, name, &is_burn, mp_enabled);
 		if (prof >= SURFACE_BSP_PROFILE_COUNT)
 			continue;
 		ue = &synth.unsc_bsp_cache[prof];

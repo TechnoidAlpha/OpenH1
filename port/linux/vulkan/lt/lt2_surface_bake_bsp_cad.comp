@@ -744,6 +744,7 @@ vec4 cad_pack_normal_height(vec3 n, float h)
 
 #include "forerunner_arch_bake.glsl"
 #include "covenant_arch_bake.glsl"
+#include "mp_arch_bake.glsl"
 
 void main()
 {
@@ -753,6 +754,11 @@ void main()
         return;
 
     vec2 uv = (vec2(xy) + 0.5) / vec2(dim);
+    if (pc.dims.w == 13u)
+    {
+        mp_bake(xy, uv, cad_buf.ops[0]);
+        return;
+    }
     if (pc.dims.w == 12u)
     {
         cov_bake(xy, uv, cad_buf.ops[0]);
