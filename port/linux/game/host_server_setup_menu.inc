@@ -317,7 +317,7 @@ static void host_setup_rows_build(void)
 			squad, whatever the score and the time) */
 			if (mode == _game_mode_duel)
 			{
-				host_setup_row_add(HOST_SETUP_ROW_OPTION, "ROUNDS TO WIN", "kills_to_win_spinner",
+				host_setup_row_add(HOST_SETUP_ROW_OPTION, "ROUNDS TO WIN", "duel_rounds_spinner",
 					"Number of rounds a player must win to win the match.", 0, 0);
 			}
 			else if (mode != _game_mode_glassed)

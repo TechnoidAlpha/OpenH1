@@ -16394,6 +16394,10 @@ static struct gametype_option const gametype_options[] =
 	/* (up to 500, for big games: tools/port_settings.py's STRING_INSERTS) */
 	{ "kills_to_win_spinner", _option_long, VARIANT_FIELD(universal_variant.score_to_win), 0, 11,
 		{ 5, 10, 15, 25, 50, 75, 100, 150, 200, 250, 500 } },
+	/* (Duel's, whose score to win counts rounds: the new host screens' alone,
+	host_server_setup_menu.inc) */
+	{ "duel_rounds_spinner", _option_long, VARIANT_FIELD(universal_variant.score_to_win), 0, 8,
+		{ 1, 2, 3, 4, 5, 7, 10, 15 } },
 	/* team options */
 	{ "friendly_fire_spinner", _option_short, OPTIONS_FIELD(friendly_fire), 0, 4,
 		{ _friendly_fire_off, _friendly_fire_on, _friendly_fire_shields_only, _friendly_fire_explosives_only } },
@@ -16630,12 +16634,19 @@ static char const *gametype_glassed_squads_text(long glassed_squad)
 }
 
 /* a host screen row's text for an option of Glassed's or Duel's (a kept
-MODE's name, Glassed's squads), FALSE for the screen's own */
+MODE's name, Glassed's squads, Duel's rounds), FALSE for the screen's own */
 static boolean gametype_option_text_ours(struct gametype_option const *option, long value, char *text,
 	unsigned long size)
 {
 	char const *ours = gametype_option_kept_name(option, value);
 
+	/* (the number the match plays to, on the row's list or not: Host
+	Controls' SCORE LIMIT and a server give others; none is no limit) */
+	if (!strncmp(option->spinner, "duel_rounds_spinner", WIDGET_NAME_LENGTH))
+	{
+		snprintf(text, size, value > 0 ? "%ld" : "UNLIMITED", value);
+		return TRUE;
+	}
 	if (!ours && !strncmp(option->spinner, "gl_squad_spinner", WIDGET_NAME_LENGTH))
 		ours = gametype_glassed_squads_text(value);
 	if (!ours)

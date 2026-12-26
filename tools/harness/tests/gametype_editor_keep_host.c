@@ -50,6 +50,7 @@ struct game_variant
 		long vehicle_set;
 		unsigned long flags;
 		real health;
+		long score_to_win;
 	} universal_variant;
 };
 
@@ -69,6 +70,7 @@ struct game_variant_options
 };
 
 #define OPTIONS_FIELD(field) (short)offsetof(struct game_variant_options, field)
+#define VARIANT_FIELD(field) (short)offsetof(struct game_variant, field)
 
 static struct game_variant test_variant;
 static struct game_variant_options test_options;
@@ -641,6 +643,38 @@ int main(int argc, char **argv)
 		CHECK(step_row(map, 1, TRUE) && !strcmp(screen_opened, HOST_SETUP_MAP_SCREEN), "A on co-op's MAP row opened %s",
 			screen_opened);
 		cooperative = FALSE;
+		return 0;
+	}
+	/* Duel's ROUNDS TO WIN: what the match plays to (the built-in's 3), stepped
+	a round at a time and back; a number off its list said as it is */
+	CASE("duel-rounds")
+	{
+		short rounds;
+
+		royale_on = FALSE;
+		gametype(_game_mode_duel, 0);
+		test_variant.universal_variant.score_to_win = 3;
+		rounds = row_labelled("ROUNDS TO WIN");
+		CHECK(rounds != NONE, "Duel's rules tab without ROUNDS TO WIN");
+		CHECK(!strcmp(value_of(rounds), "3"), "first to 3 shown as %s", value_of(rounds));
+		step_row(rounds, 1, FALSE);
+		CHECK(test_variant.universal_variant.score_to_win == 4 && !strcmp(value_of(rounds), "4"),
+			"right from 3 gave %ld, shown as %s", test_variant.universal_variant.score_to_win, value_of(rounds));
+		step_row(rounds, -1, FALSE);
+		CHECK(test_variant.universal_variant.score_to_win == 3, "right and left from 3 gave %ld",
+			test_variant.universal_variant.score_to_win);
+		test_variant.universal_variant.score_to_win = 12;
+		CHECK(!strcmp(value_of(rounds), "12"), "first to 12 shown as %s", value_of(rounds));
+		test_variant.universal_variant.score_to_win = 0;
+		CHECK(!strcmp(value_of(rounds), "UNLIMITED"), "no limit shown as %s", value_of(rounds));
+		/* (Slayer's kills as upstream has them) */
+		gametype(_game_mode_none, 0);
+		test_variant.universal_variant.score_to_win = 50;
+		rounds = row_labelled("KILLS TO WIN");
+		CHECK(!strcmp(value_of(rounds), "50"), "Slayer's 50 kills shown as %s", value_of(rounds));
+		step_row(rounds, 1, FALSE);
+		CHECK(test_variant.universal_variant.score_to_win == 75, "right from 50 kills gave %ld",
+			test_variant.universal_variant.score_to_win);
 		return 0;
 	}
 	CASE("offered")

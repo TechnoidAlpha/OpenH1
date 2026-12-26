@@ -25,7 +25,7 @@ TABLE = "port/linux/game/menu_table.h"
 MAP_GUARD = "\tcase HOST_SETUP_ROW_MAP:\n\t\tif (host_setup_map_kept())\n\t\t\treturn FALSE;\n"
 
 CASES = ["glassed-mode", "duel-mode", "glassed-rows", "glassed-vehicles", "glassed-covenant", "glassed-marines", "map-and-limits",
-         "offered",
+         "duel-rounds", "offered",
          "select"]
 
 # a fault in the code, and the case that must catch it
@@ -81,6 +81,15 @@ NEGATIVE_CONTROLS = {
     "kills-for-glassed": (SETUP, ("else if (mode != _game_mode_glassed)", "else"), "map-and-limits"),
     # Duel's rounds said as kills
     "duel-kills": (SETUP, ("if (mode == _game_mode_duel)", "if (FALSE)"), "map-and-limits"),
+    # Duel's rounds on the kills' list: 3 shown as 5
+    "rounds-as-kills": (SETUP, ('"ROUNDS TO WIN", "duel_rounds_spinner"', '"ROUNDS TO WIN", "kills_to_win_spinner"'),
+                        "duel-rounds"),
+    # ... a number off its list shown as the nearest
+    "rounds-nearest": (FUNCTIONS, ('if (!strncmp(option->spinner, "duel_rounds_spinner", WIDGET_NAME_LENGTH))', "if (0)"),
+                       "duel-rounds"),
+    # ... the kills' row on the rounds' list
+    "kills-as-rounds": (SETUP, ('"KILLS TO WIN", "kills_to_win_spinner"', '"KILLS TO WIN", "duel_rounds_spinner"'),
+                        "duel-rounds"),
     # SPECIAL MODE's help of modes its row cannot step to
     "help-offers-modes": (SETUP, ("\t\t\toptions->mode == _game_mode_glassed ?\n", "\t\t\tFALSE ?\n"), "map-and-limits"),
     # solos said as squads
@@ -142,7 +151,7 @@ NEGATIVE_CONTROLS = {
 
 # the options the rows read: the game's own entries of menu_functions.c's gametype_options
 OPTIONS = ("oce_mode", "oce_hardcore", "br_bleed", "br_revive", "br_gulag", "gl_squad", "gl_vehicles", "gl_covenant",
-           "gl_marines")
+           "gl_marines", "kills_to_win", "duel_rounds")
 
 
 def source(relative):
