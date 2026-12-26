@@ -53,16 +53,16 @@ Track 4 — Unified GPU PBR Surface Derivation Layer:
  * generated images together. Each map uses at most 16 entries. Reuse the existing
  * hero BSP budget, descriptors and map lifetime. The historical hand-drawn CAD
  * tiles remain an explicit HALO_HERO_BSP_ALIEN opt-in. */
-struct surface_fr_tile
+struct surface_arch_tile
 {
 	const char *name;
 	uint16_t width, height;
 	uint8_t bump_repeat;
-	float rough, metal, mineral, weather;
-	uint8_t trim, micro_repeat, micro_mean, copper;
+	float rough, metal, param0, param1; /* mineral/weather or slope/depth */
+	uint8_t variant, micro_repeat, micro_mean, copper; /* trim style or polished floor */
 };
 
-static const struct surface_fr_tile surface_fr_tiles[] = {
+static const struct surface_arch_tile surface_fr_tiles[] = {
 	/* tag, width, height, bump repeats (0 absent), rough, metal, mineral, weather, trim, micro repeats, micro mean (UNORM8), copper */
 	{ "levels/b30/shaders/decorative wide circle", 512, 512, 1, 0.385f, 0.47f, 0.12f, 0.10f, 0, 16, 173, 0 },
 	{ "levels/b30/shaders/metal flat generic", 256, 256, 1, 0.450f, 0.37f, 0.11f, 0.15f, 0, 16, 231, 0 },
@@ -95,7 +95,34 @@ static const struct surface_fr_tile surface_fr_tiles[] = {
 	{ "levels/c20/shaders/metal strips wide b", 1024, 256, 1, 0.300f, 0.67f, 0.10f, 0.13f, 0, 0, 0, 0 },
 };
 #define SURFACE_FR_COUNT (sizeof(surface_fr_tiles) / sizeof(surface_fr_tiles[0]))
-#define SURFACE_BSP_PROFILE_COUNT (XGPU_HERO_BSP_TOTAL_COUNT + SURFACE_FR_COUNT)
+
+/* Covenant ship SENV. Both campaigns use the same a50 shader names.
+ * bump_div is the base-to-bump size ratio, independent of UV repeats.
+ * Finish parameters here are slope gain and relative joint depth. */
+struct surface_cov_tile
+{
+	struct surface_arch_tile tile;
+	uint8_t bump_div;
+};
+
+static const struct surface_cov_tile surface_cov_tiles[] = {
+	/* tag, size, repeats, rough, metal, slope, depth, floor, micro repeats/mean, unused, bump divisor */
+	{ { "levels/a50/shaders/c_mothershipa", 512, 512, 1, 0.340f, 0.61f, 1.50f, 0.64f, 0, 0, 0, 0 }, 2 },
+	{ { "levels/a50/shaders/c_mothershipb", 512, 512, 1, 0.370f, 0.56f, 1.55f, 0.60f, 0, 0, 0, 0 }, 2 },
+	{ { "levels/a50/shaders/c_mothershipc", 512, 512, 1, 0.350f, 0.59f, 1.50f, 0.64f, 0, 0, 0, 0 }, 2 },
+	{ { "levels/a50/shaders/c_mothershipd", 512, 512, 1, 0.350f, 0.59f, 1.50f, 0.64f, 0, 0, 0, 0 }, 2 },
+	{ { "levels/a50/shaders/covenant circuits 0percent", 256, 256, 1, 0.255f, 0.72f, 0.69f, 0.62f, 0, 0, 0, 0 }, 1 },
+	{ { "levels/a50/shaders/covenant cor floor", 256, 256, 6, 0.283f, 0.54f, 0.54f, 0.43f, 1, 16, 173, 0 }, 2 },
+	{ { "levels/a50/shaders/covenant metal generic", 256, 256, 1, 0.310f, 0.43f, 1.00f, 0.48f, 0, 4, 231, 0 }, 1 },
+	{ { "levels/a50/shaders/covenant metal panel", 256, 256, 1, 0.325f, 0.43f, 0.87f, 0.90f, 0, 0, 0, 0 }, 1 },
+	{ { "levels/a50/shaders/covenant metal strips narrow", 512, 256, 1, 0.247f, 0.57f, 0.87f, 0.87f, 0, 16, 173, 0 }, 1 },
+	{ { "levels/a50/shaders/covenant metal strips wide", 1024, 256, 1, 0.258f, 0.55f, 0.84f, 0.95f, 0, 16, 173, 0 }, 1 },
+	{ { "levels/a50/shaders/covenant plate floor", 256, 256, 6, 0.216f, 0.71f, 0.63f, 0.43f, 1, 0, 0, 0 }, 2 },
+	{ { "levels/a50/shaders/covenant rounded caripace", 256, 256, 1, 0.280f, 0.54f, 0.89f, 0.93f, 0, 0, 0, 0 }, 1 },
+};
+#define SURFACE_COV_COUNT (sizeof(surface_cov_tiles) / sizeof(surface_cov_tiles[0]))
+#define SURFACE_COV_FIRST (XGPU_HERO_BSP_TOTAL_COUNT + SURFACE_FR_COUNT)
+#define SURFACE_BSP_PROFILE_COUNT (SURFACE_COV_FIRST + SURFACE_COV_COUNT)
 
 #define SURFACE_HERO_BSP_ACTIVE_MAX 16u
 #define SURFACE_HERO_BSP_UNSC_SLOTS (SURFACE_HERO_BSP_ACTIVE_MAX * 3u)
@@ -7462,6 +7489,16 @@ fail:
 	return 0;
 }
 
+static uint32_t surface_arch_opaque(uint32_t mat_id, int *burn, uint32_t profile)
+{
+	struct xgpu_pbr_reconstruct_info info;
+	if (!xgpu_vulkan_lt2_material_reconstruct_info(mat_id, &info) ||
+		info.domain != PBR_DOMAIN_SENV || !info.is_arch || info.alpha_tested || info.bump_is_dx)
+		return XGPU_HERO_BSP_NONE;
+	*burn = 0;
+	return profile;
+}
+
 static uint32_t surface_bsp_profile(uint32_t mat_id, const char *name, int *burn)
 {
 	uint32_t p = xgpu_vulkan_scenery_hero_bsp_profile(name, burn);
@@ -7470,19 +7507,20 @@ static uint32_t surface_bsp_profile(uint32_t mat_id, const char *name, int *burn
 	if (p != XGPU_HERO_BSP_NONE || !name || !name[0])
 		return p;
 	enable = getenv("HALO_FORERUNNER_BAKE");
-	if (enable && strcmp(enable, "0") == 0)
-		return XGPU_HERO_BSP_NONE;
-	for (p = 0; p < SURFACE_FR_COUNT; p++)
+	if (!enable || strcmp(enable, "0") != 0)
 	{
-		if (path_equal_folded(name, surface_fr_tiles[p].name))
-		{
-			struct xgpu_pbr_reconstruct_info info;
-			if (!xgpu_vulkan_lt2_material_reconstruct_info(mat_id, &info) ||
-				info.domain != PBR_DOMAIN_SENV || !info.is_arch || info.alpha_tested || info.bump_is_dx)
-				return XGPU_HERO_BSP_NONE;
-			*burn = 0;
-			return XGPU_HERO_BSP_TOTAL_COUNT + p;
-		}
+		for (p = 0; p < SURFACE_FR_COUNT; p++)
+			if (path_equal_folded(name, surface_fr_tiles[p].name))
+				break;
+		if (p < SURFACE_FR_COUNT)
+			return surface_arch_opaque(mat_id, burn, XGPU_HERO_BSP_TOTAL_COUNT + p);
+	}
+	enable = getenv("HALO_COVENANT_BAKE");
+	if (!enable || strcmp(enable, "0") != 0)
+	{
+		for (p = 0; p < SURFACE_COV_COUNT; p++)
+			if (path_equal_folded(name, surface_cov_tiles[p].tile.name))
+				return surface_arch_opaque(mat_id, burn, SURFACE_COV_FIRST + p);
 	}
 	return XGPU_HERO_BSP_NONE;
 }
@@ -7575,12 +7613,15 @@ static void surface_synth_bake_unsc_bsp_frame(void)
 
 		if (p >= XGPU_HERO_BSP_TOTAL_COUNT)
 		{
-			const struct surface_fr_tile *tile = &surface_fr_tiles[p - XGPU_HERO_BSP_TOTAL_COUNT];
+			const struct surface_cov_tile *cov = p >= SURFACE_COV_FIRST ? &surface_cov_tiles[p - SURFACE_COV_FIRST] : NULL;
+			const struct surface_arch_tile *tile = cov ? &cov->tile : &surface_fr_tiles[p - XGPU_HERO_BSP_TOTAL_COUNT];
+			const char *family = cov ? "Covenant" : "Forerunner";
+			uint32_t divisor = cov ? cov->bump_div : 1u;
 			const struct xgpu_vulkan_image_description *ndesc;
 			struct xgpu_vulkan_image *micro = NULL;
 			struct bsp_cad_recipe fr = { 0 };
-			struct bsp_cad_op finish = { { tile->rough, tile->metal, tile->mineral, tile->weather },
-				{ (float)tile->bump_repeat, (float)tile->trim, 0.0f, tile->micro_mean / 255.0f },
+			struct bsp_cad_op finish = { { tile->rough, tile->metal, tile->param0, tile->param1 },
+				{ (float)tile->bump_repeat, (float)tile->variant, 0.0f, tile->micro_mean / 255.0f },
 				{ (float)tile->copper, 0.0f, 0.0f, 0.0f } };
 			uint32_t scale = tile->bump_repeat > 1u ? 8u : (tile->width <= 256u ? 4u : 2u);
 
@@ -7597,7 +7638,7 @@ static void surface_synth_bake_unsc_bsp_frame(void)
 				}
 				ndesc = xgpu_vulkan_image_description(src_bump);
 				if (src_bump == src_base || !ndesc || ndesc->type != XGPU_VULKAN_IMAGE_2D ||
-					ndesc->width != tile->width || ndesc->height != tile->height)
+					ndesc->width != tile->width / divisor || ndesc->height != tile->height / divisor)
 					continue;
 			}
 
@@ -7614,20 +7655,20 @@ static void surface_synth_bake_unsc_bsp_frame(void)
 			}
 			fr.bake_w = tile->width * scale;
 			fr.bake_h = tile->height * scale;
-			fr.base_mat = 11u; /* source-guided Forerunner finish */
+			fr.base_mat = cov ? 12u : 11u;
 			fr.ops = &finish;
 			fr.op_count = 1u;
 			if (surface_synth_bake_bsp_cad_profile(&fr, src_base, src_bump, micro, ue))
 			{
-				host_logf(HOST_LOG_INFO, "surface_synth: Forerunner %s %ux%u bump=%u micro=%u slots=%u/%u/%u",
-					tile->name, fr.bake_w, fr.bake_h, tile->bump_repeat, micro ? tile->micro_repeat : 0u,
+				host_logf(HOST_LOG_INFO, "surface_synth: %s %s %ux%u bump=%u micro=%u slots=%u/%u/%u",
+					family, tile->name, fr.bake_w, fr.bake_h, tile->bump_repeat, micro ? tile->micro_repeat : 0u,
 					ue->albedo_slot, ue->norm_slot, ue->orm_slot);
 				synth.unsc_bsp_baked_count++;
 				synth.unsc_bsp_cad_count++;
 			}
 			else
 			{
-				host_logf(HOST_LOG_WARN, "surface_synth: Forerunner bake failed for %s", tile->name);
+				host_logf(HOST_LOG_WARN, "surface_synth: %s bake failed for %s", family, tile->name);
 			}
 			continue;
 		}

@@ -230,6 +230,65 @@ vec3 arch_decode_retail_normal(
     return (b2 > 1.0e-8) ? (bumped * inversesqrt(b2)) : geo_n;
 }
 
+// Stock and locally baked ship panels share the same authored reflection
+// chromaticity. Each path handles its own base tint, metal and roughness.
+void arch_cov_reflection(uint archetype, vec3 n_out, vec3 view_dir, vec3 cov_auth,
+                         vec3 retail_hue, vec3 retail_metal_tint,
+                         out vec3 alloy_f0, out vec3 alloy_f90)
+{
+    // Covenant nanolaminate hulls: smooth satin-glossy metallic response + Bungie's authored
+    // perpendicular/parallel reflection chromaticity (e.g. covenant cor floor lavender-purple
+    // para_tint) + subtle violet-indigo pearlescent Fresnel shift.
+    float ndv = clamp(dot(n_out, view_dir), 0.0, 1.0);
+    float fres = pow(1.0 - ndv, 3.0);
+    float cov_auth_mx = max(cov_auth.r, max(cov_auth.g, cov_auth.b));
+    float cov_auth_mn = min(cov_auth.r, min(cov_auth.g, cov_auth.b));
+    float cov_auth_sat = cov_auth_mx > 0.02 ? (cov_auth_mx - cov_auth_mn) / cov_auth_mx : 0.0;
+    vec3 cov_auth_hue = cov_auth_mx > 0.02 ? (cov_auth / cov_auth_mx) : vec3(1.0);
+    vec3 cov_pearl_hue = mix(vec3(1.04, 0.84, 1.16), cov_auth_hue * 1.12, cov_auth_sat * 0.65);
+    vec3 pearl_target = mix(cov_pearl_hue, retail_hue.rbg * 0.25 + vec3(0.92, 0.78, 1.08), 0.35);
+    vec3 pearl_shift = mix(vec3(1.0), pearl_target, fres * 0.42);
+
+    if (archetype == ARCH_MAT_POLISHED_FLOOR)
+    {
+        // Halo CE's Covenant ship floors (covenant cor floor, covenant plate floor) author a
+        // neutral metallic base map tinted purple by vehicles\banshee\bitmaps\cubemap banshee.
+        // Express that classic look physically via anodized royal-violet conductor F0/F90 and
+        // luminance-neutral anodized base tint so reflections stay crisp while carrying Bungie's
+        // unmistakable Covenant purple sheen across a50 and d20.
+        vec3 cov_violet_f0 = vec3(0.66, 0.26, 0.92);
+        if (cov_auth_sat > 0.12)
+            cov_violet_f0 = mix(cov_violet_f0, cov_auth_hue * 0.88, cov_auth_sat * 0.50);
+        alloy_f0 = clamp(mix(cov_violet_f0, retail_metal_tint * vec3(0.86, 0.44, 1.05), 0.25) * pearl_shift, 0.0, 0.96);
+    }
+    else if (archetype == ARCH_MAT_TRIM_STRIP)
+    {
+        vec3 cov_trim_f0 = mix(vec3(0.62, 0.54, 0.78), cov_auth_hue * 0.84, cov_auth_sat * 0.55);
+        alloy_f0 = clamp(mix(cov_trim_f0, retail_metal_tint * 0.86, 0.50) * pearl_shift, 0.0, 0.95);
+    }
+    else if (archetype == ARCH_MAT_COPPER_ALLOY)
+    {
+        alloy_f0 = mix(vec3(0.84, 0.62, 0.36), retail_metal_tint * vec3(0.92, 0.74, 0.50), 0.48);
+    }
+    else if (archetype == ARCH_MAT_CONCRETE_STONE || archetype == ARCH_MAT_MATTE_STRUCT)
+    {
+        alloy_f0 = clamp(mix(vec3(0.46, 0.44, 0.58), retail_metal_tint * 0.72, 0.60), 0.0, 0.92);
+    }
+    else if (archetype == ARCH_MAT_GRATE_CUTOUT)
+    {
+        alloy_f0 = clamp(mix(vec3(0.50, 0.48, 0.62), retail_metal_tint * 0.78, 0.55) * pearl_shift, 0.0, 0.94);
+    }
+    else // ARCH_MAT_METAL_PANEL
+    {
+        vec3 cov_panel_f0 = mix(vec3(0.52, 0.46, 0.68), cov_auth_hue * 0.78, cov_auth_sat * 0.45);
+        alloy_f0 = clamp(mix(cov_panel_f0, retail_metal_tint * 0.80, 0.55) * pearl_shift, 0.0, 0.95);
+    }
+    vec3 cov_f90_tint = (archetype == ARCH_MAT_POLISHED_FLOOR)
+        ? vec3(0.84, 0.50, 1.00)
+        : (mix(alloy_f0, cov_auth_hue, cov_auth_sat * 0.55) * vec3(1.02, 0.90, 1.10));
+    alloy_f90 = clamp(mix(vec3(0.96), cov_f90_tint, archetype == ARCH_MAT_POLISHED_FLOOR ? 0.65 : 0.35), 0.0, 1.0);
+}
+
 void arch_pbr_eval(
     int quality,
     uint astra_prof,
@@ -797,47 +856,23 @@ void arch_pbr_eval(
     }
     else if (faction == ARCH_FACTION_COVENANT)
     {
-        // Covenant nanolaminate hulls: smooth satin-glossy metallic response + Bungie's authored
-        // perpendicular/parallel reflection chromaticity (e.g. covenant cor floor lavender-purple
-        // para_tint) + subtle violet-indigo pearlescent Fresnel shift.
-        float ndv = clamp(dot(n_out, view_dir), 0.0, 1.0);
-        float fres = pow(1.0 - ndv, 3.0);
-        vec3 cov_auth = max(retail_f0_para, retail_f0_perp);
-        float cov_auth_mx = max(cov_auth.r, max(cov_auth.g, cov_auth.b));
-        float cov_auth_mn = min(cov_auth.r, min(cov_auth.g, cov_auth.b));
-        float cov_auth_sat = cov_auth_mx > 0.02 ? (cov_auth_mx - cov_auth_mn) / cov_auth_mx : 0.0;
-        vec3 cov_auth_hue = cov_auth_mx > 0.02 ? (cov_auth / cov_auth_mx) : vec3(1.0);
-        vec3 cov_pearl_hue = mix(vec3(1.04, 0.84, 1.16), cov_auth_hue * 1.12, cov_auth_sat * 0.65);
-        vec3 pearl_target = mix(cov_pearl_hue, retail_hue.rbg * 0.25 + vec3(0.92, 0.78, 1.08), 0.35);
-        vec3 pearl_shift = mix(vec3(1.0), pearl_target, fres * 0.42);
-
+        arch_cov_reflection(archetype, n_out, view_dir, max(retail_f0_para, retail_f0_perp),
+                            retail_hue, retail_metal_tint, alloy_f0, alloy_f90);
         if (archetype == ARCH_MAT_POLISHED_FLOOR)
         {
             r_lo = 0.14; r_hi = 0.26;
             metal_w = mix(0.68, 0.90, clamp(smask * 0.75 + lut_mask * 0.25, 0.0, 1.0));
-            // Halo CE's Covenant ship floors (covenant cor floor, covenant plate floor) author a
-            // neutral metallic base map tinted purple by vehicles\banshee\bitmaps\cubemap banshee.
-            // Express that classic look physically via anodized royal-violet conductor F0/F90 and
-            // luminance-neutral anodized base tint so reflections stay crisp while carrying Bungie's
-            // unmistakable Covenant purple sheen across a50 and d20.
-            vec3 cov_violet_f0 = vec3(0.66, 0.26, 0.92);
-            if (cov_auth_sat > 0.12)
-                cov_violet_f0 = mix(cov_violet_f0, cov_auth_hue * 0.88, cov_auth_sat * 0.50);
-            alloy_f0 = clamp(mix(cov_violet_f0, retail_metal_tint * vec3(0.86, 0.44, 1.05), 0.25) * pearl_shift, 0.0, 0.96);
             base_col *= vec3(1.14, 0.68, 1.38);
         }
         else if (archetype == ARCH_MAT_TRIM_STRIP)
         {
             r_lo = 0.14; r_hi = 0.28;
             metal_w = mix(0.74, 0.92, smask);
-            vec3 cov_trim_f0 = mix(vec3(0.62, 0.54, 0.78), cov_auth_hue * 0.84, cov_auth_sat * 0.55);
-            alloy_f0 = clamp(mix(cov_trim_f0, retail_metal_tint * 0.86, 0.50) * pearl_shift, 0.0, 0.95);
         }
         else if (archetype == ARCH_MAT_COPPER_ALLOY)
         {
             r_lo = 0.16; r_hi = 0.32;
             metal_w = mix(0.78, 0.94, smask);
-            alloy_f0 = mix(vec3(0.84, 0.62, 0.36), retail_metal_tint * vec3(0.92, 0.74, 0.50), 0.48);
         }
         else if (archetype == ARCH_MAT_CONCRETE_STONE || archetype == ARCH_MAT_MATTE_STRUCT)
         {
@@ -845,25 +880,17 @@ void arch_pbr_eval(
             metal_w = mix(0.10, 0.28, smask * lut_mask);
             diel_f0 = vec3(0.045);
             diel_f90 = vec3(0.84);
-            alloy_f0 = clamp(mix(vec3(0.46, 0.44, 0.58), retail_metal_tint * 0.72, 0.60), 0.0, 0.92);
         }
         else if (archetype == ARCH_MAT_GRATE_CUTOUT)
         {
             r_lo = 0.20; r_hi = 0.38;
             metal_w = mix(0.70, 0.90, smask);
-            alloy_f0 = clamp(mix(vec3(0.50, 0.48, 0.62), retail_metal_tint * 0.78, 0.55) * pearl_shift, 0.0, 0.94);
         }
         else // ARCH_MAT_METAL_PANEL
         {
             r_lo = 0.16; r_hi = 0.34;
             metal_w = mix(0.62, 0.86, clamp(smask * 0.75 + lut_mask * 0.25, 0.0, 1.0));
-            vec3 cov_panel_f0 = mix(vec3(0.52, 0.46, 0.68), cov_auth_hue * 0.78, cov_auth_sat * 0.45);
-            alloy_f0 = clamp(mix(cov_panel_f0, retail_metal_tint * 0.80, 0.55) * pearl_shift, 0.0, 0.95);
         }
-        vec3 cov_f90_tint = (archetype == ARCH_MAT_POLISHED_FLOOR)
-            ? vec3(0.84, 0.50, 1.00)
-            : (mix(alloy_f0, cov_auth_hue, cov_auth_sat * 0.55) * vec3(1.02, 0.90, 1.10));
-        alloy_f90 = clamp(mix(vec3(0.96), cov_f90_tint, archetype == ARCH_MAT_POLISHED_FLOOR ? 0.65 : 0.35), 0.0, 1.0);
     }
     else if (faction == ARCH_FACTION_UNSC)
     {
@@ -1231,6 +1258,7 @@ void arch_hero_bsp_eval(
     vec3 base_tint,
     vec3 fallback_diffuse,
     vec4 spec_tint,
+    vec3 reflection_tint,
     out vec3 out_diffuse,
     out vec3 out_normal,
     out float out_roughness,
@@ -1391,6 +1419,17 @@ void arch_hero_bsp_eval(
     if (spec_tint.a > 0.0)
         alloy_f0 = mix(alloy_f0, clamp(spec_tint.rgb * 0.80, vec3(0.0), vec3(0.96)), clamp(spec_tint.a, 0.0, 1.0));
     vec3 alloy_f90 = mix(vec3(1.0), alloy_f0, 0.25);
+    if (faction == ARCH_FACTION_COVENANT)
+    {
+        uint archetype = astra_prof & 0x1Fu;
+        // The floor tint is already in the new albedo. Recover the neutral
+        // substrate for the conductor calculation to avoid tinting it twice.
+        vec3 substrate = archetype == ARCH_MAT_POLISHED_FLOOR ? base_col / vec3(1.14,.68,1.38) : base_col;
+        float peak = max(substrate.r, max(substrate.g, substrate.b));
+        vec3 hue = peak > .001 ? clamp(substrate / peak, vec3(.25), vec3(1.)) : vec3(1.);
+        vec3 tint = mix(vec3(.65), hue * clamp(.60 + .55 * sqrt(peak), .55, 1.), .72);
+        arch_cov_reflection(archetype, n_out, view_dir, reflection_tint, hue, tint, alloy_f0, alloy_f90);
+    }
 
     vec3 diel_f0 = vec3(0.042);
     vec3 diel_f90 = vec3(0.84);
@@ -1400,7 +1439,9 @@ void arch_hero_bsp_eval(
 
     out_f0        = clamp(mix(diel_f0, alloy_f0, eff_metal) * spec_ao, vec3(0.0), vec3(1.0));
     out_f90       = clamp(mix(diel_f90, alloy_f90, eff_metal) * graz_ao, vec3(0.0), vec3(1.0));
-    out_diffuse   = max(base_col * (1.0 - eff_metal * 0.96) * total_ao, vec3(0.0));
+    // Match the stock nanolaminate's pigmented substrate under the conductor.
+    float attenuation = faction == ARCH_FACTION_COVENANT ? .72 : .96;
+    out_diffuse   = max(base_col * (1.0 - eff_metal * attenuation) * total_ao, vec3(0.0));
     out_roughness = rough;
     out_normal    = n_out;
 }

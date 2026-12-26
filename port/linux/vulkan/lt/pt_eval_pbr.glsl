@@ -1298,8 +1298,16 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
             if (is_hero_synth_albedo)
             {
                 vec3 pom_tint = hot.base_tint;
-                if (ctx.is_primary && (hot.astra_prof >> 5u) == ARCH_FACTION_FORERUNNER)
+                uint family = hot.astra_prof >> 5u;
+                if (ctx.is_primary && family == ARCH_FACTION_FORERUNNER)
                     pom_tint *= arch_micro;
+                // Keep the combined brush, scratch or colored panel detail.
+                // Both samples are already in registers before the POM read.
+                if (ctx.is_primary && family == ARCH_FACTION_COVENANT && (has_detail || has_micro))
+                {
+                    vec3 ratio = (texture_result + .015) / (t0.rgb + .015);
+                    pom_tint *= pow(clamp(ratio,.58,1.48),vec3(2.2));
+                }
                 arch_hero_bsp_eval(
                     arch_quality, hot.astra_prof,
                     (hot.flags & PBR_MAT_ALPHA_TESTED) != 0u,
@@ -1308,7 +1316,7 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
                     base_uv, ctx.dst_dx, ctx.dst_dy, ctx.has_derivs,
                     ctx.world_pos, ctx.eye, ctx.view_dir, ctx.geo_n,
                     ctx.tbn, ctx.dpx, ctx.dpy, ctx.dnx, ctx.dny, max(ctx.cone_width, 1.0e-5),
-                    pom_tint, max(diffuse, vec3(0.0)), spec_tint,
+                    pom_tint, max(diffuse, vec3(0.0)), spec_tint, max(hot.f0_perp, hot.f0_para),
                     arch_diff, arch_n, arch_rough, arch_f0, arch_f90);
             }
             else
@@ -1966,7 +1974,7 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
                     uv0, dux0, duy0, ctx.has_derivs,
                     ctx.world_pos, ctx.eye, ctx.view_dir, ctx.geo_n,
                     ctx.tbn, ctx.dpx, ctx.dpy, ctx.dnx, ctx.dny, max(ctx.cone_width, 1.0e-5),
-                    hot.base_tint, max(diffuse, vec3(0.0)), spec_tint,
+                    hot.base_tint, max(diffuse, vec3(0.0)), spec_tint, max(hot.f0_perp, hot.f0_para),
                     arch_diff, arch_n, arch_rough, arch_f0, arch_f90);
             }
             else
