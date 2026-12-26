@@ -97,13 +97,31 @@ static void host_setup_picker_returned_gametype(void)
 }
 
 /* whether the gametype being set up brings its own map (Glassed's island,
-glassed_island.c), so the MAP row shows it and neither steps nor browses */
-static boolean host_setup_map_kept(void)
+glassed_island.c) */
+static boolean host_setup_map_brought(void)
 {
 	struct game_variant *variant = hosting_cooperative() ? NULL : edit_variant();
 	struct game_variant_options *options = variant ? edit_options() : NULL;
 
 	return variant && options && game_modes_variant_mode(variant, options) == _game_mode_glassed;
+}
+
+/* whether the MAP row neither steps nor browses: the gametype being set up
+brings its map, or the lobby's own still does (these rules are the lobby's
+once applied, and its map is the host's again then) */
+static boolean host_setup_map_kept(void)
+{
+	return host_setup_map_brought() || glassed_island_hosting();
+}
+
+/* the level the MAP row shows ("": none yet): the island if the gametype
+being set up brings it, else the lobby's */
+static char const *host_setup_map_level(void)
+{
+	void *server = global_network_game_server_get();
+	struct network_game const *game = server ? network_game_server_get_game(server) : NULL;
+
+	return host_setup_map_brought() ? GLASSED_ISLAND_LEVEL : game ? game->map.name : "";
 }
 
 static struct menu_scroll host_setup_scroll;
@@ -182,8 +200,10 @@ static void host_setup_rows_build(void)
 		/* (Glassed's map is the one its gametype brings, glassed_island.c: shown,
 		and no other to step to or browse) */
 		host_setup_row_add(HOST_SETUP_ROW_MAP, "MAP", NULL,
-			mode == _game_mode_glassed ?
+			host_setup_map_brought() ?
 			"Glassed is always played on The Silent Cartographer. Another gametype gets your own map back." :
+			host_setup_map_kept() ?
+			"The Silent Cartographer is Glassed's map. You get your own map back once these rules are applied." :
 			"The map to play. Press Enter or A to browse all maps (Stock, Custom, MCC, Co-op), or Left/Right to cycle.",
 			0, 0);
 		if (!hosting_cooperative())
@@ -986,15 +1006,14 @@ static void host_setup_cell(short index, char const *column, int focused, struct
 	{
 	case HOST_SETUP_ROW_MAP:
 	{
-		void *server = global_network_game_server_get();
-		struct network_game const *game = server ? network_game_server_get_game(server) : NULL;
+		char const *level = host_setup_map_level();
 		wchar_t map_wide[ROW_TEXT_LENGTH];
 
-		if (!host_setup_map_kept())
-			cell->opens = MENU_TABLE_OPENS_LIST;
-		if (game && game->map.name[0])
+		/* (one that does not step has no arrows) */
+		cell->opens = host_setup_map_kept() ? MENU_TABLE_OPENS_PLAIN : MENU_TABLE_OPENS_LIST;
+		if (level[0])
 		{
-			lobby_board_map_text(game->map.name, map_wide, NUMBEROF(map_wide));
+			lobby_board_map_text(level, map_wide, NUMBEROF(map_wide));
 			host_map_wide_to_utf8(map_wide, text, sizeof(text), FALSE);
 		}
 		if (!text[0])
@@ -1097,6 +1116,9 @@ static void host_setup_cell(short index, char const *column, int focused, struct
 
 			if (!strcmp(option->spinner, "oce_mode_spinner") && !royale_enabled() && idx >= option->count - 1)
 				idx = 0;
+			/* (Glassed's and Duel's MODE does not step: no arrows) */
+			if (gametype_option_kept_name(option, gametype_option_value(option, variant, options)))
+				cell->opens = MENU_TABLE_OPENS_PLAIN;
 			if (!gametype_option_text_ours(option, gametype_option_value(option, variant, options), text, sizeof(text)))
 				host_setup_option_text(option, idx, text, sizeof(text));
 		}
@@ -1204,12 +1226,11 @@ int pc_menu_host_setup_value(char const *name, char *value, unsigned long size)
 		{
 			if (row->kind == HOST_SETUP_ROW_MAP)
 			{
-				void *server = global_network_game_server_get();
-				struct network_game const *game = server ? network_game_server_get_game(server) : NULL;
+				char const *level = host_setup_map_level();
 
-				if (game && game->map.name[0] && campaign_level_of(game->map.name) == NONE)
+				if (level[0] && campaign_level_of(level) == NONE)
 				{
-					snprintf(value, size, "%d", (int)lobby_map_frame(game->map.name));
+					snprintf(value, size, "%d", (int)lobby_map_frame(level));
 					return 1;
 				}
 			}
@@ -1219,18 +1240,13 @@ int pc_menu_host_setup_value(char const *name, char *value, unsigned long size)
 		{
 			if (row->kind == HOST_SETUP_ROW_MAP)
 			{
-				void *server = global_network_game_server_get();
-				struct network_game const *game = server ? network_game_server_get_game(server) : NULL;
+				char const *map = host_setup_map_level();
+				short level = map[0] ? campaign_level_of(map) : NONE;
 
-				if (game && game->map.name[0])
+				if (level != NONE)
 				{
-					short level = campaign_level_of(game->map.name);
-
-					if (level != NONE)
-					{
-						snprintf(value, size, "%d", (int)level);
-						return 1;
-					}
+					snprintf(value, size, "%d", (int)level);
+					return 1;
 				}
 			}
 			return 0;

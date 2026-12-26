@@ -25,7 +25,7 @@ TABLE = "port/linux/game/menu_table.h"
 MAP_GUARD = "\tcase HOST_SETUP_ROW_MAP:\n\t\tif (host_setup_map_kept())\n\t\t\treturn FALSE;\n"
 
 CASES = ["glassed-mode", "duel-mode", "glassed-rows", "glassed-vehicles", "glassed-covenant", "glassed-marines", "map-and-limits",
-         "team-play", "team-tab", "duel-rounds", "offered",
+         "map-before-apply", "team-play", "team-tab", "duel-rounds", "offered",
          "select"]
 
 # a fault in the code, and the case that must catch it
@@ -50,10 +50,10 @@ NEGATIVE_CONTROLS = {
                            "\t\tif (mode != _game_mode_glassed)\n\t\t\thost_setup_row_add(HOST_SETUP_ROW_MAP, "),
                    "map-and-limits"),
     # ... its help upstream's, of a map to browse
-    "map-help-lost": (SETUP, ('mode == _game_mode_glassed ?\n\t\t\t"Glassed is always', 'FALSE ?\n\t\t\t"Glassed is always'),
+    "map-help-lost": (SETUP, ('host_setup_map_brought() ?\n\t\t\t"Glassed is always', 'FALSE ?\n\t\t\t"Glassed is always'),
                       "map-and-limits"),
     # ... every gametype's help the island's
-    "map-help-for-all": (SETUP, ('mode == _game_mode_glassed ?\n\t\t\t"Glassed is always',
+    "map-help-for-all": (SETUP, ('host_setup_map_brought() ?\n\t\t\t"Glassed is always',
                                  'TRUE ?\n\t\t\t"Glassed is always'), "map-and-limits"),
     # the island not known as a map kept
     "map-not-kept": (SETUP, ("return variant && options && game_modes_variant_mode(variant, options) == "
@@ -70,7 +70,25 @@ NEGATIVE_CONTROLS = {
     # ... for A alone
     "map-list-opens": (SETUP, (MAP_GUARD, MAP_GUARD.replace("kept()", "kept() && !activate")), "map-and-limits"),
     # Glassed's map marked as a list to open
-    "map-marked-as-list": (SETUP, ("\t\tif (!host_setup_map_kept())\n", ""), "map-and-limits"),
+    "map-marked-as-list": (SETUP, ("host_setup_map_kept() ? MENU_TABLE_OPENS_PLAIN : MENU_TABLE_OPENS_LIST",
+                                   "MENU_TABLE_OPENS_LIST"), "map-and-limits"),
+    # ... or drawn with the arrows of a row that steps
+    "map-arrows": (SETUP, ("host_setup_map_kept() ? MENU_TABLE_OPENS_PLAIN :", "host_setup_map_kept() ? MENU_TABLE_OPENS_NONE :"),
+                   "map-and-limits"),
+    # ... SPECIAL MODE's too
+    "mode-arrows": (SETUP, ("options)))\n\t\t\t\tcell->opens = MENU_TABLE_OPENS_PLAIN;\n", "options)))\n\t\t\t\t;\n"),
+                    "glassed-mode"),
+    # ... every mode's without its arrows
+    "no-mode-arrows": (SETUP, ("\t\t\tif (gametype_option_kept_name(option, gametype_option_value(option, variant, options)))\n"
+                               "\t\t\t\tcell->opens", "\t\t\tcell->opens"), "offered"),
+    # the MAP row free as soon as the copy is not Glassed, the island still shown
+    "map-freed-early": (SETUP, ("return host_setup_map_brought() || glassed_island_hosting();",
+                                "return host_setup_map_brought();"), "map-before-apply"),
+    # ... the lobby's own map shown, locked, for a copy that is
+    "map-shown-late": (SETUP, ("return host_setup_map_brought() ? GLASSED_ISLAND_LEVEL : game", "return game"),
+                       "map-before-apply"),
+    # ... what gives the host's map back not said
+    "map-back-unsaid": (SETUP, ('host_setup_map_kept() ?\n\t\t\t"The Silent', 'FALSE ?\n\t\t\t"The Silent'), "map-before-apply"),
     # another gametype's step choosing the map it has
     "map-step-stays": (SETUP, ("ui_widget_port_multiplayer_map_choose(next)", "ui_widget_port_multiplayer_map_choose(cur)"),
                        "map-and-limits"),
@@ -218,7 +236,7 @@ def generated(fault=None):
         "gametype_option_kept_name", "gametype_free_for_all_only", "gametype_glassed_squads_text",
         "gametype_option_text_ours", "gametype_options_save"))
     screens = "\n\n".join([function(setup, name) for name in (
-        "host_setup_map_kept", "host_setup_tab_available", "host_setup_row_add", "host_setup_coop_mode_any",
+        "host_setup_map_brought", "host_setup_map_kept", "host_setup_map_level", "host_setup_tab_available", "host_setup_row_add", "host_setup_coop_mode_any",
         "host_setup_rows_build",
         "host_setup_option_text", "host_setup_is_heading", "host_setup_cell", "host_setup_step_row")] +
         [function(select, "pc_menu_host_gt_value")])
@@ -246,3 +264,14 @@ def test_negative_control(control):
     status, output = run(build("gametype_editor_keep_host", generated(control)), case)
     assert status == CHECK_FAILED, \
         f"gametype_editor_keep_host with a fault ({control}) passed '{case}': the test cannot see it"
+
+
+def panel_faults(code):
+    """the panel's picture and mission are the map the row shows, not the lobby's"""
+    return code.count("host_setup_map_level()") != 2 or "game->map.name" in code
+
+
+def test_panel_shows_the_rows_map():
+    code = function(source(SETUP), "pc_menu_host_setup_value")
+    assert not panel_faults(code)
+    assert panel_faults(mutated(code, "char const *map = host_setup_map_level();", "char const *map = game->map.name;"))

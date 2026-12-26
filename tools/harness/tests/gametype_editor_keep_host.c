@@ -231,6 +231,9 @@ struct network_game
 };
 
 static struct network_game hosted_game;
+/* (glassed_island.c's: the lobby's game is Glassed) */
+static boolean hosted_glassed;
+#define glassed_island_hosting() (hosted_glassed)
 static struct { boolean picker; boolean picker_from_lobby; } host_map;
 static char const *const multiplayer_maps[] =
 {
@@ -377,8 +380,18 @@ static char const *meta(void)
 	return value;
 }
 
-/* a kept mode's row on the rules tab: shown by name; left, right and A
-leave it */
+/* what a row's place is marked as opening */
+static short opens_of(short index)
+{
+	struct menu_table_cell cell;
+
+	memset(&cell, 0, sizeof(cell));
+	host_setup_cell(index, "value", FALSE, &cell);
+	return cell.opens;
+}
+
+/* a kept mode's row on the rules tab: shown by name, with no arrows; left,
+right and A leave it */
 static void check_kept(short mode, char const *name)
 {
 	short pass;
@@ -393,6 +406,7 @@ static void check_kept(short mode, char const *name)
 		CHECK(row != NONE, "no SPECIAL MODE row");
 		CHECK(!strcmp(value_of(row), name), "%s shown as %s (game.royale %s)", name, value_of(row),
 			royale_on ? "on" : "off");
+		CHECK(opens_of(row) == MENU_TABLE_OPENS_PLAIN, "%s's SPECIAL MODE drawn with arrows", name);
 		step_row(row, -1, FALSE);
 		CHECK(test_options.mode == mode, "left set %s's mode to %d", name, test_options.mode);
 		step_row(row, 1, FALSE);
@@ -421,16 +435,6 @@ static short server_map_row(char const *level)
 	row = row_labelled("MAP");
 	CHECK(row != NONE && host_setup.rows[row].kind == HOST_SETUP_ROW_MAP, "no MAP row on the server tab");
 	return row;
-}
-
-/* what the MAP row's place is marked as opening */
-static short opens_of(short index)
-{
-	struct menu_table_cell cell;
-
-	memset(&cell, 0, sizeof(cell));
-	host_setup_cell(index, "value", FALSE, &cell);
-	return cell.opens;
 }
 
 /* a gametype's MAP row with the map its host's to choose: left and right step
@@ -594,12 +598,14 @@ int main(int argc, char **argv)
 
 		royale_on = FALSE;
 		gametype(_game_mode_glassed, 0);
+		hosted_glassed = TRUE;
 		map = server_map_row(GLASSED_ISLAND_LEVEL);
 		CHECK(map == 0 && row_labelled("GAMETYPE") == 1, "Glassed's MAP row at %d", map);
 		CHECK(!strcmp(host_setup.rows[map].help, "Glassed is always played on The Silent Cartographer. Another gametype "
 			"gets your own map back."), "Glassed's MAP row says: %s", host_setup.rows[map].help);
 		CHECK(!strcmp(value_of(map), "The Silent Cartographer"), "the map shown as %s", value_of(map));
-		CHECK(opens_of(map) == MENU_TABLE_OPENS_NONE, "Glassed's MAP row marked as a list");
+		/* (MENU_TABLE_OPENS_NONE has arrows) */
+		CHECK(opens_of(map) == MENU_TABLE_OPENS_PLAIN, "Glassed's MAP row marked as a list, or drawn with arrows");
 		before = test_options;
 		sounds = 0;
 		CHECK(!step_row(map, 1, FALSE) && !step_row(map, -1, FALSE) && map_chosen == NONE, "the MAP row stepped (to %d)",
@@ -607,6 +613,7 @@ int main(int argc, char **argv)
 		CHECK(!step_row(map, 1, TRUE) && !screens_opened && !host_map.picker && !host_setup.returning_from_picker,
 			"A on the MAP row opened %s", screen_opened);
 		CHECK(!sounds && !memcmp(&before, &test_options, sizeof(before)), "the MAP row changed an option");
+		hosted_glassed = FALSE;
 		gametype(_game_mode_glassed, 0);
 		CHECK(row_labelled("MAP") == NONE, "a second MAP row on Glassed's rules tab");
 		CHECK(row_labelled("KILLS TO WIN") == NONE && row_labelled("ROUNDS TO WIN") == NONE &&
@@ -651,6 +658,41 @@ int main(int argc, char **argv)
 		CHECK(step_row(map, 1, TRUE) && !strcmp(screen_opened, HOST_SETUP_MAP_SCREEN), "A on co-op's MAP row opened %s",
 			screen_opened);
 		cooperative = FALSE;
+		return 0;
+	}
+	/* the MAP row before the rules are applied, the lobby's game and the copy
+	set up not both Glassed: a map that will not be the lobby's is not shown as
+	the host's to step, nor the host's as the island's */
+	CASE("map-before-apply")
+	{
+		static struct { boolean lobby, copy; } const both[] = { { TRUE, TRUE }, { TRUE, FALSE }, { FALSE, TRUE } };
+		short way, index, map;
+
+		for (index = 0; index < NUMBEROF(both); index++)
+		{
+			/* (no longer Glassed by another engine, then by teams) */
+			for (way = 0; way < 2; way++)
+			{
+				gametype(_game_mode_glassed, 0);
+				if (!both[index].copy && way == 0)
+					test_variant.game_engine_index = game_engine_ctf;
+				else if (!both[index].copy)
+					test_variant.universal_variant.teams = TRUE;
+				hosted_glassed = both[index].lobby;
+				map = server_map_row(both[index].lobby ? GLASSED_ISLAND_LEVEL : multiplayer_maps[1]);
+				CHECK(!strcmp(value_of(map), "The Silent Cartographer"), "row %d's map shown as %s", index, value_of(map));
+				CHECK(opens_of(map) == MENU_TABLE_OPENS_PLAIN, "row %d's MAP row drawn to step", index);
+				CHECK(!step_row(map, 1, FALSE) && !step_row(map, -1, FALSE) && map_chosen == NONE, "row %d stepped to %d",
+					index, map_chosen);
+				CHECK(!step_row(map, 1, TRUE) && !screens_opened, "row %d opened %s", index, screen_opened);
+				CHECK(strstr(host_setup.rows[map].help, both[index].copy ? "Another gametype gets your own map back" :
+					"once these rules are applied"), "row %d says: %s", index, host_setup.rows[map].help);
+			}
+		}
+		/* (neither: the host's own) */
+		hosted_glassed = FALSE;
+		gametype(_game_mode_none, 0);
+		check_map_free("Slayer");
 		return 0;
 	}
 	/* TEAM PLAY: no row on a Glassed or Duel gametype, which is Slayer on
@@ -783,6 +825,7 @@ int main(int argc, char **argv)
 		gametype(_game_mode_swat, 0);
 		row = row_labelled("SPECIAL MODE");
 		CHECK(!strcmp(value_of(row), "SWAT"), "SWAT shown as %s", value_of(row));
+		CHECK(opens_of(row) == MENU_TABLE_OPENS_NONE, "SWAT's SPECIAL MODE without its arrows");
 		step_row(row, 1, FALSE);
 		CHECK(test_options.mode == _game_mode_infection, "right from SWAT gave %d", test_options.mode);
 		/* (Royale's own, hidden with game.royale off, as upstream has it) */
