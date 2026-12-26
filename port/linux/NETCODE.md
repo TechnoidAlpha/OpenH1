@@ -2171,11 +2171,14 @@ or equipment another player's ping is on claims it ("I'm taking it"): the
 ping is drawn once, in the claimer's color, with "Claimed by <name>". Pings are played
 in co-op and in games with teams (split screen's too, but never one player's
 alone on a computer), never in a game without teams but a Glassed game,
-where the host sends a player's ping on to the machines of that player's
-squad alone, and only while both the pinger and the squadmate are in the
-fight (in the Pelican, falling, alive or down): never to a gulag fighter,
-a spectator, a player out or a late joiner in a leaver's slot. It takes
-none from a player not in the fight (`glassed_screen.c`). They are nothing of the simulation's: each machine
+where a player's squad alone sees it, and only while both the pinger and the
+squadmate are in the fight (in the Pelican, falling, alive or down): never a
+gulag fighter, a spectator, a player out or a late joiner in a leaver's slot.
+The host sends it once, as it is made, so also to the machine of a squadmate
+who is watching or in the gulag, and may be back in the fight while it is up:
+their machine shows it from then. It sends none to a player out for good, and
+takes none from a player not in the fight (`glassed_screen.c`). They are
+nothing of the simulation's: each machine
 keeps them by its own clock, so a recorded game replays the same without
 them.
 
@@ -2198,7 +2201,8 @@ decides:
   the point). It decides whether the ping takes the player's last away, and
   sends the ping or its clearing (`_distributed_message_marker_down`, 140,
   reliably) to each OpenH1 client machine with a player who sees it (the
-  pinger's team; everyone in co-op), as it shows it itself.
+  pinger's team; everyone in co-op; in a Glassed game the pinger's squad, a
+  squadmate watching or in the gulag too), as it shows it itself.
   A ping of an item another player's ping or claim the pinger sees is on
   goes down as a claim (kind 4, `_marker_kind_claim`, the same message and
   size, `network_markers_decided_kind`): each machine draws the claimed ping

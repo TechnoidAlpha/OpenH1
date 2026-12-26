@@ -281,6 +281,14 @@ boolean glassed_screen_ping_seen(boolean same_player, short pinger_squad, short 
 	short viewer_state);
 /* the game's: the viewer sees the pinger's pings (player indices) */
 boolean glassed_screen_ping_sees(long pinger_player_index, long viewer_player_index);
+/* whose machine is to have a pinger's pings (pure): another of the same
+squad's, in the fight or out of it with a way back (watching: a call at a
+beacon; in the gulag: a win), who may be in it again while a ping is up. Not
+who sees it: glassed_screen_ping_seen says that, each frame */
+boolean glassed_screen_ping_kept(short pinger_squad, short viewer_squad, short viewer_state);
+/* the game's: the viewer's machine is to have the pinger's pings (player
+indices) */
+boolean glassed_screen_ping_sent(long pinger_player_index, long viewer_player_index);
 /* (a ping's object) the unit is a player of the viewer's squad, so not an
 enemy to them */
 boolean glassed_screen_ping_squadmate(long viewer_player_index, long unit_index);

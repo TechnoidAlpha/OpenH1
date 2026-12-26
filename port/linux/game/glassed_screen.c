@@ -41,7 +41,10 @@ Glassed game's are played, each seen by the pinger's squad alone, while
 both are in the fight (in the Pelican, falling, alive or down):
 glassed_screen_ping_seen; never one in the gulag, watching, out or not in
 the game, nor a late joiner in a leaver's slot (that squad's, out). One
-not in the fight may not ping: glassed_screen_ping_refused.
+not in the fight may not ping: glassed_screen_ping_refused. The host sends a
+ping once, as it is made, so to the machines of the squad's players watching
+or in the gulag too, who may be back in the fight while it is up:
+glassed_screen_ping_kept.
 
 Presentation only: everything read here is state every machine has, never
 changed here. Off in every other game. The rules are plain functions of
@@ -474,10 +477,20 @@ boolean glassed_screen_ping_seen(
 	if (pinger_squad == NONE || viewer_squad == NONE || pinger_squad != viewer_squad)
 		return FALSE;
 	/* (both in the fight: a player out, a spectator, a gulag fighter or one
-	who joined late in a leaver's slot is neither sent nor shown them) */
+	who joined late in a leaver's slot is not shown them) */
 	if (!glassed_screen_in_fight(pinger_state))
 		return FALSE;
 	return glassed_screen_in_fight(viewer_state);
+}
+
+boolean glassed_screen_ping_kept(
+	short pinger_squad,
+	short viewer_squad,
+	short viewer_state)
+{
+	/* (one out for good, or late in a leaver's slot, never comes back) */
+	return pinger_squad != NONE && pinger_squad == viewer_squad &&
+		(glassed_screen_squad_shown(viewer_state) || viewer_state == ROYALE_PLAYER_GULAG);
 }
 
 /* ---------- the game's */
@@ -758,6 +771,16 @@ boolean glassed_screen_ping_sees(
 	return glassed_screen_ping_seen(glassed_screen_slot(pinger_player_index) == glassed_screen_slot(viewer_player_index),
 		royale_squad_of(pinger_player_index), (short)royale_player_state(pinger_player_index),
 		royale_squad_of(viewer_player_index), (short)royale_player_state(viewer_player_index));
+}
+
+boolean glassed_screen_ping_sent(
+	long pinger_player_index,
+	long viewer_player_index)
+{
+	if (!glassed_screen_on() || pinger_player_index == NONE || viewer_player_index == NONE)
+		return FALSE;
+	return glassed_screen_ping_kept(royale_squad_of(pinger_player_index), royale_squad_of(viewer_player_index),
+		(short)royale_player_state(viewer_player_index));
 }
 
 boolean glassed_screen_ping_squadmate(

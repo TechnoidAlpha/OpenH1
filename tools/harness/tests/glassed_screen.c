@@ -20,6 +20,8 @@ Royale's). test_glassed_screen.py takes the code (generated.inc).
 #define PIN(x, lo, hi) ((x) < (lo) ? (lo) : (x) > (hi) ? (hi) : (x))
 #define NUMBEROF(array) ((long)(sizeof(array) / sizeof((array)[0])))
 #define _pi 3.14159265358979323846f
+#define csmemset memset
+typedef unsigned short word;
 #define SHORT_BITS 16
 #define DATUM_INDEX_NEW(absolute_index, salt) ((absolute_index) | ((salt) << SHORT_BITS))
 
@@ -110,7 +112,67 @@ static long player_index_from_unit_index(long unit_index)
 }
 static boolean game_team_is_enemy(short team, short other) { return team != other; }
 
+/* the machines (network_distributed.c's): machine N has the player of slot N,
+machine 0 the host's own (never sent to), machine 7 an OpenCE build; what the
+host sent each, by its kind */
+enum { MAXIMUM_MARKER_MACHINES = 8, _distributed_message_marker_down = 140 };
+struct distributed_message_header { word size; byte type; byte count; long game_time; unsigned long checkpoint_epoch; };
+struct data_iterator { struct data_array *data; short absolute_index; long datum_index; };
+static short fake_sent[MAXIMUM_MARKER_MACHINES];
+static byte fake_sent_kind[MAXIMUM_MARKER_MACHINES];
+static void data_iterator_new(struct data_iterator *iterator, struct data_array *data)
+{
+	iterator->data = data;
+	iterator->absolute_index = 0;
+	iterator->datum_index = NONE;
+}
+static void *data_iterator_next(struct data_iterator *iterator)
+{
+	short index = iterator->absolute_index++;
+	struct datum_header *header = (struct datum_header *)(iterator->data->data + index * iterator->data->size);
+
+	if (index >= iterator->data->maximum_count)
+		return NULL;
+	iterator->datum_index = DATUM_INDEX_NEW(index, header->identifier);
+	return header;
+}
+static short distributed_client_machines(long *machine_indices, short maximum)
+{
+	short index;
+
+	for (index = 1; index < MAXIMUM_MARKER_MACHINES; index++)
+		machine_indices[index - 1] = index;
+	return MAXIMUM_MARKER_MACHINES - 1;
+}
+static boolean network_standard_machine_is_openh1(long machine_index) { return machine_index != 7; }
+static boolean distributed_machine_has_player(long machine_index, short player_index) { return machine_index == player_index; }
+static void distributed_send_to_machine_reliably(long machine_index, void *message, byte type, short count, word size);
+
 #include "generated.inc"
+
+static void distributed_send_to_machine_reliably(long machine_index, void *message, byte type, short count, word size)
+{
+	CHECK(type == _distributed_message_marker_down && count == 1 && size == sizeof(struct marker_wire),
+		"another message than a ping's sent (%d)", type);
+	fake_sent[machine_index]++;
+	fake_sent_kind[machine_index] = ((struct marker_wire *)message)->marker.kind;
+}
+
+/* the host sends a ping of a slot's player (NONE: its settings, no player's);
+how many machines but the pinger's own were sent it */
+static short fake_send(short slot, byte kind)
+{
+	struct marker_message body;
+	short index, others = 0;
+
+	memset(fake_sent, 0, sizeof(fake_sent));
+	memset(&body, 0, sizeof(body));
+	body.kind = kind;
+	markers_host_send(&body, slot == NONE ? NULL : (struct player_datum *)(player_data->data + slot * player_data->size));
+	for (index = 0; index < MAXIMUM_MARKER_MACHINES; index++)
+		others += index != slot ? fake_sent[index] : 0;
+	return others;
+}
 
 #define TICKS 30
 /* a pod's fall (royale_loot.h's ROYALE_LOOT_POD_FALL_SECONDS, 6) */
@@ -1058,8 +1120,9 @@ int main(int argc, char **argv)
 	CASE("pings-late")
 	{
 		/* a player who joined late in a leaver's slot (its squad kept, its
-		state ELIMINATED): never sent nor shown that squad's pings; a mate
-		in the fight is, in each of its states. Squads of two: 2 and 3 */
+		state ELIMINATED): never shown that squad's pings (nor sent them:
+		pings-sent); a mate in the fight is, in each of its states. Squads
+		of two: 2 and 3 */
 		static struct { short state; boolean sees; char const *name; } const states[] =
 		{
 			{ ROYALE_PLAYER_ELIMINATED, FALSE, "a late joiner in a leaver's slot (out)" },
@@ -1090,6 +1153,75 @@ int main(int argc, char **argv)
 		fake_state[2] = ROYALE_PLAYER_ELIMINATED;
 		player_datum(2)->team_index = 3;
 		CHECK(markers_sees(player_datum(3), player_datum(2)), "a team game's pings changed by Glassed's rule");
+		return 0;
+	}
+	CASE("pings-sent")
+	{
+		/* whose machines the host sends a ping to (markers_host_send): a
+		squad-mate's in the fight, and one's who may come back to it while the
+		ping is up (watching, for a call at a beacon; in the gulag, for a
+		win); never one's out for good, nor another squad's. Squads of two: 2
+		and 3, 4 and 5 */
+		static struct { short state; boolean sent; char const *name; } const states[] =
+		{
+			{ ROYALE_PLAYER_IN_PELICAN, TRUE, "riding in" }, { ROYALE_PLAYER_FALLING, TRUE, "falling" },
+			{ ROYALE_PLAYER_ALIVE, TRUE, "alive" }, { ROYALE_PLAYER_DOWNED, TRUE, "downed" },
+			{ ROYALE_PLAYER_SPECTATING, TRUE, "watching" }, { ROYALE_PLAYER_GULAG, TRUE, "in the gulag" },
+			{ ROYALE_PLAYER_ELIMINATED, FALSE, "out (a late joiner in a leaver's slot)" },
+			{ ROYALE_PLAYER_NONE, FALSE, "not in the game" }
+		};
+		short index;
+		short others;
+
+		for (index = 0; index < (short)NUMBEROF(states); index++)
+		{
+			fake_game(TRUE, TRUE, FALSE);
+			fake_state[3] = states[index].state;
+			others = fake_send(2, _marker_kind_point);
+			CHECK(fake_sent[3] == states[index].sent, "a ping %s a mate %s", states[index].sent ? "not sent to" : "sent to",
+				states[index].name);
+			CHECK(others == states[index].sent, "a ping sent to %d machines, the mate %s", others, states[index].name);
+			CHECK(fake_sent[2] == 1, "the pinger not sent their own");
+		}
+		/* called back while it is up: hidden as they watch, shown as they
+		ride in, their machine having it */
+		fake_game(TRUE, TRUE, FALSE);
+		fake_state[3] = ROYALE_PLAYER_SPECTATING;
+		fake_send(2, _marker_kind_point);
+		CHECK(fake_sent[3] == 1 && !markers_sees(player_datum(2), player_datum(3)), "a mate watching shown the ping");
+		fake_state[3] = ROYALE_PLAYER_IN_PELICAN;
+		CHECK(markers_sees(player_datum(2), player_datum(3)), "a mate called back not shown the ping");
+		/* its taking away and a claim go the same way */
+		fake_state[3] = ROYALE_PLAYER_SPECTATING;
+		fake_send(2, _marker_kind_clear);
+		CHECK(fake_sent[3] == 1 && fake_sent_kind[3] == _marker_kind_clear, "a ping taken away left with a mate watching");
+		fake_send(2, _marker_kind_claim);
+		CHECK(fake_sent[3] == 1 && fake_sent_kind[3] == _marker_kind_claim, "a claim not sent to a mate watching");
+		/* a mate who quit: none */
+		player_datum(3)->quit_out_of_game = TRUE;
+		CHECK(!fake_send(2, _marker_kind_point), "a ping sent to a mate who quit");
+		/* the host's settings: every OpenH1 machine, and no other */
+		fake_game(TRUE, TRUE, FALSE);
+		CHECK(fake_send(NONE, _marker_kind_config) == 6 && !fake_sent[7], "the settings not sent to the six OpenH1 machines");
+		/* a mate on an OpenCE build: none */
+		CHECK(!fake_send(6, _marker_kind_point), "a ping sent to an OpenCE machine");
+		/* Royale, and a game without teams: nobody else, as before */
+		fake_game(FALSE, TRUE, FALSE);
+		fake_state[3] = ROYALE_PLAYER_SPECTATING;
+		CHECK(!fake_send(2, _marker_kind_point), "a ping sent to a Royale squad-mate");
+		fake_game(FALSE, FALSE, FALSE);
+		CHECK(!fake_send(2, _marker_kind_point), "a ping sent in a game without teams");
+		/* a game with teams: the team's alone, whatever the states */
+		fake_game(FALSE, FALSE, TRUE);
+		player_datum(5)->team_index = 2;
+		fake_state[5] = ROYALE_PLAYER_ELIMINATED;
+		CHECK(fake_send(2, _marker_kind_point) == 1 && fake_sent[5] == 1, "a team game's pings not sent by team");
+		fake_game(TRUE, TRUE, TRUE);
+		CHECK(!fake_send(2, _marker_kind_point), "a team game's ping sent by Glassed's squads");
+		/* co-op: everyone */
+		fake_game(FALSE, FALSE, FALSE);
+		fake_engine = FALSE;
+		CHECK(fake_send(2, _marker_kind_point) == 5, "co-op's pings not sent to everyone");
 		return 0;
 	}
 	fprintf(stderr, "no case %s\n", case_name);

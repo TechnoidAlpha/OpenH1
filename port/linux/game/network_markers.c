@@ -60,9 +60,12 @@ further than MARKER_HOST_RANGE from the player, an object that is there and
 of the kinds above (else the point). The host decides whether it clears the
 player's last, and sends it (or the clearing) on to every OpenH1 machine
 with a player who sees it (_distributed_message_marker_down, reliably),
-which shows it as the host sent it. The host's network.pings (on by default:
-Server Setup's PINGS) goes to its clients with it each MARKER_CONFIG_MILLISECONDS
-and as it changes; a client without it (a host before pings) sends none.
+which shows it as the host sent it; in a Glassed game to a squad-mate's out
+of the fight too, who may come back to it while the ping is up and whose
+machine shows none of it until then (markers_sent_to). The host's
+network.pings (on by default: Server Setup's PINGS) goes to its clients with
+it each MARKER_CONFIG_MILLISECONDS and as it changes; a client without it (a
+host before pings) sends none.
 Each machine plays the UI's cursor sound as a ping its players see comes.
 
 Mutes, as the text chat's and the voice's: a player this machine muted (the
@@ -1024,8 +1027,20 @@ static void markers_refused(
 	platform_log("pings: a ping of player %d refused: %s", player_index, why);
 }
 
-/* (the host) a message to every OpenH1 client machine with a player who
-sees the pinger's pings (all of them: every OpenH1 client machine) */
+/* (the host) whether the viewer's machine is sent the pinger's pings: those
+the viewer sees; port: in a Glassed game (no teams) a squad-mate's out of the
+fight too, who may come back to it while a ping is up (a ping is sent once,
+as it is made: their machine keeps it, and shows it once they see it) */
+static boolean markers_sent_to(
+	struct player_datum const *pinger,
+	struct player_datum const *viewer)
+{
+	return markers_sees(pinger, viewer) || (!game_engine_has_teams() &&
+		glassed_screen_ping_sent(markers_player_index(pinger), markers_player_index(viewer)));
+}
+
+/* (the host) a message to every OpenH1 client machine with a player who is
+sent the pinger's pings (no pinger: every OpenH1 client machine) */
 static void markers_host_send(
 	struct marker_message const *body,
 	struct player_datum const *pinger)
@@ -1055,7 +1070,7 @@ static void markers_host_send(
 				sees = !player->quit_out_of_game &&
 					distributed_machine_has_player(machine_indices[index],
 						(short)DATUM_INDEX_TO_ABSOLUTE_INDEX(iterator.datum_index)) &&
-					markers_sees(pinger, player);
+					markers_sent_to(pinger, player);
 			}
 		}
 		if (sees)
