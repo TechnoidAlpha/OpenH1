@@ -292,6 +292,13 @@ ULONG WINAPI D3DResource_Release(D3DResource *resource)
 				}
 			}
 		}
+		/* An async render stream may still hold draws referencing this
+		resource header or its contiguous backing pages (e.g. mcc_menu_preview
+		evicting a 4-slot mission preview texture while the render thread is
+		still decoding the prior frame). Drain the stream before unmapping
+		backing memory or freeing the resource struct. */
+		if (xgpu_backend_stream_open())
+			xgpu_backend_consume();
 		/* (an index buffer's Data is the virtual address: the same block) */
 		if (fields[1])
 			platform_contiguous_free(PLATFORM_PHYSICAL_TO_VIRTUAL(fields[1]));

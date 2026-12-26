@@ -39,9 +39,18 @@ int mcc_script_threads_prepare(void)
     byte *storage=mcc_checkpoint_script_storage((void *)image,used,capacity,MCC_SCRIPT_THREAD_STORAGE);
     if (mcc_threads.storage || !storage || !hs_thread_data ||
         hs_thread_data->size!=sizeof(struct hs_thread_datum) ||
-        hs_thread_data->maximum_count!=MCC_SCRIPT_THREAD_COUNT) return 0;
+        hs_thread_data->maximum_count!=MCC_SCRIPT_THREAD_COUNT) {
+        error(_error_silent,
+            "mcc scripts: prepare failed (storage=%p used=%lu capacity=%lu free=%lu need_threads=%lu active=%p hs=%p)",
+            (void *)storage, used, capacity, capacity>=used ? capacity-used : 0ul,
+            (unsigned long)MCC_SCRIPT_THREAD_STORAGE, (void *)mcc_threads.storage, (void *)hs_thread_data);
+        return 0;
+    }
     mcc_threads.original=malloc(MCC_SCRIPT_THREAD_STORAGE);
-    if (!mcc_threads.original) return 0;
+    if (!mcc_threads.original) {
+        error(_error_silent, "mcc scripts: malloc(%lu) failed", (unsigned long)MCC_SCRIPT_THREAD_STORAGE);
+        return 0;
+    }
     memcpy(mcc_threads.original,storage,MCC_SCRIPT_THREAD_STORAGE);
     memset(storage,0,MCC_SCRIPT_THREAD_STORAGE);
     mcc_threads.storage=storage;
