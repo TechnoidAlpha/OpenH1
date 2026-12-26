@@ -2,9 +2,8 @@
 XGPU_VULKAN_FSR.H
 
 display.temporal_aa "fsr" in the Vulkan backend (docs/temporal-aa.md): AMD
-FidelityFX Super Resolution 3.1's upscaler (port/third_party/fidelityfx-fsr3),
-its compute passes dispatched here (xgpu_vulkan_fsr.c), its host side ported
-to C from the SDK's ffx_fsr3upscaler.cpp. Render thread alone, as the core.
+FidelityFX Super Resolution 4 (xgpu_vulkan_fsr4.c), wrapped here for the
+command stream and device lifecycle. Render thread alone, as the core.
 */
 
 #ifndef XGPU_VULKAN_FSR_H
@@ -39,15 +38,19 @@ struct xgpu_vulkan_fsr_frame
 	float sharpness;
 };
 
-/* the passes' pipelines made (as a map is prepared with it on), for an SDR
-and an HDR colour both */
+/* map preparation hook (FSR 4 contexts are created on demand per size) */
 void xgpu_vulkan_fsr_prepare(void);
-/* the window's colour before its transparent draws (particles, effects,
-glass, water, lens flares), over its rectangle: the reactive mask is where
-they changed it (the SDK's ffxFsr3UpscalerContextGenerateReactiveMask) */
+/* opaque colour hook before transparent draws (no-op for FSR 4, whose neural
+network detects reactive surfaces natively) */
 void xgpu_vulkan_fsr_opaque(int window, struct xgpu_vulkan_image *color, const int32_t rectangle[4]);
-/* the window's view upscaled into its destination; 0 if it could not be
-(nothing written) */
+/* optional per-frame dynamic-lighting reactivity mask hook from ReBLUR
+(wired into FSR 4's dispatch.reactive on the matching frame & window rect) */
+void xgpu_vulkan_fsr_lighting_reactive(struct xgpu_vulkan_image *mask, const int32_t rectangle[4]);
+/* consume this frame's pending ReBLUR lighting reactive mask if it matches
+source rectangle and target dimensions; NULL if none or stale */
+struct xgpu_vulkan_image *xgpu_vulkan_fsr_take_reactive(const int32_t source[4], uint32_t width, uint32_t height);
+/* the window's view upscaled into its destination by AMD FSR 4; 0 if it could
+not be (linearly blitted into destination as a graceful fallback) */
 int xgpu_vulkan_fsr_upscale(int window, const struct xgpu_vulkan_fsr_frame *frame);
 
 #endif

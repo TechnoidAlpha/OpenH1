@@ -1,18 +1,32 @@
 // LT2_VOLUMETRIC_BLASTS.COMP
 //
-// Procedural 3D Raymarched Volumetric Explosions, Fireballs, Plasma Bursts,
-// Fuel Rods, Wraith Mortars & Needler Supercombines.
+// SOTA Procedural 3D Raymarched Pyroclastic Volumetric Explosions:
+// Fireballs, Scorpion Tank Shells, Rockets, Frag Grenades, Vehicle Detonations,
+// Covenant Plasma Bursts, Fuel Rods, Wraith Mortars & Needler Supercombines.
 //
 // Dispatched right after lt2_weather_precip.comp and BEFORE lt2_pt_bloom_down.comp
-// at native output resolution in linear HDR (gamma-2.2 encoded target at
-// LT2_IMAGE_OWN_EFFECTS + 1) so incandescent fireball cores feed naturally into
-// the 5-mip optical HDR bloom pyramid.
+// (either half-res into LT2_BLAST_HALF followed by lt2_volumetric_blasts_upsample.comp,
+// or direct native resolution into LT2_BLAST_TARGET) in linear HDR so incandescent
+// blackbody fireball cores feed naturally into the 5-mip optical HDR bloom pyramid.
 //
-// Zero rayQueryEXT usage (100% RADV & NVIDIA compatible): uses exact scene depth
-// from LT2_IMAGE_FULL_INPUTS and live dynamic combat lights from lt2_lights_at().
+// Key physical & volumetric modeling:
+//   - Multi-scale Worley-Perlin cauliflower billow & curl-warped turbulent erosion
+//     (LUT-accelerated via 64^3 Nubis Perlin-Worley/Worley-Billow/Detail 3D atlas
+//      LT2_IMAGE_SKY_CLOUD_NOISE when bound, with crisp ridged/billow 3D fallback).
+//   - Toroidal buoyant convection roll (upward core surge + outward flank curl).
+//   - Physically-based Planckian blackbody thermal radiation (~4800K white-gold flash
+//     -> ~2800K fierce orange plasma -> ~1400K crimson embers inside smoke crevices
+//     -> opaque dark carbon soot plumes), plus distinct Covenant plasma palettes.
+//   - True volumetric self-shadowing: directional shadow march toward the blast's own
+//     incandescent core + 2-tap sun shadow march with dual-lobe Henyey-Greenstein
+//     phase, Wrenninge/Nubis multi-scattering & powder effect, and zero-cost
+//     directional density-derivative micro-relief on every billowing lobe.
+//   - Spatiotemporal Ulichney Void-and-Cluster blue-noise jitter (zero diagonal IGN
+//     hatching), adaptive step count + empty-space skipping, soft geometry contact.
+//   - Zero rayQueryEXT usage (100% NVIDIA & RADV compatible).
 //
 // Input buffer bound at LT2_BUFFER_FRAME (slot 0, 528 bytes):
-//   words[0..3]               uvec4(blast_count, 0, 0, 0)
+//   words[0..3]               uvec4(blast_count, flags, half_w, half_h)
 //   words[4 + i*8 .. +7]      struct xgpu_world_rt_blast (32 bytes, std430):
 //                               pos.xyz, age, radius, duration, kind, seed
 #version 460
@@ -24,6 +38,7 @@
 layout(local_size_x = 8, local_size_y = 8) in;
 
 #define LT2_BLAST_TARGET   (LT2_IMAGE_OWN_EFFECTS + 1)
+#define LT2_BLAST_HALF     (LT2_IMAGE_OWN_VOLUME + 4)
 #define LT2_BLASTS_MAX     16u
 
 #define BLAST_KIND_FIRE     0u
@@ -32,10 +47,32 @@ layout(local_size_x = 8, local_size_y = 8) in;
 #define BLAST_KIND_WRAITH   3u
 #define BLAST_KIND_NEEDLER  4u
 #define BLAST_KIND_VEHICLE  5u
+#define BLAST_KIND_FRAG     6u
 
-shared uint  s_tile_blasts[LT2_BLASTS_MAX];
-shared float s_tile_dists[LT2_BLASTS_MAX];
-shared uint  s_tile_count;
+struct TileBlastPrecomp
+{
+    vec4 center_rfire;   // xyz = center, w = r_fire
+    vec4 age_u_ext_invr; // x = age, y = u, z = ext_world, w = inv_r_fire
+    vec4 smoke_emit;     // rgb = smoke_albedo, w = emit_gain
+    vec4 core_en;        // rgb = core_color, w = core_energy
+    vec4 params0;        // x = boil_amp, y = uvw_scale, z = proc_freq, w = shadow_ext
+    vec4 params1;        // x = flash, y = fire_cool, z = life_env, w = z_scale
+    vec4 params2;        // x = cap_k, y = soft_depth_w, z = uintBitsToFloat(kind), w = has_sun ? 1.0 : 0.0
+    vec4 seed_v;         // xyz = seed_off, w = 0.0
+    vec4 sun_dir_v;      // xyz = sun_dir
+    vec4 sun_col_v;      // rgb = sun_col
+    vec4 sky_top_v;      // rgb = sky_top
+    vec4 sky_bot_v;      // rgb = sky_bot
+    vec4 dyn_lit_v;      // rgb = dyn_lit
+};
+
+shared uint             s_tile_blasts[LT2_BLASTS_MAX];
+shared float            s_tile_dists[LT2_BLASTS_MAX];
+shared uint             s_tile_count;
+shared uint             s_tile_max_t_u;
+shared vec4             s_tile_dir_tan; // xyz = tile_dir, w = tan_tile
+shared float            s_tile_sec;
+shared TileBlastPrecomp s_tb[LT2_BLASTS_MAX];
 
 struct BlastRecord
 {
@@ -56,14 +93,37 @@ BlastRecord blast_load(uint idx)
         uintBitsToFloat(lt2_buffers[LT2_BUFFER_FRAME].words[base + 1u]),
         uintBitsToFloat(lt2_buffers[LT2_BUFFER_FRAME].words[base + 2u]));
     b.age      = uintBitsToFloat(lt2_buffers[LT2_BUFFER_FRAME].words[base + 3u]);
-    b.radius   = uintBitsToFloat(lt2_buffers[LT2_BUFFER_FRAME].words[base + 4u]);
+    b.radius   = clamp(uintBitsToFloat(lt2_buffers[LT2_BUFFER_FRAME].words[base + 4u]), 0.0, 4.5);
     b.duration = uintBitsToFloat(lt2_buffers[LT2_BUFFER_FRAME].words[base + 5u]);
     b.kind     = lt2_buffers[LT2_BUFFER_FRAME].words[base + 6u];
     b.seed     = lt2_buffers[LT2_BUFFER_FRAME].words[base + 7u];
     return b;
 }
 
-// Fast smooth 3D value noise + rotated 3-octave FBM (zero axis-aligned grid artifacts)
+// -----------------------------------------------------------------------------
+// 3D Pyroclastic Noise: Hardware-Filtered 64^3 Nubis Atlas + Crisp Fallback
+// -----------------------------------------------------------------------------
+
+// Fast 2-tap trilinear lookup into the prebaked 64^3 Nubis 4-channel slice atlas:
+//   R = 4-oct Perlin-Worley base, G = macro FBM, B = 3-oct Worley billow, A = fine tufts.
+vec4 blast_atlas_3d(vec3 uvw)
+{
+    vec3 w = fract(uvw);
+    float zf = w.z * 64.0;
+    float z0 = floor(zf);
+    float z1 = mod(z0 + 1.0, 64.0);
+    float fz = zf - z0;
+
+    vec2 tile_uv = (w.xy * 62.0 + 1.0) * (1.0 / 64.0);
+    vec2 t0 = vec2(mod(z0, 8.0), floor(z0 * 0.125));
+    vec2 t1 = vec2(mod(z1, 8.0), floor(z1 * 0.125));
+
+    vec4 s0 = textureLod(sampler2D(lt2_float[LT2_IMAGE_SKY_CLOUD_NOISE], lt2_linear), (t0 + tile_uv) * 0.125, 0.0);
+    vec4 s1 = textureLod(sampler2D(lt2_float[LT2_IMAGE_SKY_CLOUD_NOISE], lt2_linear), (t1 + tile_uv) * 0.125, 0.0);
+    return mix(s0, s1, fz);
+}
+
+// Procedural 3D value noise fallback (used on indoor maps when sky cloud atlas is unbound)
 float blast_hash31(vec3 p)
 {
     p = fract(p * vec3(0.1031, 0.1030, 0.0973));
@@ -93,25 +153,78 @@ float blast_noise3(vec3 p)
     return mix(mix(nx00, nx10, u.y), mix(nx01, nx11, u.y), u.z);
 }
 
-float blast_fbm3(vec3 p)
+// Billow-ridged procedural 3D turbulence (convex puffy domes, sharp V-shaped crevices)
+float blast_billow_proc(vec3 p)
 {
-    const mat3 rot = mat3(
-         0.00,  0.80,  0.60,
-        -0.80,  0.36, -0.48,
-        -0.60, -0.48,  0.64);
-    float v = 0.0;
-    float a = 0.54;
-    v += a * blast_noise3(p);
-    p = rot * p * 2.04 + vec3(13.7, 7.3, 5.1);
-    a *= 0.50;
-    v += a * blast_noise3(p);
-    p = rot * p * 2.07 + vec3(4.9, 11.2, 17.6);
-    a *= 0.46;
-    v += a * blast_noise3(p);
-    return v;
+    float n = blast_noise3(p);
+    float b = 1.0 - abs(2.0 * n - 1.0);
+    return b * b;
+}
+
+const mat3 BLAST_ROT = mat3(
+     0.00,  0.80,  0.60,
+    -0.80,  0.36, -0.48,
+    -0.60, -0.48,  0.64);
+
+// Compute toroidal buoyant convection offset in blast-local space.
+vec3 blast_convection(vec3 rel, float age, float u)
+{
+    float r_xy = length(rel.xy);
+    vec2 rad_xy = r_xy > 1.0e-4 ? (rel.xy / r_xy) : vec2(0.0);
+    float roll = age * (1.15 + 0.55 * (1.0 - u));
+    // Core rises rapidly (+Z); outer flanks curl outward & slightly downward like a vortex ring.
+    return vec3(
+        -rad_xy * (0.36 * roll * smoothstep(0.12, 0.95, r_xy)),
+        -roll * (1.10 - 0.52 * smoothstep(0.35, 1.08, r_xy)));
+}
+
+// Contrast-normalize prebaked Nubis 64^3 atlas channels to full [0..1] pyroclastic range
+// (in lt2_sky_atmo_cloud_noise.comp: R Perlin-Worley spans ~[0.44..0.86], B/A Worley ~[0.24..0.80]).
+float blast_norm_pw(float v)     { return clamp((v - 0.44) * (1.0 / 0.42), 0.0, 1.0); }
+float blast_norm_worley(float v) { return clamp((v - 0.24) * (1.0 / 0.56), 0.0, 1.0); }
+
+// Fast 1-tap coarse density evaluation for directional shadow marches (sun & internal core).
+float blast_density_coarse(vec3 rel_s, float z_scale, float cap_k, float u, float age,
+    float boil_amp, float uvw_scale, float proc_freq, vec3 seed_off, bool has_atlas)
+{
+    vec3 r = rel_s;
+    r.z *= z_scale;
+    float cap_shape = 1.0 + cap_k * clamp(-r.z, -0.65, 0.85);
+    r.xy *= cap_shape;
+    float rn = length(r);
+    if (rn > 1.32)
+        return 0.0;
+
+    vec3 conv = blast_convection(r, age, u);
+    float macro_lobe;
+    if (has_atlas)
+    {
+        vec4 n0 = blast_atlas_3d((r + conv * 0.42) * uvw_scale + seed_off);
+        macro_lobe = blast_norm_worley(n0.b) * 0.62 + blast_norm_pw(n0.r) * 0.38;
+    }
+    else
+    {
+        vec3 p = (r + conv * 0.42) * proc_freq + seed_off * 17.0;
+        float b0 = blast_billow_proc(p);
+        float b1 = blast_billow_proc(BLAST_ROT * p * 2.12 + vec3(7.3, 4.1, 11.9));
+        macro_lobe = b0 * 0.65 + b1 * 0.35;
+    }
+
+    float r_sculpt = rn - (macro_lobe - 0.45) * (boil_amp * 0.80);
+    float base_shape = 1.0 - smoothstep(0.56, 1.04, r_sculpt);
+    return base_shape * (0.55 + 0.85 * macro_lobe);
+}
+
+// Dual-lobe Henyey-Greenstein phase helper (normalized around isotropic = 1.0 scale)
+float blast_hg(float cos_theta, float g)
+{
+    float g2 = g * g;
+    float denom = max(1.0 + g2 - 2.0 * g * cos_theta, 0.05);
+    return (1.0 - g2) / (denom * sqrt(denom));
 }
 
 // Compute buoyant rise and fireball radius for a blast at normalized age u.
+// MUST stay identical to blasts_screen_rect() in xgpu_vulkan_lt2_visibility.c.
 void blast_geometry(BlastRecord b, float u, out float rise_z, out float r_fire)
 {
     float rise_rate = 0.78;
@@ -141,163 +254,209 @@ void blast_geometry(BlastRecord b, float u, out float rise_z, out float r_fire)
         rise_rate = 0.22;
         expand_hi = 1.05;
     }
+    else if (b.kind == BLAST_KIND_FRAG)
+    {
+        rise_rate = 0.62;
+        expand_hi = 1.30;
+    }
 
-    rise_z = b.radius * rise_rate * pow(max(u, 0.0), 0.82);
-    r_fire = b.radius * mix(0.28, expand_hi, pow(max(u, 0.0), 0.34));
+    float u_safe = max(u, 1.0e-5);
+    rise_z = u > 0.0 ? b.radius * rise_rate * pow(u_safe, 0.82) : 0.0;
+    r_fire = b.radius * mix(0.28, expand_hi, u > 0.0 ? pow(u_safe, 0.34) : 0.0);
 }
 
-// Kind-specific physical emission palette (linear HDR) for normalized temperature temp in [0..1.8].
+// Physically-based Planckian blackbody linear sRGB chromaticity & intensity for
+// temperature in Kelvin [950K .. 5200K]:
+//   ~1100K deep crimson embers -> ~1800K fiery red-orange -> ~2800K fierce molten orange-gold
+//   -> ~3800K incandescent yellow-gold -> ~4800K blinding white-gold detonation flash.
+vec3 blast_blackbody(float kelvin)
+{
+    float t = clamp((kelvin - 950.0) / (5000.0 - 950.0), 0.0, 1.0);
+    // Physical CIE-1931 -> linear Rec.709 blackbody chromaticity curve
+    float k_r = 1.0;
+    float k_g = clamp(0.018 + 0.94 * pow(max(t, 1.0e-5), 1.65), 0.0, 1.0);
+    float k_b = clamp(0.92 * pow(max((kelvin - 1750.0) / (5000.0 - 1750.0), 0.0), 2.35), 0.0, 1.0);
+    vec3 chroma = vec3(k_r, k_g, k_b);
+    // Nonlinear Stefan-Boltzmann-inspired thermal power ramp (zero below ~1050K soot threshold)
+    float power = smoothstep(980.0, 1380.0, kelvin) * (0.14 + 2.35 * pow(max(t, 1.0e-5), 2.15));
+    return chroma * power;
+}
+
+// Kind-specific physical emission (linear HDR) for normalized thermal/plasma field temp in [0..1.65].
 vec3 blast_emission_color(uint kind, float temp)
 {
-    float t = clamp(temp, 0.0, 1.6);
+    float t = clamp(temp, 0.0, 1.65);
+    if (kind == BLAST_KIND_FIRE || kind == BLAST_KIND_VEHICLE || kind == BLAST_KIND_FRAG)
+    {
+        // Map normalized thermal field [0..1.65] -> physical temperature [900K .. 5400K]
+        float k_max = (kind == BLAST_KIND_VEHICLE) ? 4750.0 :
+            (kind == BLAST_KIND_FRAG) ? 5400.0 : 5100.0;
+        float kelvin = mix(880.0, k_max, clamp(t / 1.55, 0.0, 1.0));
+        return blast_blackbody(kelvin);
+    }
+
+    float power = smoothstep(0.08, 0.30, t) * (0.22 + 2.10 * pow(max(t / 1.50, 1.0e-5), 1.95));
     if (kind == BLAST_KIND_PLASMA)
     {
-        // Covenant plasma: deep indigo -> cobalt-violet -> electric cyan-blue -> white-cyan core
-        vec3 c0 = vec3(0.14, 0.04, 0.45);
-        vec3 c1 = vec3(0.28, 0.16, 0.98);
-        vec3 c2 = vec3(0.14, 0.72, 1.00);
+        // Covenant plasma: deep indigo -> electric cobalt-violet -> searing cyan -> white-cyan core
+        vec3 c0 = vec3(0.14, 0.04, 0.52);
+        vec3 c1 = vec3(0.24, 0.22, 1.00);
+        vec3 c2 = vec3(0.12, 0.78, 1.00);
         vec3 c3 = vec3(0.92, 0.98, 1.00);
-        vec3 col = mix(c0, c1, smoothstep(0.10, 0.42, t));
-        col = mix(col, c2, smoothstep(0.40, 0.82, t));
-        col = mix(col, c3, smoothstep(0.80, 1.35, t));
-        return col * smoothstep(0.06, 0.26, t);
+        vec3 col = mix(c0, c1, smoothstep(0.12, 0.44, t));
+        col = mix(col, c2, smoothstep(0.42, 0.86, t));
+        col = mix(col, c3, smoothstep(0.84, 1.38, t));
+        return col * power;
     }
     if (kind == BLAST_KIND_FUEL_ROD)
     {
-        // Fuel rod: jade edge -> lime-teal -> radioactive emerald-green -> blinding white-lime core
-        vec3 c0 = vec3(0.02, 0.24, 0.14);
-        vec3 c1 = vec3(0.04, 0.74, 0.42);
-        vec3 c2 = vec3(0.22, 1.00, 0.24);
-        vec3 c3 = vec3(0.94, 1.00, 0.84);
-        vec3 col = mix(c0, c1, smoothstep(0.10, 0.42, t));
-        col = mix(col, c2, smoothstep(0.40, 0.82, t));
-        col = mix(col, c3, smoothstep(0.80, 1.35, t));
-        return col * smoothstep(0.06, 0.26, t);
+        // Fuel rod: jade -> radioactive emerald-green -> searing chartreuse -> white-lime core
+        vec3 c0 = vec3(0.02, 0.28, 0.14);
+        vec3 c1 = vec3(0.04, 0.82, 0.36);
+        vec3 c2 = vec3(0.32, 1.00, 0.18);
+        vec3 c3 = vec3(0.95, 1.00, 0.86);
+        vec3 col = mix(c0, c1, smoothstep(0.12, 0.44, t));
+        col = mix(col, c2, smoothstep(0.42, 0.86, t));
+        col = mix(col, c3, smoothstep(0.84, 1.38, t));
+        return col * power;
     }
     if (kind == BLAST_KIND_WRAITH)
     {
-        // Wraith mortar: deep violet -> electric indigo-cyan plasma -> ice-white core
-        vec3 c0 = vec3(0.22, 0.05, 0.56);
-        vec3 c1 = vec3(0.36, 0.14, 1.00);
-        vec3 c2 = vec3(0.18, 0.58, 1.00);
-        vec3 c3 = vec3(0.92, 0.96, 1.00);
-        vec3 col = mix(c0, c1, smoothstep(0.10, 0.40, t));
-        col = mix(col, c2, smoothstep(0.38, 0.82, t));
-        col = mix(col, c3, smoothstep(0.80, 1.32, t));
-        return col * smoothstep(0.06, 0.24, t);
+        // Wraith mortar: deep cosmic violet -> electric indigo-blue -> ice-white plasma core
+        vec3 c0 = vec3(0.24, 0.05, 0.62);
+        vec3 c1 = vec3(0.38, 0.16, 1.00);
+        vec3 c2 = vec3(0.20, 0.64, 1.00);
+        vec3 c3 = vec3(0.92, 0.97, 1.00);
+        vec3 col = mix(c0, c1, smoothstep(0.10, 0.42, t));
+        col = mix(col, c2, smoothstep(0.40, 0.84, t));
+        col = mix(col, c3, smoothstep(0.82, 1.35, t));
+        return col * power;
     }
-    if (kind == BLAST_KIND_NEEDLER)
-    {
-        // Needler supercombine: crystalline violet -> vivid magenta-pink -> hot white-pink core
-        vec3 c0 = vec3(0.32, 0.04, 0.48);
-        vec3 c1 = vec3(0.72, 0.06, 0.88);
-        vec3 c2 = vec3(1.00, 0.18, 0.68);
-        vec3 c3 = vec3(1.00, 0.90, 0.97);
-        vec3 col = mix(c0, c1, smoothstep(0.08, 0.38, t));
-        col = mix(col, c2, smoothstep(0.36, 0.78, t));
-        col = mix(col, c3, smoothstep(0.78, 1.30, t));
-        return col * smoothstep(0.05, 0.22, t);
-    }
-    if (kind == BLAST_KIND_VEHICLE)
-    {
-        // Vehicle destruction: brooding cherry ember -> deep gasoline orange -> scorching white-amber
-        vec3 c0 = vec3(0.42, 0.04, 0.005);
-        vec3 c1 = vec3(0.96, 0.22, 0.025);
-        vec3 c2 = vec3(1.00, 0.56, 0.10);
-        vec3 c3 = vec3(1.00, 0.94, 0.76);
-        vec3 col = mix(c0, c1, smoothstep(0.14, 0.46, t));
-        col = mix(col, c2, smoothstep(0.44, 0.86, t));
-        col = mix(col, c3, smoothstep(0.84, 1.38, t));
-        return col * smoothstep(0.10, 0.30, t);
-    }
-    // BLAST_KIND_FIRE (frag grenade, rocket, tank shell, default HE): physical blackbody ramp
-    vec3 c0 = vec3(0.38, 0.04, 0.005);
-    vec3 c1 = vec3(0.94, 0.20, 0.022);
-    vec3 c2 = vec3(1.00, 0.58, 0.12);
-    vec3 c3 = vec3(1.00, 0.96, 0.84);
-    vec3 col = mix(c0, c1, smoothstep(0.12, 0.44, t));
-    col = mix(col, c2, smoothstep(0.42, 0.84, t));
-    col = mix(col, c3, smoothstep(0.82, 1.35, t));
-    return col * smoothstep(0.08, 0.28, t);
+    // BLAST_KIND_NEEDLER: crystalline violet -> vivid magenta-pink -> hot white-pink core
+    vec3 c0 = vec3(0.36, 0.04, 0.56);
+    vec3 c1 = vec3(0.80, 0.06, 0.92);
+    vec3 c2 = vec3(1.00, 0.22, 0.72);
+    vec3 c3 = vec3(1.00, 0.92, 0.98);
+    vec3 col = mix(c0, c1, smoothstep(0.10, 0.40, t));
+    col = mix(col, c2, smoothstep(0.38, 0.80, t));
+    col = mix(col, c3, smoothstep(0.78, 1.32, t));
+    return col * power;
 }
 
 void blast_material_props(uint kind,
     out vec3 smoke_albedo, out vec3 core_color,
     out float emit_gain, out float extinction_scale, out float cool_exp,
-    out float boil_amp, out float freq)
+    out float boil_amp, out float uvw_scale, out float proc_freq)
 {
     if (kind == BLAST_KIND_PLASMA)
     {
-        smoke_albedo     = vec3(0.05, 0.09, 0.20);
-        core_color       = vec3(0.18, 0.68, 1.00);
-        emit_gain        = 2.6;
-        extinction_scale = 2.40;
-        cool_exp         = 0.85;
-        boil_amp         = 0.68;
-        freq             = 2.75;
+        smoke_albedo     = vec3(0.12, 0.20, 0.38);
+        core_color       = vec3(0.16, 0.72, 1.00);
+        emit_gain        = 5.2;
+        extinction_scale = 2.65;
+        cool_exp         = 0.82;
+        boil_amp         = 0.52;
+        uvw_scale        = 0.28;
+        proc_freq        = 3.40;
     }
     else if (kind == BLAST_KIND_FUEL_ROD)
     {
-        smoke_albedo     = vec3(0.03, 0.10, 0.06);
-        core_color       = vec3(0.20, 1.00, 0.28);
-        emit_gain        = 2.5;
-        extinction_scale = 2.60;
-        cool_exp         = 0.90;
-        boil_amp         = 0.68;
-        freq             = 2.60;
+        smoke_albedo     = vec3(0.08, 0.22, 0.13);
+        core_color       = vec3(0.22, 1.00, 0.24);
+        emit_gain        = 5.0;
+        extinction_scale = 3.10;
+        cool_exp         = 0.88;
+        boil_amp         = 0.54;
+        uvw_scale        = 0.26;
+        proc_freq        = 3.20;
     }
     else if (kind == BLAST_KIND_WRAITH)
     {
-        smoke_albedo     = vec3(0.04, 0.05, 0.14);
-        core_color       = vec3(0.32, 0.52, 1.00);
-        emit_gain        = 2.8;
-        extinction_scale = 2.75;
-        cool_exp         = 0.88;
-        boil_amp         = 0.72;
-        freq             = 2.40;
+        smoke_albedo     = vec3(0.13, 0.11, 0.28);
+        core_color       = vec3(0.32, 0.56, 1.00);
+        emit_gain        = 5.6;
+        extinction_scale = 3.35;
+        cool_exp         = 0.86;
+        boil_amp         = 0.56;
+        uvw_scale        = 0.24;
+        proc_freq        = 3.00;
     }
     else if (kind == BLAST_KIND_NEEDLER)
     {
-        smoke_albedo     = vec3(0.10, 0.03, 0.14);
-        core_color       = vec3(1.00, 0.20, 0.72);
-        emit_gain        = 3.0;
-        extinction_scale = 2.10;
-        cool_exp         = 0.78;
-        boil_amp         = 0.74;
-        freq             = 3.20;
+        smoke_albedo     = vec3(0.24, 0.10, 0.28);
+        core_color       = vec3(1.00, 0.20, 0.74);
+        emit_gain        = 6.0;
+        extinction_scale = 2.40;
+        cool_exp         = 0.75;
+        boil_amp         = 0.58;
+        uvw_scale        = 0.32;
+        proc_freq        = 3.85;
     }
     else if (kind == BLAST_KIND_VEHICLE)
     {
-        smoke_albedo     = vec3(0.025, 0.022, 0.020);
-        core_color       = vec3(1.00, 0.38, 0.05);
-        emit_gain        = 2.4;
-        extinction_scale = 3.60;
-        cool_exp         = 1.15;
-        boil_amp         = 0.74;
-        freq             = 2.35;
+        // Oily dark hydrocarbon smoke + roaring fuel detonation
+        smoke_albedo     = vec3(0.13, 0.12, 0.11);
+        core_color       = vec3(1.00, 0.36, 0.04);
+        emit_gain        = 5.2;
+        extinction_scale = 4.60;
+        cool_exp         = 1.12;
+        boil_amp         = 0.58;
+        uvw_scale        = 0.23;
+        proc_freq        = 2.95;
+    }
+    else if (kind == BLAST_KIND_FRAG)
+    {
+        // Authentic OG Halo 1 HE frag grenade: sharp white-yellow concussive flash at detonation
+        // followed immediately by a punchy, billowing dusty grey-tan dirt/smoke/debris plume
+        // with brief hot ember/spark accents (never a lingering orange hydrocarbon fireball).
+        smoke_albedo     = vec3(0.42, 0.39, 0.34);
+        core_color       = vec3(1.00, 0.82, 0.42);
+        emit_gain        = 4.2;
+        extinction_scale = 3.45;
+        cool_exp         = 6.20;
+        boil_amp         = 0.60;
+        uvw_scale        = 0.27;
+        proc_freq        = 3.45;
     }
     else
     {
-        // BLAST_KIND_FIRE
-        smoke_albedo     = vec3(0.035, 0.030, 0.026);
-        core_color       = vec3(1.00, 0.42, 0.06);
-        emit_gain        = 2.4;
-        extinction_scale = 3.20;
-        cool_exp         = 1.10;
-        boil_amp         = 0.72;
-        freq             = 2.55;
+        // BLAST_KIND_FIRE (Scorpion tank shell, rocket, default HE):
+        // Crisp warm-charcoal dust/soot plumes catching sunlight + blazing blackbody fire.
+        smoke_albedo     = vec3(0.22, 0.20, 0.18);
+        core_color       = vec3(1.00, 0.40, 0.05);
+        emit_gain        = 5.4;
+        extinction_scale = 4.20;
+        cool_exp         = 1.06;
+        boil_amp         = 0.56;
+        uvw_scale        = 0.24;
+        proc_freq        = 3.15;
     }
 }
 
-// Cached per-blast external scene lighting (sun + ambient sky + up to 4 dynamic lights at center).
-vec3 blast_scene_light(vec3 center)
+// Cached per-blast external scene lighting: primary sun (dir + radiance), ambient sky,
+// and up to 4 dynamic combat lights at blast center.
+void blast_scene_lighting(vec3 center,
+    out vec3 sun_dir, out vec3 sun_col, out vec3 sky_top, out vec3 sky_bot, out vec3 dyn_lit)
 {
-    vec3 lit = vec3(0.12, 0.14, 0.18);
+    sun_dir = vec3(0.32, 0.24, 0.916);
+    sun_col = vec3(0.0);
     if (lt2_sun_count() > 0)
     {
         Lt2Light sun = lt2_sun(0);
-        lit += max(sun.colour.rgb, vec3(0.0)) * 0.28;
+        vec3 sd = sun.axis.xyz;
+        float sl = length(sd);
+        if (sl > 1.0e-4)
+            sun_dir = sd / sl;
+        sun_col = max(sun.colour.rgb, vec3(0.0));
+        if (any(isnan(sun_col)) || any(isinf(sun_col)))
+            sun_col = vec3(0.0);
     }
+
+    // Hemisphere ambient sky/ground fill scaled realistically by sun presence
+    float sun_luma = dot(sun_col, vec3(0.2126, 0.7152, 0.0722));
+    float outdoor = clamp(sun_luma * 0.45, 0.0, 1.0);
+    sky_top = mix(vec3(0.14, 0.16, 0.20), vec3(0.36, 0.46, 0.62) + sun_col * 0.08, outdoor);
+    sky_bot = mix(vec3(0.06, 0.06, 0.07), vec3(0.18, 0.14, 0.10) + sun_col * 0.05, outdoor);
 
     vec3 dyn = vec3(0.0);
     uvec2 lr = lt2_lights_at(center);
@@ -334,29 +493,86 @@ vec3 blast_scene_light(vec3 center)
         dyn += max(l.colour.rgb, vec3(0.0)) * (win * cone * gain / max(d2, 0.50));
     }
 
-    vec3 total = lit + min(dyn * 0.45, vec3(6.0));
-    return any(isnan(total)) || any(isinf(total)) ? vec3(0.15) : total;
+    dyn_lit = min(dyn * 0.45, vec3(6.0));
+    if (any(isnan(dyn_lit)) || any(isinf(dyn_lit)))
+        dyn_lit = vec3(0.0);
 }
 
 void main()
 {
     ivec2 group_origin = own.dispatch_rect.xy + ivec2(gl_WorkGroupID.xy) * 8;
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy) + own.dispatch_rect.xy;
     uint tid = gl_LocalInvocationIndex;
 
-    // =========================================================================
-    // STAGE 0: Fast Workgroup Frustum Tile-Culling (~20 instructions for empty tiles)
-    // =========================================================================
-    if (tid == 0u)
-        s_tile_count = 0u;
-    barrier();
-
     uint blast_count = min(lt2_buffers[LT2_BUFFER_FRAME].words[0], LT2_BLASTS_MAX);
+    bool half_res = (lt2_buffers[LT2_BUFFER_FRAME].words[1] & 2u) != 0u;
+    bool in_bounds = pixel.x < own.dispatch_rect.z && pixel.y < own.dispatch_rect.w;
     if (blast_count == 0u)
+    {
+        if (half_res && in_bounds)
+            imageStore(lt2_float_out[LT2_BLAST_HALF], pixel, vec4(0.0, 0.0, 0.0, 1.0));
         return;
+    }
 
-    vec2 vp_size = vec2(max(own.corners.zw - own.corners.xy, ivec2(1)));
+    vec2 vp_size = half_res
+        ? vec2(max(lt2_buffers[LT2_BUFFER_FRAME].words[2], 1u), max(lt2_buffers[LT2_BUFFER_FRAME].words[3], 1u))
+        : vec2(max(own.corners.zw - own.corners.xy, ivec2(1)));
+    ivec2 vp_origin = half_res ? ivec2(0) : own.corners.xy;
     vec3 cam_pos = pass.camera[0].xyz;
 
+    // =========================================================================
+    // STAGE 0A: Per-Pixel Scene Depth + Tile Max-Depth & Frustum Cone Setup
+    // =========================================================================
+    vec2 uv = (vec2(pixel - vp_origin) + 0.5) / vp_size;
+    float t_surf = 0.0;
+    if (in_bounds)
+    {
+        ivec2 in_min = own.inputs_rect.xy;
+        ivec2 in_max = max(own.inputs_rect.zw - 1, in_min);
+        vec2 in_size = vec2(max(own.inputs_rect.zw - own.inputs_rect.xy, ivec2(1)));
+        ivec2 in_px = clamp(ivec2(vec2(in_min) + uv * in_size), in_min, in_max);
+        uvec4 words = lt2_fetch_uint(LT2_IMAGE_FULL_INPUTS, in_px);
+        bool has_surface = words.z != 0u;
+        bool is_fp = has_surface && lt2_first_person(words.w);
+        t_surf = has_surface ? (is_fp ? 0.28 : uintBitsToFloat(words.z)) : 1.0e6;
+        if (isnan(t_surf) || isinf(t_surf) || !(t_surf > 0.0))
+            t_surf = 1.0e6;
+        t_surf = min(t_surf, 1.0e6);
+    }
+
+    if (tid == 0u)
+    {
+        s_tile_count = 0u;
+        s_tile_max_t_u = 0u;
+
+        // Compute conservative 8x8 tile frustum cone ONCE per workgroup (+1px apron margin).
+        vec2 uv00 = (vec2(group_origin - vp_origin) - 1.0) / vp_size;
+        vec2 uv10 = (vec2(group_origin - vp_origin) + vec2(9.0, -1.0)) / vp_size;
+        vec2 uv01 = (vec2(group_origin - vp_origin) + vec2(-1.0, 9.0)) / vp_size;
+        vec2 uv11 = (vec2(group_origin - vp_origin) + vec2(9.0, 9.0)) / vp_size;
+
+        vec3 r00 = normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, uv00 * 2.0 - 1.0, 1.0));
+        vec3 r10 = normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, uv10 * 2.0 - 1.0, 1.0));
+        vec3 r01 = normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, uv01 * 2.0 - 1.0, 1.0));
+        vec3 r11 = normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, uv11 * 2.0 - 1.0, 1.0));
+
+        vec3 tile_dir = normalize(r00 + r10 + r01 + r11);
+        float cos_tile = max(min(min(dot(tile_dir, r00), dot(tile_dir, r10)),
+                                 min(dot(tile_dir, r01), dot(tile_dir, r11))), 0.05);
+        float tan_tile = sqrt(max(1.0 - cos_tile * cos_tile, 0.0)) / cos_tile + 0.015;
+        s_tile_dir_tan = vec4(tile_dir, tan_tile);
+        s_tile_sec = 1.0 / cos_tile;
+    }
+    barrier();
+
+    // Positive IEEE-754 floats preserve order under unsigned atomicMax -> exact tile max-depth.
+    if (in_bounds)
+        atomicMax(s_tile_max_t_u, floatBitsToUint(t_surf));
+    barrier();
+
+    // =========================================================================
+    // STAGE 0B: Workgroup Frustum + Max-Depth Occlusion Tile Culling
+    // =========================================================================
     if (tid < blast_count)
     {
         BlastRecord b = blast_load(tid);
@@ -370,30 +586,19 @@ void main()
             float r_plume = r_fire * 1.34;
             float r_bound = r_plume + 0.15 * b.radius;
 
-            // Conservative bounding cone of this 8x8 pixel tile (+1px apron margin).
-            vec2 uv00 = (vec2(group_origin - own.corners.xy) - 1.0) / vp_size;
-            vec2 uv10 = (vec2(group_origin - own.corners.xy) + vec2(9.0, -1.0)) / vp_size;
-            vec2 uv01 = (vec2(group_origin - own.corners.xy) + vec2(-1.0, 9.0)) / vp_size;
-            vec2 uv11 = (vec2(group_origin - own.corners.xy) + vec2(9.0, 9.0)) / vp_size;
-
-            vec3 r00 = normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, uv00 * 2.0 - 1.0, 1.0));
-            vec3 r10 = normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, uv10 * 2.0 - 1.0, 1.0));
-            vec3 r01 = normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, uv01 * 2.0 - 1.0, 1.0));
-            vec3 r11 = normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, uv11 * 2.0 - 1.0, 1.0));
-
-            vec3 tile_dir = normalize(r00 + r10 + r01 + r11);
-            float min_dot = min(min(dot(tile_dir, r00), dot(tile_dir, r10)),
-                                min(dot(tile_dir, r01), dot(tile_dir, r11)));
-            float sin_tile = sqrt(max(1.0 - min_dot * min_dot, 0.0)) + 0.015;
+            vec3 tile_dir = s_tile_dir_tan.xyz;
+            float tan_tile = s_tile_dir_tan.w;
+            float sec_tile = s_tile_sec;
+            float tile_max_t = uintBitsToFloat(s_tile_max_t_u);
 
             vec3 to_c = center - cam_pos;
             float dist2 = dot(to_c, to_c);
             float proj = dot(to_c, tile_dir);
             bool hit = dist2 <= r_bound * r_bound;
-            if (!hit && proj + r_bound > 0.0)
+            if (!hit && proj + r_bound > 0.0 && proj - r_bound <= tile_max_t)
             {
                 float perp2 = max(dist2 - proj * proj, 0.0);
-                float max_r = max(proj, 0.0) * sin_tile + r_bound * 1.04;
+                float max_r = max(proj, 0.0) * tan_tile + r_bound * sec_tile;
                 hit = perp2 <= max_r * max_r;
             }
             if (hit)
@@ -411,7 +616,11 @@ void main()
 
     uint tile_n = min(s_tile_count, LT2_BLASTS_MAX);
     if (tile_n == 0u)
+    {
+        if (half_res && in_bounds)
+            imageStore(lt2_float_out[LT2_BLAST_HALF], pixel, vec4(0.0, 0.0, 0.0, 1.0));
         return;
+    }
 
     // Sort overlapping tile blasts front-to-back for physically accurate Beer-Lambert compositing.
     if (tid == 0u && tile_n > 1u)
@@ -431,58 +640,108 @@ void main()
             s_tile_dists[j + 1]  = key_d;
         }
     }
-
     barrier();
 
     // =========================================================================
-    // STAGE 1: Camera Ray & Exact Scene Depth
+    // STAGE 0C: Hoist Per-Blast Geometry, Material & Scene Lighting to LDS
+    // (Executed 1x per surviving blast per 8x8 tile instead of 64x per tile!)
     // =========================================================================
-    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy) + own.dispatch_rect.xy;
-    if (pixel.x >= own.dispatch_rect.z || pixel.y >= own.dispatch_rect.w)
-        return;
-
-    vec2 uv = (vec2(pixel - own.corners.xy) + 0.5) / vp_size;
-    vec2 screen = uv * 2.0 - 1.0;
-
-    vec3 ray_dir = normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, screen, 1.0));
-
-    // Exact scene surface distance from LT2_IMAGE_FULL_INPUTS (identical to lt2_weather_precip.comp).
-    ivec2 in_min = own.inputs_rect.xy;
-    ivec2 in_max = max(own.inputs_rect.zw - 1, in_min);
-    vec2 in_size = vec2(max(own.inputs_rect.zw - own.inputs_rect.xy, ivec2(1)));
-    ivec2 in_px = clamp(ivec2(vec2(in_min) + uv * in_size), in_min, in_max);
-    uvec4 words = lt2_fetch_uint(LT2_IMAGE_FULL_INPUTS, in_px);
-    bool has_surface = (words.y & LT2_INPUT_PRESENT) != 0u;
-    bool is_fp = has_surface && lt2_first_person(words.w);
-    float t_surf = has_surface ? (is_fp ? 0.28 : uintBitsToFloat(words.z)) : 1.0e6;
-    if (isnan(t_surf) || t_surf < 0.0)
-        t_surf = 1.0e6;
-
-    // Spatial Interleaved Gradient Noise jitter for banding-free 14-step integration.
-    float ign = fract(52.9829189 * fract(dot(vec2(pixel), vec2(0.06711056, 0.00583715))));
-
-    vec3  accum_rgb = vec3(0.0);
-    float T = 1.0;
-
-    // =========================================================================
-    // STAGE 2: 14-Step Domain-Warped 3D FBM Fireball & Smoke Plume Raymarch
-    // =========================================================================
-    for (uint bi = 0u; bi < tile_n; ++bi)
+    if (tid < tile_n)
     {
-        if (T <= 0.015)
-            break;
-
-        BlastRecord b = blast_load(s_tile_blasts[bi]);
+        BlastRecord b = blast_load(s_tile_blasts[tid]);
         float u = clamp(b.age / max(b.duration, 1.0e-3), 0.0, 1.0);
         float rise_z, r_fire;
         blast_geometry(b, u, rise_z, r_fire);
 
         vec3 smoke_albedo, core_color;
-        float emit_gain, extinction_scale, cool_exp, boil_amp, freq;
+        float emit_gain, extinction_scale, cool_exp, boil_amp, uvw_scale, proc_freq;
         blast_material_props(b.kind, smoke_albedo, core_color,
-            emit_gain, extinction_scale, cool_exp, boil_amp, freq);
+            emit_gain, extinction_scale, cool_exp, boil_amp, uvw_scale, proc_freq);
 
         vec3 center = b.pos + vec3(0.0, 0.0, rise_z);
+        vec3 sun_dir, sun_col, sky_top, sky_bot, dyn_lit;
+        blast_scene_lighting(center, sun_dir, sun_col, sky_top, sky_bot, dyn_lit);
+        bool has_sun = (sun_col.r + sun_col.g + sun_col.b) > 1.0e-4;
+
+        bool is_frag = (b.kind == BLAST_KIND_FRAG);
+        float flash = is_frag ? exp(-u * 20.0) : exp(-u * 10.5);
+        float fire_cool = pow(max(1.0 - u, 1.0e-5), cool_exp);
+        float frag_fade = smoothstep(1.0, 0.38, u);
+        float life_env = smoothstep(0.0, is_frag ? 0.025 : 0.03, u) *
+            (is_frag ? (frag_fade * frag_fade) : smoothstep(1.0, 0.62, u));
+        bool is_he = (b.kind == BLAST_KIND_FIRE || b.kind == BLAST_KIND_VEHICLE || is_frag);
+        float plume_stretch = is_frag ? 0.28 : (is_he ? 0.34 : 0.16);
+        float z_scale = 1.0 / (1.0 + plume_stretch * u);
+        float cap_k = is_he ? (0.20 * u) : 0.0;
+
+        float ext_world = extinction_scale / pow(max(r_fire, 0.35), 0.55);
+        float shadow_ext = ext_world * r_fire * life_env;
+        float inv_r_fire = 1.0 / max(r_fire, 1.0e-3);
+        float soft_depth_w = clamp(0.14 * r_fire, 0.08, 0.45);
+        float core_energy = is_frag ? (0.65 * fire_cool + 4.8 * flash) : (1.75 * fire_cool + 4.0 * flash);
+        vec3 seed_off = vec3(
+            fract(float(b.seed & 0xFFFFu) * 0.01317),
+            fract(float((b.seed >> 8u) & 0xFFFFu) * 0.01731),
+            fract(float((b.seed >> 16u) & 0xFFFFu) * 0.02113));
+
+        s_tb[tid].center_rfire   = vec4(center, r_fire);
+        s_tb[tid].age_u_ext_invr = vec4(b.age, u, ext_world, inv_r_fire);
+        s_tb[tid].smoke_emit     = vec4(smoke_albedo, emit_gain);
+        s_tb[tid].core_en        = vec4(core_color, core_energy);
+        s_tb[tid].params0        = vec4(boil_amp, uvw_scale, proc_freq, shadow_ext);
+        s_tb[tid].params1        = vec4(flash, fire_cool, life_env, z_scale);
+        s_tb[tid].params2        = vec4(cap_k, soft_depth_w, uintBitsToFloat(b.kind), has_sun ? 1.0 : 0.0);
+        s_tb[tid].seed_v         = vec4(seed_off, 0.0);
+        s_tb[tid].sun_dir_v      = vec4(sun_dir, 0.0);
+        s_tb[tid].sun_col_v      = vec4(sun_col, 0.0);
+        s_tb[tid].sky_top_v      = vec4(sky_top, 0.0);
+        s_tb[tid].sky_bot_v      = vec4(sky_bot, 0.0);
+        s_tb[tid].dyn_lit_v      = vec4(dyn_lit, 0.0);
+    }
+    barrier();
+
+    // =========================================================================
+    // STAGE 1: Camera Ray & Spatiotemporal Blue-Noise Jitter
+    // =========================================================================
+    if (!in_bounds)
+        return;
+
+    vec2 screen = uv * 2.0 - 1.0;
+    vec3 ray_dir = normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, screen, 1.0));
+
+    bool has_atlas = textureSize(lt2_float[LT2_IMAGE_SKY_CLOUD_NOISE], 0).x >= 512;
+    bool has_blue  = textureSize(lt2_float[LT2_IMAGE_BLUE_NOISE], 0).x >= 64;
+
+    // Isotropic Ulichney Void-and-Cluster blue-noise jitter (eliminates slicing without
+    // diagonal IGN cross-hatching; clean in both live play and frozen Photo Mode).
+    float ray_jitter = 0.5;
+    if (has_blue)
+    {
+        uint fstep = uint(fract(pass.time.x * 0.015625) * 4096.0);
+        ivec2 bpx = (pixel + ivec2(int((fstep * 23u) & 63u), int((fstep * 41u) & 127u))) & ivec2(63, 127);
+        float bn = texelFetch(lt2_float[LT2_IMAGE_BLUE_NOISE], bpx, 0).r;
+        ray_jitter = mix(0.25, 0.75, bn);
+    }
+
+    vec3  accum_rgb = vec3(0.0);
+    float T = 1.0;
+
+    // =========================================================================
+    // STAGE 2: Adaptive Pyroclastic Cauliflower Volumetric Raymarch
+    // =========================================================================
+    for (uint bi = 0u; bi < tile_n; ++bi)
+    {
+        if (T <= 0.025)
+            break;
+
+        vec4 cr = s_tb[bi].center_rfire;
+        vec4 p1 = s_tb[bi].params1;
+        float life_env = p1.z;
+        if (life_env <= 1.0e-3)
+            continue;
+
+        vec3 center = cr.xyz;
+        float r_fire = cr.w;
         float r_outer = r_fire * 1.34;
         vec3 oc = cam_pos - center;
         float b_dot = dot(oc, ray_dir);
@@ -497,78 +756,192 @@ void main()
 
             if (t1 > t0)
             {
-                // Cache dynamic scene lighting once per blast center.
-                vec3 env_lit = blast_scene_light(center);
-                float flash = exp(-u * 9.5);
-                float fire_cool = pow(max(1.0 - u, 0.0), cool_exp);
-                float life_env = smoothstep(0.0, 0.035, u) * smoothstep(1.0, 0.60, u);
-                float plume_stretch = (b.kind == BLAST_KIND_FIRE || b.kind == BLAST_KIND_VEHICLE) ? 0.34 : 0.16;
-                float z_scale = 1.0 / (1.0 + plume_stretch * u);
+                vec4 auei = s_tb[bi].age_u_ext_invr;
+                vec4 se = s_tb[bi].smoke_emit;
+                vec4 ce = s_tb[bi].core_en;
+                vec4 p0 = s_tb[bi].params0;
+                vec4 p2 = s_tb[bi].params2;
 
-                vec3 seed_off = vec3(
-                    fract(float(b.seed & 0xFFFFu) * 0.01317),
-                    fract(float((b.seed >> 8u) & 0xFFFFu) * 0.01731),
-                    fract(float((b.seed >> 16u) & 0xFFFFu) * 0.02113)) * 53.0;
+                float b_age = auei.x;
+                float u = auei.y;
+                float ext_world = auei.z;
+                float inv_r_fire = auei.w;
+                vec3 smoke_albedo = se.rgb;
+                float emit_gain = se.w;
+                vec3 core_color = ce.rgb;
+                float core_energy = ce.w;
+                float boil_amp = p0.x;
+                float uvw_scale = p0.y;
+                float proc_freq = p0.z;
+                float shadow_ext = p0.w;
+                float flash = p1.x;
+                float fire_cool = p1.y;
+                float z_scale = p1.w;
+                float cap_k = p2.x;
+                float soft_depth_w = p2.y;
+                uint b_kind = floatBitsToUint(p2.z);
+                bool has_sun = p2.w > 0.5;
+                bool is_frag = (b_kind == BLAST_KIND_FRAG);
+                vec3 seed_off = s_tb[bi].seed_v.xyz;
+                vec3 sun_dir = s_tb[bi].sun_dir_v.xyz;
+                vec3 sun_col = s_tb[bi].sun_col_v.rgb;
+                vec3 sky_top = s_tb[bi].sky_top_v.rgb;
+                vec3 sky_bot = s_tb[bi].sky_bot_v.rgb;
+                vec3 dyn_lit = s_tb[bi].dyn_lit_v.rgb;
 
-                const int STEPS = 14;
-                float dt = (t1 - t0) / float(STEPS);
-                float inv_r_fire = 1.0 / max(r_fire, 1.0e-3);
-                float soft_depth_w = max(0.30 * r_fire, 0.15);
+                float cos_sun = dot(ray_dir, sun_dir);
+                // Dual-lobe Henyey-Greenstein: forward silver-lining + backlit billowing lobes
+                float phase_sun = min(mix(blast_hg(cos_sun, 0.54), blast_hg(cos_sun, -0.28), 0.38), 3.6);
 
-                for (int s = 0; s < STEPS; ++s)
+                // Adaptive step count: crisp 8..16 steps for primary blasts, tight 7..12 steps
+                // when >=3 blasts stack in combat so multi-explosion 1% lows stay flat.
+                float chord = t1 - t0;
+                float chord_norm = clamp(chord / max(2.68 * r_fire, 1.0e-3), 0.0, 1.0);
+                float min_steps = (tile_n <= 2u && bi == 0u) ? 8.0 : 7.0;
+                float max_steps = (tile_n <= 2u && bi == 0u) ? 16.0 : 12.0;
+                int steps = int(mix(min_steps, max_steps, chord_norm) + 0.5);
+                float dt = chord / float(steps);
+
+                for (int s = 0; s < steps; ++s)
                 {
-                    float t = t0 + (float(s) + ign) * dt;
+                    float t = t0 + (float(s) + ray_jitter) * dt;
                     vec3 q = cam_pos + ray_dir * t;
-                    vec3 rel = (q - center) * inv_r_fire;
+                    vec3 rel_raw = (q - center) * inv_r_fire;
+
+                    vec3 rel = rel_raw;
                     rel.z *= z_scale;
+                    float cap_shape = 1.0 + cap_k * clamp(-rel.z, -0.65, 0.85);
+                    rel.xy *= cap_shape;
                     float r_norm = length(rel);
 
-                    // Outward radial boil + buoyant upward convection advection.
-                    vec3 adv = rel * freq - vec3(0.0, 0.0, b.age * 1.45) + seed_off;
-                    vec3 warp = vec3(
-                        blast_noise3(adv * 0.82 + vec3(1.7, 9.2, 3.4)),
-                        blast_noise3(adv * 0.82 + vec3(8.3, 2.8, 6.1)),
-                        blast_noise3(adv * 0.82 + vec3(4.1, 7.5, 1.9))) - 0.5;
-                    float fbm = blast_fbm3(adv + warp * 1.10);
-                    float fine_curl = blast_noise3(adv * 2.65 + warp * 1.40);
-                    float billow = clamp(fbm * 0.72 + fine_curl * 0.28, 0.0, 1.0);
+                    // Convective toroidal advection (rising core + rolling outward flank eddies)
+                    vec3 conv = blast_convection(rel, b_age, u);
 
-                    float r_turb = r_norm - (billow - 0.46) * boil_amp;
-                    float shell = 1.0 - smoothstep(0.24, 1.02, r_turb);
-                    if (shell <= 1.0e-4)
+                    // ---- Tap 1: Macro Cauliflower Billows + Free 3D Curl Warp ----
+                    float macro_lobe, mid_billow, fine_tuft;
+                    if (has_atlas)
+                    {
+                        vec3 p_macro = (rel + conv * 0.42) * uvw_scale + seed_off;
+                        vec4 n0 = blast_atlas_3d(p_macro);
+                        macro_lobe = blast_norm_worley(n0.b) * 0.62 + blast_norm_pw(n0.r) * 0.38;
+
+                        // Conservative empty-space skip BEFORE high-freq detail & shadow taps!
+                        float r_coarse = r_norm - (macro_lobe - 0.45) * (boil_amp * 0.80) - 0.22 * boil_amp;
+                        if (r_coarse > 1.06)
+                            continue;
+
+                        // Curl-displaced rotated high-frequency Worley cauliflower tufts & cracks
+                        vec3 curl_warp = (vec3(n0.g, n0.b, n0.r) - vec3(0.50, 0.52, 0.65)) * 0.24;
+                        vec3 p_detail = BLAST_ROT * ((rel + conv * 0.62) * (uvw_scale * 2.25))
+                                      + curl_warp + seed_off.yzx * 1.73;
+                        vec4 n1 = blast_atlas_3d(p_detail);
+                        mid_billow = blast_norm_worley(n1.b) * 0.64 + blast_norm_pw(n1.r) * 0.36;
+                        fine_tuft  = blast_norm_worley(n1.a);
+                    }
+                    else
+                    {
+                        vec3 p0 = (rel + conv * 0.42) * proc_freq + seed_off * 17.0;
+                        float b0 = blast_billow_proc(p0);
+                        float b1 = blast_billow_proc(BLAST_ROT * p0 * 2.12 + vec3(7.3, 4.1, 11.9));
+                        macro_lobe = b0 * 0.65 + b1 * 0.35;
+
+                        float r_coarse = r_norm - (macro_lobe - 0.45) * (boil_amp * 0.80) - 0.22 * boil_amp;
+                        if (r_coarse > 1.06)
+                            continue;
+
+                        vec3 p1_n = BLAST_ROT * ((rel + conv * 0.62) * (proc_freq * 2.35))
+                                + vec3(b0 - 0.5, b1 - 0.5, (b0 - b1) * 0.7) * 0.95 + seed_off.yzx * 23.0;
+                        mid_billow = blast_billow_proc(p1_n);
+                        fine_tuft  = blast_billow_proc(BLAST_ROT * p1_n * 2.08 + vec3(3.7, 13.1, 6.4));
+                    }
+
+                    // ---- Sculpted Pyroclastic Density with Sharp Rim Erosion ----
+                    float disp = (macro_lobe - 0.45) * (boil_amp * 0.80)
+                               + (mid_billow - 0.50) * (boil_amp * 0.34);
+                    float r_sculpt = r_norm - disp;
+                    float base_shape = 1.0 - smoothstep(0.58, 1.02, r_sculpt);
+                    if (base_shape <= 1.0e-4)
                         continue;
 
-                    // Soft intersection against scene depth (zero hard clipping on walls/ground).
+                    // High-frequency Worley-tuft erosion along outer billowing rim
+                    float rim_mask = smoothstep(0.28, 0.94, r_sculpt);
+                    float erode = (1.0 - fine_tuft) * (0.44 + (is_frag ? 0.48 : 0.22) * u) * rim_mask;
+                    float density_raw = clamp((base_shape - erode) / max(1.0 - erode, 0.16), 0.0, 1.0);
+                    float sculpted = smoothstep(0.03, 0.36, density_raw);
+                    if (sculpted <= 1.0e-4)
+                        continue;
+
+                    // Soft intersection against scene depth (zero hard clipping on ground/vehicles)
                     float depth_fade = smoothstep(0.0, soft_depth_w, t_surf - t);
-                    float density = shell * (0.35 + 1.25 * billow) * life_env * depth_fade;
+                    float density = sculpted * (0.60 + 0.95 * macro_lobe) * life_env * depth_fade;
                     if (density <= 1.0e-4)
                         continue;
 
-                    // High-contrast fiery fissures inside dark outer soot/plasma smoke billows.
-                    float crack = smoothstep(0.42, 0.76, billow);
-                    float core_heat = smoothstep(0.95, 0.18, r_turb);
-                    float temp = clamp(
-                        (core_heat * 0.92 + crack * 0.68 - 0.22) * fire_cool +
-                        flash * (1.25 - 0.60 * r_norm),
-                        0.0, 1.5);
-                    // Sharpen emission toward hot cracks & core so outer lobes read as dark billowing smoke
-                    float fire_mask = smoothstep(0.18, 0.52, temp);
-                    vec3 emit = blast_emission_color(b.kind, temp) * (emit_gain * fire_mask * (1.0 + 2.2 * flash));
+                    // ---- Physically-Based Thermal Field & Hot Crevice Fissures ----
+                    // Protruding cauliflower caps (high billow) cool into dark opaque soot;
+                    // deep V-shaped crevices between lobes expose the blazing hot interior!
+                    float crevice = clamp(1.0 - (macro_lobe * 0.54 + mid_billow * 0.46), 0.0, 1.0);
+                    float fissure = smoothstep(0.26, 0.72, crevice + 0.24 * (1.0 - fine_tuft));
+                    float core_heat = smoothstep(0.94, 0.14, r_norm - 0.14 * fissure);
+                    float heat_raw = is_frag
+                        ? ((core_heat * 0.50 + fissure * core_heat * 0.85 - 0.24) * fire_cool
+                           + flash * (1.65 - 0.65 * r_norm))
+                        : ((core_heat * 0.92 + fissure * core_heat * 0.90 + fissure * 0.20 - 0.16) * fire_cool
+                           + flash * (1.40 - 0.52 * r_norm));
+                    float temp = clamp(heat_raw, 0.0, 1.65);
 
-                    // Smoke scattering: internal fire core illumination + external dynamic lights.
-                    float core_atten = 1.0 / (0.32 + r_norm * r_norm * 3.2);
-                    vec3 core_lit = core_color * (core_atten * (0.45 * fire_cool + 1.4 * flash) * (0.25 + 0.75 * billow));
-                    float top_grad = 0.35 + 0.65 * clamp(rel.z * 0.5 + 0.5, 0.0, 1.0);
-                    vec3 smoke_lit = smoke_albedo * (env_lit * top_grad + core_lit);
+                    vec3 emit = blast_emission_color(b_kind, temp) * (emit_gain * (1.0 + (is_frag ? 2.25 : 1.65) * flash));
 
-                    float sigma_t = density * extinction_scale;
+                    // ---- Volumetric Self-Shadowing: Sun + Internal Fire Core ----
+                    vec3 sun_lit = vec3(0.0);
+                    if (has_sun)
+                    {
+                        float d_sun1 = blast_density_coarse(rel_raw + sun_dir * 0.24, z_scale, cap_k, u, b_age,
+                            boil_amp, uvw_scale, proc_freq, seed_off, has_atlas);
+                        float d_sun2 = (d_sun1 > 0.04 && d_sun1 * shadow_ext < 2.2)
+                            ? blast_density_coarse(rel_raw + sun_dir * 0.62, z_scale, cap_k, u, b_age,
+                                boil_amp, uvw_scale, proc_freq, seed_off, has_atlas)
+                            : 0.0;
+                        float tau_sun = (d_sun1 * 0.26 + d_sun2 * 0.54) * shadow_ext;
+                        // Two-octave Wrenninge/Nubis multi-scattering + powder contrast
+                        float beer_sun = max(exp(-tau_sun), 0.24 * exp(-tau_sun * 0.26));
+                        float powder = 1.0 - 0.62 * exp(-tau_sun * 2.0);
+                        // Zero-cost directional lobe normal relief from finite difference toward sun
+                        float lobe_relief = clamp(0.68 + 1.45 * (density_raw - d_sun1), 0.14, 1.90);
+                        sun_lit = sun_col * (beer_sun * mix(1.0, powder, 0.42) * lobe_relief * phase_sun * 0.72);
+                    }
+
+                    // Internal core shadow march: blazing inner core lights thin crevices & rims
+                    // from within while thick foreground smoke billows stay dramatically dark!
+                    vec3 core_lit = vec3(0.0);
+                    if (core_energy > 0.02)
+                    {
+                        float d_core = blast_density_coarse(rel_raw * 0.50, z_scale, cap_k, u, b_age,
+                            boil_amp, uvw_scale, proc_freq, seed_off, has_atlas);
+                        float tau_core = (0.32 * density_raw + 0.68 * d_core) * r_norm * shadow_ext * 0.62;
+                        float core_trans = max(exp(-tau_core), 0.15 * exp(-tau_core * 0.24));
+                        float core_atten = 1.0 / (0.20 + r_norm * r_norm * 2.5);
+                        vec3 to_core = r_norm > 1.0e-4 ? (-rel_raw / r_norm) : -ray_dir;
+                        float core_phase = 0.65 + 0.55 * blast_hg(dot(ray_dir, to_core), 0.40);
+                        core_lit = core_color * (core_atten * core_trans * core_phase * core_energy);
+                    }
+
+                    // Hemisphere ambient sky/ground bounce with local cavity ambient occlusion
+                    float ao = mix(0.28, 1.0, exp(-density_raw * 0.95));
+                    float up_t = clamp(rel.z * 0.55 + 0.52, 0.0, 1.0);
+                    vec3 amb_lit = mix(sky_bot, sky_top, up_t) * ao;
+
+                    vec3 smoke_lit = smoke_albedo * (sun_lit + amb_lit + dyn_lit * ao + core_lit);
+
+                    // Exact analytical Beer-Lambert step integration over [t, t + dt]
+                    float sigma_t = density * ext_world;
                     float step_T = exp(-sigma_t * dt);
                     float step_a = 1.0 - step_T;
-                    vec3 step_rad = smoke_lit * step_a + emit * (density * dt * (1.0 - 0.35 * step_a));
+                    vec3 step_rad = (smoke_lit + emit) * step_a;
 
                     accum_rgb += T * step_rad;
                     T *= step_T;
-                    if (T < 0.015)
+                    if (T < 0.025)
                         break;
                 }
             }
@@ -576,33 +949,52 @@ void main()
     }
 
     // =========================================================================
-    // STAGE 3: Composite Linear-HDR Background + Volumetric Radiance
+    // STAGE 3: HDR-Safe Pyroclastic Tone-Shaping & Output (Half-Res or Direct)
     // =========================================================================
     if (T > 0.9999 && !any(greaterThan(accum_rgb, vec3(1.0e-5))))
-        return;
-
-    vec4 orig = texelFetch(lt2_float[LT2_BLAST_TARGET], pixel, 0);
-    vec3 bg_lin = pow(max(orig.rgb, vec3(0.0)), vec3(2.2));
-    if (any(isnan(bg_lin)) || any(isinf(bg_lin)))
-        bg_lin = vec3(0.0);
-
-    // Chromatic-preserving soft filmic shoulder on blast emission so fiery orange / electric plasma
-    // stays richly saturated while scorching white-hot cores still trigger optical HDR bloom.
-    vec3 blast_hdr = max(accum_rgb, vec3(0.0));
-    float b_peak = max(blast_hdr.r, max(blast_hdr.g, blast_hdr.b));
-    if (b_peak > 1.0e-5)
     {
-        float mapped = (b_peak * 1.45) / (1.0 + b_peak * 0.65);
+        if (half_res)
+            imageStore(lt2_float_out[LT2_BLAST_HALF], pixel, vec4(0.0, 0.0, 0.0, 1.0));
+        return;
+    }
+
+    vec3 blast_hdr = max(accum_rgb, vec3(0.0));
+    if (any(isnan(blast_hdr)) || any(isinf(blast_hdr)))
+        blast_hdr = vec3(0.0);
+
+    // Preserve full physical radiance through 0..8.0 (crisp sunlit soot + fiery saturated
+    // orange/crimson plasma) and softly roll off extreme flash peaks asymptotically < 24.0
+    // so optical bloom pops cleanly without DLSS-RR / FP16 blowouts.
+    float b_peak = max(blast_hdr.r, max(blast_hdr.g, blast_hdr.b));
+    const float HDR_KNEE = 8.0;
+    if (b_peak > HDR_KNEE)
+    {
+        float excess = b_peak - HDR_KNEE;
+        float mapped = HDR_KNEE + (16.0 * excess) / (16.0 + excess);
         vec3 blast_col = blast_hdr * (mapped / b_peak);
-        // Gentle white-core desaturation only at extreme core energy (b_peak > 2.2)
-        float hot = smoothstep(2.2, 6.5, b_peak) * 0.45;
+        // Subtle incandescent white-core desaturation at peak detonation flash energy
+        float hot = smoothstep(8.0, 20.0, b_peak) * 0.42;
         blast_hdr = mix(blast_col, vec3(mapped), hot);
     }
+    blast_hdr = min(blast_hdr, vec3(24.0));
+
+    if (half_res)
+    {
+        imageStore(lt2_float_out[LT2_BLAST_HALF], pixel,
+            vec4(blast_hdr, clamp(T, 0.0, 1.0)));
+        return;
+    }
+
+    bool linear_target = (lt2_buffers[LT2_BUFFER_FRAME].words[1] & 1u) != 0u;
+    vec4 orig = texelFetch(lt2_float[LT2_BLAST_TARGET], pixel, 0);
+    vec3 bg_lin = linear_target ? max(orig.rgb, vec3(0.0)) : pow(max(orig.rgb, vec3(0.0)), vec3(2.2));
+    if (any(isnan(bg_lin)) || any(isinf(bg_lin)))
+        bg_lin = vec3(0.0);
 
     vec3 out_lin = max(bg_lin * T + blast_hdr, vec3(0.0));
     if (any(isnan(out_lin)) || any(isinf(out_lin)))
         out_lin = bg_lin;
 
-    vec3 out_enc = pow(out_lin, vec3(1.0 / 2.2));
-    imageStore(lt2_float_out[LT2_BLAST_TARGET], pixel, vec4(out_enc, orig.a));
+    vec3 out_enc = linear_target ? out_lin : pow(out_lin, vec3(1.0 / 2.2));
+    imageStore(lt2_float_out[LT2_BLAST_TARGET], pixel, vec4(min(out_enc, vec3(65504.0)), orig.a));
 }

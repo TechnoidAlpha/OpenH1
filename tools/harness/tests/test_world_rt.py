@@ -13,7 +13,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from harness import CHECK_FAILED, build, mutated, read, run  # noqa: E402
 
-CASES = ["arithmetic", "frame", "render", "model", "skin", "permutation", "order", "named"]
+CASES = ["arithmetic", "frame", "render", "model", "skin", "permutation", "order", "named", "toggle", "casings"]
 GAME = "port/linux/game/world_rt.c"
 CONTROLS = [
     # a material a draw makes sent with the next frame's, after the draw naming it (a stream's first frame composed
@@ -45,7 +45,10 @@ CONTROLS = [
      "\t\t\tif (object->baked)\n\t\t\t\tcontinue;\n\t\t\tdefinition = world_rt_definition(object->definition, code);\n",
      "frame"),
     # a definition's meshes made again each time it is drawn
-    ("\t\tif (entry->definition == definition && entry->detail == detail)\n\t\t\treturn entry;\n", "", "frame"),
+    ("\t\t\tif (entry->definition == definition && entry->detail == detail && entry->render_geometry == mode)\n\t\t\t\treturn entry;\n", "", "frame"),
+    # live Classic -> PT toggle returning stale collision-only definition at detail 0 (F8 14.20.08)
+    ("\t\tunsigned char mode = world_rt.render_geometry ? 1u : 0u;\n",
+     "\t\tunsigned char mode = 0u;\n", "toggle"),
     # the structure's mesh not made again for another BSP
     ("\tif (bsp_index == world_rt.bsp_index)\n\t{", "\tif (world_rt.structure)\n\t{", "frame"),
     # a box for anything with no collision geometry (an emitter's, the sky's ring's sphere)
@@ -93,7 +96,7 @@ CONTROLS = [
     ("\tif (vector[2] < 0.0f)\n", "\tif (0)\n", "arithmetic"),
     # a BSP switched back to made again (a10's start: 0, 7, 0)
     ("\tif (world_rt.bsps[bsp_index].collision)\n\t{", "\tif (0)\n\t{", "frame"),
-    ("\t\tif (world_rt.bsps[bsp_index].render)\n", "\t\tif (0)\n", "render"),
+    ("\t\tif (world_rt.bsps[bsp_index].render)\n\t\t{", "\t\tif (0)\n\t\t{", "render"),
 ]
 
 

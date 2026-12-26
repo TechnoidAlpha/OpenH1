@@ -119,6 +119,8 @@ enum
 	XGPU_LT_LIGHT_FIXTURE_PLACEMENT = 1 << 22,
 	/* A sky directional light whose .sky tag carries a lens_flare reference. */
 	XGPU_LT_LIGHT_SUN_FLARE = 1 << 23,
+	/* Surface-only micro-emitter excluded from the 3D volumetric air grid and beams. */
+	XGPU_LT_LIGHT_NO_VOLUME = 1 << 24,
 };
 
 /* an id's source (its high word's top byte; dynamic_lights.c's keys, as
@@ -195,6 +197,14 @@ struct xgpu_stream_lt_light
 
 typedef char lt_light_size_assert[sizeof(struct xgpu_stream_lt_light) == 148 ? 1 : -1];
 
+#endif
+
+/* a node-attached moving dynamic emitter (lt_lights.c's
+lt_attached_emitters_append: low word the object's handle, high word's low
+24 bits the emitter's table index; kept outside XGPU_STREAM_LT_LIGHTS_MAXIMUM
+so host files that include xgpu_stream.h before lt_lights.h also see it) */
+#ifndef XGPU_LT_LIGHT_SOURCE_ATTACHED
+#define XGPU_LT_LIGHT_SOURCE_ATTACHED 12u
 #endif
 
 /* the frame's lights, from dynamic_lights.c's dynamic_lights_submit (the

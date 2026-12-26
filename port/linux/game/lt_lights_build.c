@@ -429,15 +429,59 @@ static long lt_copy_parent(struct lt_input_light const *lights, long game_count,
 	return NONE;
 }
 
+/* exact upper bound on records lt_lights_build_cached() can emit, including
+multi-lamp vehicle headlight copies so suns, the sky dome, and default lighting
+are never truncated */
+int lt_lights_build_most(struct lt_inputs const *in, struct lt_input_light const *lights)
+{
+	int extra = 0, index;
+
+	if (!in)
+		return 0;
+	for (index = 0; lights && index < in->light_count; index++)
+	{
+		unsigned int lamps = lights[index].lamp_count;
+
+		if (lamps > 1u)
+		{
+			if (lamps > LT_HEADLIGHT_LAMPS_MOST)
+				lamps = LT_HEADLIGHT_LAMPS_MOST;
+			extra += (int)(lamps - 1u);
+		}
+	}
+	return in->light_count + extra + in->sky_light_count + 2;
+}
+
 /* the lights' records and the suns', every float finite: the count */
-int lt_lights_build_list(struct lt_inputs const *in, struct lt_input_light const *lights,
-	struct xgpu_stream_lt_light *records, int maximum)
+int lt_lights_build_cached(struct lt_inputs const *in, struct lt_input_light const *lights,
+	struct xgpu_stream_lt_light *records, int maximum, struct lt_falloff_cache *cache)
 {
 	long index, game_count = in->game_count, count = in->light_count;
+	int sky_reserve = (in->has_sky ? in->sky_light_count + (in->live ? 1 : 0) : 0) +
+		(in->has_default ? 1 : 0);
+	int light_limit = maximum > sky_reserve ? maximum - sky_reserve : 0;
 	int written = 0, flashlights = 0;
-	float reach_energy = lt_reach_energy(in) / lt_window_energy();
+	float reach_energy = 0.0f;
 
-	for (index = 0; index < count && written < maximum; index++)
+	/* The Xbox attenuation texture usually lasts the whole map. Only
+	reintegrate its 31 spans when the sampled curve actually changes. */
+	if (in->has_falloff)
+	{
+		if (cache && cache->valid && !memcmp(cache->falloff, in->falloff, sizeof(in->falloff)))
+			reach_energy = cache->energy;
+		else
+		{
+			reach_energy = lt_reach_energy(in) / lt_window_energy();
+			if (cache)
+			{
+				memcpy(cache->falloff, in->falloff, sizeof(in->falloff));
+				cache->energy = reach_energy;
+				cache->valid = 1;
+			}
+		}
+	}
+
+	for (index = 0; index < count && written < light_limit; index++)
 	{
 		struct lt_input_light const *light = &lights[index];
 		struct xgpu_stream_lt_light *out = &records[written];
@@ -595,8 +639,21 @@ int lt_lights_build_list(struct lt_inputs const *in, struct lt_input_light const
 		ray-traced lighting gives it a gain of its own, lt/lt2_lights.glsl's
 		LT2_HEADLIGHT_GAIN) */
 		if (out->kind == XGPU_LT_LIGHT_SPOT && (out->flags & XGPU_LT_LIGHT_GEL) &&
-			!(out->flags & XGPU_LT_LIGHT_FLASHLIGHT) && light->carrier_exists && light->carrier_vehicle)
-			out->flags |= XGPU_LT_LIGHT_HEADLIGHT;
+			!(out->flags & XGPU_LT_LIGHT_FLASHLIGHT) && light->carrier_exists)
+		{
+			if (light->carrier_vehicle & 1u)
+				out->flags |= XGPU_LT_LIGHT_HEADLIGHT;
+			else if (light->carrier_vehicle & 2u)
+			{
+				/* Third-person / AI handheld flashlights (e.g. Marine Assault Rifle
+				flashlight_marine, co-op players): promote to full path-traced
+				shadow-casting gel spotlights with specular & physical reach. */
+				out->flags |= XGPU_LT_LIGHT_FLASHLIGHT;
+				out->flags &= ~(XGPU_LT_LIGHT_NO_SPECULAR | XGPU_LT_LIGHT_MODELS_ONLY);
+				if (out->range < 5.2f)
+					out->range = 5.2f;
+			}
+		}
 		/* (the emitter's size: what is seen to glow there, lt_lights_inputs.h's
 		visible_radius; a panel's its own area (light_sources.c: radius
 		squared in its cone offset); nothing seen, a point) */
@@ -699,6 +756,8 @@ int lt_lights_build_list(struct lt_inputs const *in, struct lt_input_light const
 		{
 			unsigned int lamp, lamps = light->lamp_count;
 
+			if (lamps > LT_HEADLIGHT_LAMPS_MOST)
+				lamps = LT_HEADLIGHT_LAMPS_MOST;
 			/* (and its classic term shared too: the game's draws its lights
 			added in its gamma, so each lamp's colour as drawn a lamps'th of
 			the light's, its power a lamps'th of the power: the scale back to
@@ -708,7 +767,7 @@ int lt_lights_build_list(struct lt_inputs const *in, struct lt_input_light const
 				out->power[channel] /= (float)lamps;
 			out->power_scale *= powf((float)lamps, 1.2f);
 			lt_copy3(out->emitter, light->lamps[0][0], light->lamps[0][1], light->lamps[0][2]);
-			for (lamp = 1; lamp < lamps && written < maximum; lamp++)
+			for (lamp = 1; lamp < lamps && written < light_limit; lamp++)
 			{
 				struct xgpu_stream_lt_light *copy = &records[written];
 				unsigned int number = 1;
@@ -763,6 +822,12 @@ int lt_lights_build_list(struct lt_inputs const *in, struct lt_input_light const
 		}
 	}
 	return written;
+}
+
+int lt_lights_build_list(struct lt_inputs const *in, struct lt_input_light const *lights,
+	struct xgpu_stream_lt_light *records, int maximum)
+{
+	return lt_lights_build_cached(in, lights, records, maximum, NULL);
 }
 
 /* ---------- the object lamps */
@@ -827,18 +892,21 @@ __attribute__((visibility("default"))) int lt_lights_unit_build(void const *reco
 	if (bytes < sizeof(*in) || in->version != LT_INPUTS_VERSION || in->bytes != bytes || in->light_count < 0 ||
 		in->lamp_count < 0 || in->sky_light_count < 0 || in->sky_light_count > LT_INPUTS_SKY_LIGHTS ||
 		sizeof(*in) + (unsigned long)in->light_count * sizeof(*lights) + (unsigned long)in->lamp_count * sizeof(*lamps) !=
-			bytes ||
-		maximum < LT_LIGHTS_BUILD_MOST(in) + recorded_count)
+			bytes)
 		return -1;
 	lights = (struct lt_input_light const *)(in + 1);
+	if (maximum < lt_lights_build_most(in, lights) + recorded_count)
+		return -1;
 	lamps = (struct lt_input_lamp const *)(lights + in->light_count);
 	count = lt_lights_build_list(in, lights, out, maximum);
 	for (index = 0; index < recorded_count && count < maximum; index++)
 	{
-		/* (and the effects' and contrails' glows, lt_lights.c's, of no input) */
+		/* (and the effects' and contrails' glows and node-attached emitters,
+		lt_lights.c's, of no input) */
 		if (recorded[index].kind == XGPU_LT_LIGHT_EMITTER || recorded[index].kind == XGPU_LT_LIGHT_STILL_SET ||
 			(recorded[index].flags & XGPU_LT_LIGHT_SURVEYED) ||
-			(recorded[index].id[1] >> 24) == XGPU_LT_LIGHT_SOURCE_EFFECT)
+			(recorded[index].id[1] >> 24) == XGPU_LT_LIGHT_SOURCE_EFFECT ||
+			(recorded[index].id[1] >> 24) == XGPU_LT_LIGHT_SOURCE_ATTACHED)
 			out[count++] = recorded[index];
 	}
 	return lt_lights_build_lamps(in, lamps, out, count, maximum);

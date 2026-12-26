@@ -894,12 +894,12 @@ enum
 	pixel shaders that read it alone: declare_uniforms_world; and past it the
 	enhanced dynamic lights' tint, by the structure's lit by them) */
 	U_WORLD_AO = U_COUNT,
-	U_DYNAMIC_LIGHT_TINT,
+	U_DYNAMIC_LIGHT_TINT, U_DRAW_MATERIAL,
 };
 
 static void declare_uniforms_members(struct module *m, int count)
 {
-	static const unsigned long offsets[U_COUNT + 2] =
+	static const unsigned long offsets[U_COUNT + 3] =
 	{
 		offsetof(struct xgpu_spirv_uniforms, viewport_scale), offsetof(struct xgpu_spirv_uniforms, viewport_offset),
 		offsetof(struct xgpu_spirv_uniforms, point_size), offsetof(struct xgpu_spirv_uniforms, screen_offset),
@@ -916,8 +916,9 @@ static void declare_uniforms_members(struct module *m, int count)
 		offsetof(struct xgpu_spirv_uniforms, visibility_counter), offsetof(struct xgpu_spirv_uniforms, depth_bias),
 		offsetof(struct xgpu_spirv_uniforms, effect_unproject), offsetof(struct xgpu_spirv_uniforms, effect_eye),
 		offsetof(struct xgpu_spirv_uniforms, world_ao), offsetof(struct xgpu_spirv_uniforms, dynamic_light_tint),
+		offsetof(struct xgpu_spirv_uniforms, material),
 	};
-	unsigned int members[U_COUNT + 2], block;
+	unsigned int members[U_COUNT + 3], block;
 	int member;
 
 	for (member = 0; member < count; member++)
@@ -2028,53 +2029,266 @@ static unsigned int motion_screen(struct module *m, BOOL clip_captured, unsigned
 	return construct(m, 3, parts);
 }
 
+/* backward liveness for motion_previous: marks the pre-swizzle lanes of a
+temporary operand (mask: bit 3 x ... bit 0 w) and a0 (for relative constants)
+needed to compute post-swizzle lanes read_mask */
+static void motion_operand_live(const struct xgpu_vertex_operand *operand, BOOL relative,
+	unsigned char read_mask, unsigned char *live, BOOL *live_a0)
+{
+	int component;
+
+	if (!read_mask)
+		return;
+	if (operand->file == XGPU_VERTEX_TEMPORARY && operand->index <= XGPU_VERTEX_POSITION)
+	{
+		unsigned char source = 0;
+
+		for (component = 0; component < 4; component++)
+		{
+			if (read_mask & (8 >> component))
+				source |= (unsigned char)(8 >> (operand->swizzle[component] & 3));
+		}
+		live[operand->index] |= source;
+	}
+	else if (operand->file == XGPU_VERTEX_CONSTANT && relative)
+	{
+		*live_a0 = TRUE;
+	}
+}
+
+static void motion_mac_live(const struct xgpu_vertex_instruction *instruction, unsigned char mac_needed,
+	unsigned char *live, BOOL *live_a0)
+{
+	unsigned char a_mask = 0, b_mask = 0, c_mask = 0;
+
+	switch (instruction->mac)
+	{
+	case XGPU_MAC_MOV:
+	case XGPU_MAC_ARL:
+		a_mask = mac_needed;
+		break;
+	case XGPU_MAC_MUL:
+	case XGPU_MAC_MIN:
+	case XGPU_MAC_MAX:
+	case XGPU_MAC_SLT:
+	case XGPU_MAC_SGE:
+		a_mask = mac_needed;
+		b_mask = mac_needed;
+		break;
+	case XGPU_MAC_ADD:
+		a_mask = mac_needed;
+		c_mask = mac_needed;
+		break;
+	case XGPU_MAC_MAD:
+		a_mask = mac_needed;
+		b_mask = mac_needed;
+		c_mask = mac_needed;
+		break;
+	case XGPU_MAC_DP3:
+		a_mask = 0xe;
+		b_mask = 0xe;
+		break;
+	case XGPU_MAC_DPH:
+		a_mask = 0xe;
+		b_mask = 0xf;
+		break;
+	case XGPU_MAC_DP4:
+		a_mask = 0xf;
+		b_mask = 0xf;
+		break;
+	case XGPU_MAC_DST:
+		a_mask = (unsigned char)(mac_needed & 6);
+		b_mask = (unsigned char)(mac_needed & 5);
+		break;
+	default:
+		break;
+	}
+	motion_operand_live(&instruction->a, instruction->relative, a_mask, live, live_a0);
+	motion_operand_live(&instruction->b, instruction->relative, b_mask, live, live_a0);
+	motion_operand_live(&instruction->c, instruction->relative, c_mask, live, live_a0);
+}
+
+static void motion_ilu_live(const struct xgpu_vertex_instruction *instruction, unsigned char ilu_needed,
+	unsigned char *live, BOOL *live_a0)
+{
+	unsigned char c_mask = 0;
+
+	switch (instruction->ilu)
+	{
+	case XGPU_ILU_MOV:
+		c_mask = ilu_needed;
+		break;
+	case XGPU_ILU_RCP:
+	case XGPU_ILU_RCC:
+	case XGPU_ILU_RSQ:
+	case XGPU_ILU_EXP:
+	case XGPU_ILU_LOG:
+		c_mask = 8;
+		break;
+	case XGPU_ILU_LIT:
+		if (ilu_needed & 4)
+			c_mask |= 8;
+		if (ilu_needed & 2)
+			c_mask |= 0xd;
+		break;
+	default:
+		break;
+	}
+	motion_operand_live(&instruction->c, instruction->relative, c_mask, live, live_a0);
+}
+
 /* the program run on the previous frame's registers, from its state before
-its first instruction: its position as motion_screen has it */
+its first instruction: its position as motion_screen has it.
+
+Backward-slice invariant: motion_screen only reads x, y and w (mask 0xd) of
+clip_position (if any instruction has captures_clip, captured from
+state.position before the last such instruction writes) or of the final
+state.position (otherwise). Walking backward from that boundary over per-lane
+liveness of r0..r11, position (r12) and a0—killing each unit's written lanes
+in reverse write order (output, ILU, MAC) before adding its read source lanes—
+marks the exact subset of MAC (bit 0) and ILU (bit 1) operations that can
+affect any live lane, leaving every live operand bit-exact with the unsliced
+program while skipping lighting, colours, normals, texcoords, fog and z. */
 static unsigned int motion_previous(struct module *m, const struct xgpu_vertex_program *program,
 	const struct vertex_state *initial)
 {
 	struct vertex_state state = *initial;
+	unsigned char needed[XGPU_VERTEX_PROGRAM_MAXIMUM];
+	unsigned char live[XGPU_VERTEX_POSITION + 1];
+	BOOL live_a0 = FALSE, sliced;
 	unsigned int clip_position = 0;
 	BOOL clip_captured = FALSE;
-	unsigned long index;
+	long last_capture = -1;
+	unsigned long index, limit = program->instruction_count;
 
-	m->previous = TRUE;
-	for (index = 0; index < program->instruction_count; index++)
+	sliced = program->instruction_count <= XGPU_VERTEX_PROGRAM_MAXIMUM;
+	for (index = 0; sliced && index < program->instruction_count; index++)
 	{
 		const struct xgpu_vertex_instruction *instruction = &program->instructions[index];
-		unsigned int operands = mac_operands(instruction->mac) |
-			(instruction->ilu != XGPU_ILU_NOP && instruction->ilu <= XGPU_ILU_LIT ? 4 : 0);
-		unsigned int a = 0, b = 0, c = 0;
 
+		if (instruction->captures_clip)
+			last_capture = (long)index;
+		if (instruction->writes_output && output_slot(instruction->output) == OUT_POSITION &&
+			(instruction->output_mask & 0xf) &&
+			(instruction->output_from_ilu ? instruction->ilu == XGPU_ILU_NOP : instruction->mac == XGPU_MAC_NOP))
+		{
+			sliced = FALSE;
+		}
+	}
+	if (sliced)
+	{
+		if (last_capture >= 0)
+			limit = (unsigned long)last_capture;
+		memset(needed, 0, limit);
+		memset(live, 0, sizeof(live));
+		live[XGPU_VERTEX_POSITION] = 0xd;
+		for (index = limit; index > 0; index--)
+		{
+			const struct xgpu_vertex_instruction *instruction = &program->instructions[index - 1];
+			unsigned char mac_needed = 0, ilu_needed = 0;
+
+			if (instruction->writes_output && output_slot(instruction->output) == OUT_POSITION)
+			{
+				unsigned char mask = (unsigned char)(instruction->output_mask & 0xf);
+				unsigned char used = (unsigned char)(live[XGPU_VERTEX_POSITION] & mask);
+
+				if (used)
+				{
+					if (instruction->output_from_ilu)
+						ilu_needed |= used;
+					else
+						mac_needed |= used;
+					live[XGPU_VERTEX_POSITION] &= (unsigned char)~mask;
+				}
+			}
+			if (instruction->ilu != XGPU_ILU_NOP && instruction->ilu_mask &&
+				instruction->ilu_temporary <= XGPU_VERTEX_POSITION)
+			{
+				unsigned char mask = (unsigned char)(instruction->ilu_mask & 0xf);
+				unsigned char used = (unsigned char)(live[instruction->ilu_temporary] & mask);
+
+				if (used)
+				{
+					ilu_needed |= used;
+					live[instruction->ilu_temporary] &= (unsigned char)~mask;
+				}
+			}
+			if (instruction->mac == XGPU_MAC_ARL)
+			{
+				if (live_a0)
+				{
+					mac_needed |= 8;
+					live_a0 = FALSE;
+				}
+			}
+			else if (instruction->mac != XGPU_MAC_NOP && instruction->mac_mask &&
+				instruction->mac_temporary <= XGPU_VERTEX_POSITION)
+			{
+				unsigned char mask = (unsigned char)(instruction->mac_mask & 0xf);
+				unsigned char used = (unsigned char)(live[instruction->mac_temporary] & mask);
+
+				if (used)
+				{
+					mac_needed |= used;
+					live[instruction->mac_temporary] &= (unsigned char)~mask;
+				}
+			}
+			if (mac_needed)
+			{
+				needed[index - 1] |= 1;
+				motion_mac_live(instruction, mac_needed, live, &live_a0);
+			}
+			if (ilu_needed)
+			{
+				needed[index - 1] |= 2;
+				motion_ilu_live(instruction, ilu_needed, live, &live_a0);
+			}
+		}
+	}
+
+	m->previous = TRUE;
+	for (index = 0; index < limit; index++)
+	{
+		const struct xgpu_vertex_instruction *instruction = &program->instructions[index];
+		unsigned char run = sliced ? needed[index] : 3;
+		unsigned int operands, a = 0, b = 0, c = 0;
+
+		if (!run)
+			continue;
+		operands = ((run & 1) ? mac_operands(instruction->mac) : 0) |
+			((run & 2) && instruction->ilu != XGPU_ILU_NOP && instruction->ilu <= XGPU_ILU_LIT ? 4 : 0);
 		if (operands & 1)
 			a = vertex_operand(m, &state, &instruction->a, instruction->relative);
 		if (operands & 2)
 			b = vertex_operand(m, &state, &instruction->b, instruction->relative);
 		if (operands & 4)
 			c = vertex_operand(m, &state, &instruction->c, instruction->relative);
-		if (instruction->mac != XGPU_MAC_NOP)
+		if ((run & 1) && instruction->mac != XGPU_MAC_NOP)
 			state.mac = mac_operation(m, &state, instruction->mac, a, b, c);
-		if (instruction->ilu != XGPU_ILU_NOP)
+		if ((run & 2) && instruction->ilu != XGPU_ILU_NOP)
 			state.ilu = ilu_operation(m, &state, instruction->ilu, c);
-		if (instruction->captures_clip)
+		if (!sliced && instruction->captures_clip)
 		{
 			clip_position = state.position;
 			clip_captured = TRUE;
 		}
-		if (instruction->mac == XGPU_MAC_ARL)
+		if (run & 1)
 		{
-			state.a0 = op1(m, OP_CONVERT_F_TO_S, m->t_int, ext1(m, GLSL_FLOOR, m->t_float,
-				fadd(m, 1, extract(m, state.mac, 0), constant_float(m, (float)0.001))));
+			if (instruction->mac == XGPU_MAC_ARL)
+			{
+				state.a0 = op1(m, OP_CONVERT_F_TO_S, m->t_int, ext1(m, GLSL_FLOOR, m->t_float,
+					fadd(m, 1, extract(m, state.mac, 0), constant_float(m, (float)0.001))));
+			}
+			else if (instruction->mac != XGPU_MAC_NOP && instruction->mac_mask)
+			{
+				if (instruction->mac_temporary == XGPU_VERTEX_POSITION)
+					state.position = write_masked(m, state.position, state.mac, instruction->mac_mask);
+				else if (instruction->mac_temporary < XGPU_VERTEX_POSITION)
+					state.r[instruction->mac_temporary] = write_masked(m, state.r[instruction->mac_temporary], state.mac,
+						instruction->mac_mask);
+			}
 		}
-		else if (instruction->mac != XGPU_MAC_NOP && instruction->mac_mask)
-		{
-			if (instruction->mac_temporary == XGPU_VERTEX_POSITION)
-				state.position = write_masked(m, state.position, state.mac, instruction->mac_mask);
-			else if (instruction->mac_temporary < XGPU_VERTEX_POSITION)
-				state.r[instruction->mac_temporary] = write_masked(m, state.r[instruction->mac_temporary], state.mac,
-					instruction->mac_mask);
-		}
-		if (instruction->ilu != XGPU_ILU_NOP && instruction->ilu_mask)
+		if ((run & 2) && instruction->ilu != XGPU_ILU_NOP && instruction->ilu_mask)
 		{
 			if (instruction->ilu_temporary == XGPU_VERTEX_POSITION)
 				state.position = write_masked(m, state.position, state.ilu, instruction->ilu_mask);
@@ -2082,9 +2296,17 @@ static unsigned int motion_previous(struct module *m, const struct xgpu_vertex_p
 				state.r[instruction->ilu_temporary] = write_masked(m, state.r[instruction->ilu_temporary], state.ilu,
 					instruction->ilu_mask);
 		}
-		if (instruction->writes_output && output_slot(instruction->output) == OUT_POSITION)
+		if (instruction->writes_output && output_slot(instruction->output) == OUT_POSITION &&
+			(run & (instruction->output_from_ilu ? 2 : 1)))
+		{
 			state.position = write_masked(m, state.position, instruction->output_from_ilu ? state.ilu : state.mac,
 				instruction->output_mask);
+		}
+	}
+	if (sliced && last_capture >= 0)
+	{
+		clip_position = state.position;
+		clip_captured = TRUE;
 	}
 	m->previous = FALSE;
 	return motion_screen(m, clip_captured, clip_position, state.position);
@@ -3361,7 +3583,9 @@ static unsigned int final_input(struct module *m, struct pixel_state *state, con
 
 	if (input->mapping == XGPU_MAP_UNSIGNED_INVERT)
 		return fsub(m, count, constant_splat(m, count, 1.0f), saturate(m, count, value));
-	if (XGPU_HDR_IS_UNCLAMPED(state->program->hdr) && !alpha_portion)
+	if ((XGPU_HDR_IS_UNCLAMPED(state->program->hdr) ||
+		state->options->linear_target == XGPU_SPIRV_LINEAR_SCREEN ||
+		state->options->linear_target == XGPU_SPIRV_LINEAR_ENCODE) && !alpha_portion)
 		return fmax_scalar(m, count, value, 0.0f);
 	return saturate(m, count, value);
 }
@@ -3421,9 +3645,11 @@ static void combiner_stage(struct module *m, struct pixel_state *state, int stag
 		const struct xgpu_combiner_portion *part = &combiner->portions[portion];
 		BOOL alpha = portion == 1;
 		int count = alpha ? 1 : 3;
-		/* (display.hdr's XGPU_HDR_UNCLAMPED: the colour not above, a half
-		float's largest) */
-		float most = !alpha && XGPU_HDR_IS_UNCLAMPED(program->hdr) ? 65504.0f : 1.0f;
+		/* (display.hdr's XGPU_HDR_UNCLAMPED, or pure linear HDR screen copy: the colour not above,
+		a half float's largest) */
+		float most = !alpha && (XGPU_HDR_IS_UNCLAMPED(program->hdr) ||
+			state->options->linear_target == XGPU_SPIRV_LINEAR_SCREEN ||
+			state->options->linear_target == XGPU_SPIRV_LINEAR_ENCODE) ? 65504.0f : 1.0f;
 		unsigned int a, b, c, d;
 
 		a = combiner_input(m, state, &part->inputs[0], alpha, stage, combiner);
@@ -6191,31 +6417,90 @@ shader's result as the game's blend takes it): blended here with the pixel
 drawn over and the key's blend, a glow brightened toward its ceiling, no
 channel taken past what the pixel had or the ceiling, nor below 0,
 destination alpha not past 1 */
+/* Shared 2x double-multiply factor in Halo's gamma space: deadbands +/-0.045 around
+neutral 1.0 (2 * 0.5) so DXT RGB565 / A8Y8 quantized grey borders (15/31=0.484,
+16/31=0.516, 127/255=0.498, 128/255=0.502) evaluate to exact multiplicative identity 1.0
+(zero dark/bright rectangular quad boxes), preserves full carbonized darkening below
+0.955, and softly caps brightening above 1.045 so stacked scorch decals never bleach. */
+static unsigned int double_multiply_factor(struct module *m, unsigned int colour, float boost_gain, float max_factor)
+{
+	unsigned int raw2 = fmul(m, 3, colour, constant_splat(m, 3, 2.0f));
+	unsigned int pos = fmax_scalar(m, 3, fsub(m, 3, raw2, constant_splat(m, 3, 1.045f)), 0.0f);
+	unsigned int neg = fmax_scalar(m, 3, fsub(m, 3, constant_splat(m, 3, 0.955f), raw2), 0.0f);
+	unsigned int boost = fmul(m, 3, pos, constant_splat(m, 3, boost_gain));
+	unsigned int darken = fmul(m, 3, neg, constant_splat(m, 3, 1.0f / 0.955f));
+
+	return fclamp(m, 3, fsub(m, 3, fadd(m, 3, constant_splat(m, 3, 1.0f), boost), darken), 0.0f, max_factor);
+}
+
+static unsigned int linearize_result(struct module *m, unsigned char mode, unsigned int result)
+{
+	unsigned int rgb = xyz(m, result), alpha = extract(m, result, 3);
+	unsigned int pos = fmax_scalar(m, 3, rgb, 0.0f);
+
+	if (mode == XGPU_SPIRV_LINEAR_SCREEN)
+		return vec4_of(m, pos, alpha);
+	if (mode == XGPU_SPIRV_LINEAR_ENCODE)
+		return vec4_of(m, ext2(m, GLSL_POW, m->t_v3, fclamp(m, 3, pos, 0.0f, 1.0f),
+			constant_splat(m, 3, 1.0f / 2.2f)), alpha);
+	if (mode == XGPU_SPIRV_LINEAR_DOUBLE_MUL)
+	{
+		unsigned int factor = double_multiply_factor(m, pos, 0.72f, 1.45f);
+		unsigned int doubled_a = fclamp(m, 1, fmul(m, 1, fmax_scalar(m, 1, alpha, 0.0f),
+			constant_float(m, 2.0f)), 0.0f, 1.0f);
+
+		return vec4_of(m, ext2(m, GLSL_POW, m->t_v3, factor, constant_splat(m, 3, 2.2f)), doubled_a);
+	}
+	/* XGPU_SPIRV_LINEAR_RGB (and legacy XGPU_SPIRV_LINEAR_PREMULT): Halo's
+	 * alpha_multiply_add (ONE, ONE_MINUS_SRC_ALPHA) adds an sRGB reflection/glow
+	 * with an independent alpha attenuation mask, not Porter-Duff premult;
+	 * linearize RGB directly with pow(rgb, 2.2) so low DXT3 alpha never bypasses gamma. */
+	return vec4_of(m, ext2(m, GLSL_POW, m->t_v3, pos, constant_splat(m, 3, 2.2f)), alpha);
+}
+
 static unsigned int hdr_output(struct module *m, unsigned short hdr, unsigned int s,
 	const struct xgpu_spirv_options *options, unsigned int *frag_coord, struct hdr_store *store, unsigned int *read)
 {
+	BOOL linear_hdr = options->linear_target != XGPU_SPIRV_LINEAR_NONE &&
+		options->linear_target != XGPU_SPIRV_LINEAR_ENCODE;
 	int ceiling = XGPU_HDR_CEILING_OF(hdr);
-	float ceiling_value = ceiling == XGPU_HDR_CEILING_WEAPON ? XGPU_HDR_CEILING_WEAPON_VALUE :
+	float ceiling_value = linear_hdr ?
+		(ceiling == XGPU_HDR_CEILING_WEAPON ? 1.75f :
+		ceiling == XGPU_HDR_CEILING_HUD ? 1.5f :
+		ceiling == XGPU_HDR_CEILING_LIGHT ? 3.0f :
+		ceiling == XGPU_HDR_CEILING_NUMERIC ? 2.5f : 1.0f) :
+		(ceiling == XGPU_HDR_CEILING_WEAPON ? XGPU_HDR_CEILING_WEAPON_VALUE :
 		ceiling == XGPU_HDR_CEILING_HUD ? XGPU_HDR_CEILING_HUD_VALUE :
 		ceiling == XGPU_HDR_CEILING_LIGHT ? XGPU_HDR_CEILING_LIGHT_VALUE :
-		ceiling == XGPU_HDR_CEILING_NUMERIC ? XGPU_HDR_CEILING_NUMERIC_VALUE : XGPU_HDR_CEILING_PAPER_WHITE_VALUE;
-	float knee = ceiling == XGPU_HDR_CEILING_LIGHT || ceiling == XGPU_HDR_CEILING_NUMERIC ? XGPU_HDR_EXPAND_LIGHT_KNEE :
-		XGPU_HDR_EXPAND_KNEE;
+		ceiling == XGPU_HDR_CEILING_NUMERIC ? XGPU_HDR_CEILING_NUMERIC_VALUE : XGPU_HDR_CEILING_PAPER_WHITE_VALUE);
+	float knee = linear_hdr ?
+		(ceiling == XGPU_HDR_CEILING_LIGHT || ceiling == XGPU_HDR_CEILING_NUMERIC ? 0.133f : 0.325f) :
+		(ceiling == XGPU_HDR_CEILING_LIGHT || ceiling == XGPU_HDR_CEILING_NUMERIC ? XGPU_HDR_EXPAND_LIGHT_KNEE :
+		XGPU_HDR_EXPAND_KNEE);
+	float numeric_full = linear_hdr ? 0.612f : XGPU_HDR_EXPAND_NUMERIC_FULL;
 	unsigned int d = *read = hdr_destination(m, options, frag_coord, store), v, rgb, had, alpha;
-	/* (a lens flare's blend is its own: its colour times its alpha, added;
-	XGPU_HDR_FLARE) */
-	unsigned int source = fmul(m, 4, s, hdr_factor(m, XGPU_HDR_IS_FLARE(hdr) ? XGPU_BLEND_SOURCE_ALPHA :
-		XGPU_HDR_BLEND_SOURCE(hdr), s, d));
-	unsigned int destination = fmul(m, 4, d, hdr_factor(m, XGPU_HDR_IS_FLARE(hdr) ? XGPU_BLEND_ONE :
-		XGPU_HDR_BLEND_DESTINATION(hdr), s, d));
 
-	switch (XGPU_HDR_BLEND_OPERATION(hdr))
+	if (options->linear_target == XGPU_SPIRV_LINEAR_DOUBLE_MUL)
 	{
-	case XGPU_BLEND_SUBTRACT: v = fsub(m, 4, source, destination); break;
-	case XGPU_BLEND_REVERSE_SUBTRACT: v = fsub(m, 4, destination, source); break;
-	case XGPU_BLEND_MIN: v = ext2(m, GLSL_F_MIN, m->t_v4, s, d); break;
-	case XGPU_BLEND_MAX: v = ext2(m, GLSL_F_MAX, m->t_v4, s, d); break;
-	default: v = fadd(m, 4, source, destination); break;
+		v = fmul(m, 4, d, s);
+	}
+	else
+	{
+		/* (a lens flare's blend is its own: its colour times its alpha, added;
+		XGPU_HDR_FLARE) */
+		unsigned int source = fmul(m, 4, s, hdr_factor(m, XGPU_HDR_IS_FLARE(hdr) ? XGPU_BLEND_SOURCE_ALPHA :
+			XGPU_HDR_BLEND_SOURCE(hdr), s, d));
+		unsigned int destination = fmul(m, 4, d, hdr_factor(m, XGPU_HDR_IS_FLARE(hdr) ? XGPU_BLEND_ONE :
+			XGPU_HDR_BLEND_DESTINATION(hdr), s, d));
+
+		switch (XGPU_HDR_BLEND_OPERATION(hdr))
+		{
+		case XGPU_BLEND_SUBTRACT: v = fsub(m, 4, source, destination); break;
+		case XGPU_BLEND_REVERSE_SUBTRACT: v = fsub(m, 4, destination, source); break;
+		case XGPU_BLEND_MIN: v = ext2(m, GLSL_F_MIN, m->t_v4, s, d); break;
+		case XGPU_BLEND_MAX: v = ext2(m, GLSL_F_MAX, m->t_v4, s, d); break;
+		default: v = fadd(m, 4, source, destination); break;
+		}
 	}
 	v = fmax_scalar(m, 4, v, 0.0f);
 	rgb = xyz(m, v);
@@ -6230,7 +6515,7 @@ static unsigned int hdr_output(struct module *m, unsigned short hdr, unsigned in
 		unsigned int added = fmax_scalar(m, 3, fsub(m, 3, rgb, had), 0.0f);
 		unsigned int added_most = brightest_of(m, added), most = brightest_of(m, rgb), more;
 		unsigned int step = ext3(m, GLSL_SMOOTH_STEP, m->t_float, constant_float(m, knee),
-			constant_float(m, XGPU_HDR_EXPAND_TO_CEILING(ceiling) ? XGPU_HDR_EXPAND_NUMERIC_FULL : 1.0f), most);
+			constant_float(m, XGPU_HDR_EXPAND_TO_CEILING(ceiling) ? numeric_full : 1.0f), most);
 
 		/* (the reach: the ceiling's share of the pixel, or for the
 		weapon's numbers what is left under the ceiling) */
@@ -6615,7 +6900,7 @@ static void decal_outputs(struct module *m, int mode, unsigned int result, unsig
 {
 	unsigned int colour = xyz(m, result), alpha = extract(m, result, 3);
 	unsigned int one = constant_float(m, 1.0f), zero = constant_float(m, 0.0f);
-	unsigned int none = constant_splat(m, 3, 0.0f), drew = constant_v4(m, 0.0f, 0.0f, 0.0f, 1.0f);
+	unsigned int none = constant_splat(m, 3, 0.0f), drew = constant_v4(m, 0.0f, 0.0f, 0.0f, 0.01f);
 	unsigned int gamma = constant_splat(m, 3, 2.2f);
 	unsigned int linear = ext2(m, GLSL_POW, m->t_v3, fmax_scalar(m, 3, colour, 0.0f), gamma);
 	unsigned int factor, mask;
@@ -6626,49 +6911,100 @@ static void decal_outputs(struct module *m, int mode, unsigned int result, unsig
 	case XGPU_SPIRV_DECAL_DOUBLE_MULTIPLY:
 	case XGPU_SPIRV_DECAL_UNDER:
 		/* (the factor in Halo's gamma: C, 2C or lerp(1, C, a); its mask's
-		a or 2a) */
+		a or 2a; discard exact no-op border texels so they never touch
+		decal_light.a and force a full-quad re-compose) */
 		if (mode == XGPU_SPIRV_DECAL_MULTIPLY)
 		{
+			unsigned int neutral_rgb = op1(m, OP_ALL, m->t_bool,
+				op2(m, OP_F_ORD_GREATER_THAN_EQUAL, m->t_bv3, colour, constant_splat(m, 3, 0.996f)));
+			unsigned int neutral_a = compare(m, OP_F_ORD_GREATER_THAN_EQUAL, alpha, constant_float(m, 0.996f));
+
+			discard_if(m, op2(m, OP_LOGICAL_AND, m->t_bool, neutral_rgb, neutral_a));
 			factor = colour;
 			mask = alpha;
 		}
 		else if (mode == XGPU_SPIRV_DECAL_DOUBLE_MULTIPLY)
 		{
-			factor = fmul(m, 3, colour, constant_splat(m, 3, 2.0f));
-			mask = fmul(m, 1, alpha, constant_float(m, 2.0f));
+			unsigned int raw2_a = fmul(m, 1, fmax_scalar(m, 1, alpha, 0.0f), constant_float(m, 2.0f));
+			unsigned int pos_a = fmax_scalar(m, 1, fsub(m, 1, raw2_a, constant_float(m, 1.045f)), 0.0f);
+			unsigned int neg_a = fmax_scalar(m, 1, fsub(m, 1, constant_float(m, 0.955f), raw2_a), 0.0f);
+			unsigned int mask_val = fclamp(m, 1, fsub(m, 1, fadd(m, 1, one, fmul(m, 1, pos_a,
+				constant_float(m, 0.72f))), fmul(m, 1, neg_a, constant_float(m, 1.0f / 0.955f))), 0.0f, 1.37f);
+			unsigned int neutral_rgb, neutral_a;
+
+			factor = double_multiply_factor(m, colour, 0.72f, 1.37f);
+			mask = mask_val;
+			neutral_rgb = op1(m, OP_ALL, m->t_bool,
+				op2(m, OP_F_ORD_LESS_THAN_EQUAL, m->t_bv3,
+					ext1(m, GLSL_F_ABS, m->t_v3, fsub(m, 3, factor, constant_splat(m, 3, 1.0f))),
+					constant_splat(m, 3, 1.0e-4f)));
+			neutral_a = compare(m, OP_F_ORD_LESS_THAN_EQUAL,
+				ext1(m, GLSL_F_ABS, m->t_float, fsub(m, 1, mask, one)), constant_float(m, 1.0e-4f));
+			discard_if(m, op2(m, OP_LOGICAL_AND, m->t_bool, neutral_rgb, neutral_a));
 		}
 		else
 		{
+			discard_if(m, compare(m, OP_F_ORD_LESS_THAN_EQUAL, alpha, constant_float(m, 1.0f / 510.0f)));
 			factor = fadd(m, 3, splat(m, 3, fsub(m, 1, one, alpha)), fmul(m, 3, colour, splat(m, 3, alpha)));
 			mask = one;
 		}
-		factor = vec4_of(m, ext2(m, GLSL_POW, m->t_v3, fmax_scalar(m, 3, factor, 0.0f), gamma), one);
+		{
+			unsigned int lin_factor = ext2(m, GLSL_POW, m->t_v3, fmax_scalar(m, 3, factor, 0.0f), gamma);
+
+			if (mode == XGPU_SPIRV_DECAL_DOUBLE_MULTIPLY)
+			{
+				lin_factor = fclamp(m, 3, fmul(m, 3, lin_factor, constant_splat(m, 3, 0.5f)), 0.0f, 1.0f);
+				mask = fclamp(m, 1, fmul(m, 1, mask, constant_float(m, 0.5f)), 0.0f, 1.0f);
+			}
+			factor = vec4_of(m, lin_factor, one);
+		}
 		store(m, albedo, factor);
 		store(m, decal[0], factor);
 		store(m, decal[1], splat(m, 4, mask));
 		store(m, decal[2], drew);
 		return;
 	case XGPU_SPIRV_DECAL_OVER:
+		discard_if(m, compare(m, OP_F_ORD_LESS_THAN_EQUAL, alpha, constant_float(m, 1.0f / 510.0f)));
 		store(m, albedo, vec4_of(m, linear, alpha));
 		store(m, decal[0], vec4_of(m, none, alpha));
 		break;
 	case XGPU_SPIRV_DECAL_EMISSION:
-		store(m, albedo, vec4_of(m, none, zero));
+	{
+		unsigned int emit_mark;
+
+		discard_if(m, op1(m, OP_ALL, m->t_bool,
+			op2(m, OP_F_ORD_LESS_THAN_EQUAL, m->t_bv3, linear, constant_splat(m, 3, 1.0e-5f))));
+		emit_mark = fclamp(m, 1,
+			fmul(m, 1, fdot(m, linear, constant_splat(m, 3, 1.0f)), constant_float(m, 10000.0f)),
+			0.0f, 1.0f);
+		store(m, albedo, vec4_of(m, none, emit_mark));
 		store(m, decal[0], vec4_of(m, linear, zero));
 		break;
+	}
 	case XGPU_SPIRV_DECAL_PREMULTIPLIED:
+		discard_if(m, compare(m, OP_F_ORD_LESS_THAN_EQUAL, alpha, constant_float(m, 1.0f / 510.0f)));
 		store(m, albedo, vec4_of(m, none, alpha));
 		store(m, decal[0], vec4_of(m, linear, alpha));
 		break;
 	default:
+	{
+		unsigned int no_light = op1(m, OP_ALL, m->t_bool,
+			op2(m, OP_F_ORD_LESS_THAN_EQUAL, m->t_bv3, linear, constant_splat(m, 3, 1.0e-5f)));
+
+		if (mode == XGPU_SPIRV_DECAL_PREMULTIPLIED_LIGHT)
+			discard_if(m, op2(m, OP_LOGICAL_AND, m->t_bool, no_light,
+				compare(m, OP_F_ORD_LESS_THAN_EQUAL, alpha, constant_float(m, 1.0f / 510.0f))));
+		else
+			discard_if(m, no_light);
 		/* (LIGHT, LIGHT_SUBTRACT, PREMULTIPLIED_LIGHT: the albedo and emission
 		x (1 - a) for the last, as they are for the others (added 0)) */
 		store(m, albedo, vec4_of(m, none, mode == XGPU_SPIRV_DECAL_PREMULTIPLIED_LIGHT ? alpha : zero));
 		store(m, decal[0], vec4_of(m, none, mode == XGPU_SPIRV_DECAL_PREMULTIPLIED_LIGHT ? alpha : zero));
 		store(m, decal[1], constant_v4(m, 0.0f, 0.0f, 0.0f, 0.0f));
 		store(m, decal[2], vec4_of(m, mode == XGPU_SPIRV_DECAL_LIGHT_SUBTRACT ?
-			fsub(m, 3, none, linear) : linear, one));
+			fsub(m, 3, none, linear) : linear, constant_float(m, 0.01f)));
 		return;
+	}
 	}
 	/* (the specular left: unwritten) */
 	store(m, decal[1], constant_v4(m, 0.0f, 0.0f, 0.0f, 0.0f));
@@ -6682,6 +7018,10 @@ BOOL xgpu_spirv_pixel_shader(const struct xgpu_pixel_program *program, const str
 	static const char *const texture_names[] = { "tex0", "tex1", "tex2", "tex3" };
 	struct module m;
 	struct pixel_state state;
+	BOOL projection = options->linear_target != XGPU_SPIRV_LINEAR_NONE &&
+		options->linear_target != XGPU_SPIRV_LINEAR_ENCODE &&
+		program->stages[0].mode == XGPU_TEXTURE_PROJECT2D &&
+		program->stages[1].mode == XGPU_TEXTURE_PROJECT2D;
 	BOOL environment = program->dynamic_lights == XGPU_DYNAMIC_LIGHTS_ENVIRONMENT;
 	/* (display.ambient_occlusion "world": the light the occlusion found in
 	the world multiplies, at the pixel's position: xgpu.h; none without
@@ -6757,7 +7097,9 @@ BOOL xgpu_spirv_pixel_shader(const struct xgpu_pixel_program *program, const str
 	state.program = program;
 	state.options = options;
 	module_begin(&m, EXECUTION_MODEL_FRAGMENT);
-	if (world || environment || lt_forward)
+	if (projection)
+		declare_uniforms_members(&m, U_COUNT + 3);
+	else if (world || environment || lt_forward)
 		declare_uniforms_world(&m, environment);
 	else
 		declare_uniforms(&m);
@@ -7361,8 +7703,10 @@ BOOL xgpu_spirv_pixel_shader(const struct xgpu_pixel_program *program, const str
 	if (!program->source_blend && (program->hdr & XGPU_HDR_LIGHTS))
 		result = vec4_of(&m, fclamp(&m, 3, xyz(&m, result), 0.0f, XGPU_HDR_LIGHTS_WHITE_VALUE),
 			saturate(&m, 1, extract(&m, result, 3)));
-	/* (a screen effect's pass, the view's light past white kept) */
-	else if (!program->source_blend && XGPU_HDR_IS_UNCLAMPED(program->hdr))
+	/* (a screen effect's pass, or pure linear HDR screen copy: the view's light past white kept) */
+	else if (!program->source_blend && (XGPU_HDR_IS_UNCLAMPED(program->hdr) ||
+		options->linear_target == XGPU_SPIRV_LINEAR_SCREEN ||
+		options->linear_target == XGPU_SPIRV_LINEAR_ENCODE))
 		result = vec4_of(&m, fmax_scalar(&m, 3, xyz(&m, result), 0.0f), saturate(&m, 1, extract(&m, result, 3)));
 	else
 		result = saturate(&m, 4, result);
@@ -7403,7 +7747,44 @@ BOOL xgpu_spirv_pixel_shader(const struct xgpu_pixel_program *program, const str
 		}
 		result = fmul(&m, 4, result, factor);
 	}
-	else if (XGPU_HDR_SHADER_BLENDS(program->hdr) && !options->glass_layer && !state.refract_normal)
+	if (options->linear_target != XGPU_SPIRV_LINEAR_NONE && !state.refract_normal &&
+		!options->glass_layer && !options->decal_gbuffer)
+	{
+		result = linearize_result(&m, options->linear_target, result);
+		if (projection)
+		{
+			/* Stage 1 is the unscrolled body/hair UV. Only these two marked
+			 * draws get the filtered scan and data carrier. Keep blend alpha. */
+			unsigned int key = extract(&m, uniform(&m, U_DRAW_MATERIAL, -1), 2);
+			unsigned int body = compare(&m, OP_F_ORD_EQUAL, key, constant_float(&m, -4091.0f));
+			unsigned int hair = compare(&m, OP_F_ORD_EQUAL, key, constant_float(&m, -4092.0f));
+			unsigned int modulated = local(&m, &state.locals, m.t_v4), merge;
+			unsigned int uv, x, y, carrier, data, fade, weight, gain, rgb, shoulder;
+			store(&m, modulated, result);
+			selection_begin(&m, op2(&m, OP_LOGICAL_OR, m.t_bool, body, hair), &merge);
+			uv = pixel_input(&m, &state, state.in_t[1], m.t_v4);
+			x = extract(&m, uv, 0);
+			y = extract(&m, uv, 1);
+			carrier = ext1(&m, GLSL_SIN, m.t_float, fmul(&m, 1, y, constant_float(&m, 804.24772f)));
+			data = ext1(&m, GLSL_SIN, m.t_float, fadd(&m, 1,
+				fmul(&m, 1, x, constant_float(&m, 376.99112f)),
+				fmul(&m, 1, y, constant_float(&m, 182.21237f))));
+			fade = ext3(&m, GLSL_SMOOTH_STEP, m.t_float, constant_float(&m, 0.0012f),
+				constant_float(&m, 0.0037f), ext2(&m, GLSL_F_MAX, m.t_float,
+				op1(&m, OP_FWIDTH, m.t_float, x), op1(&m, OP_FWIDTH, m.t_float, y)));
+			weight = fselect(&m, hair, constant_float(&m, .054f), constant_float(&m, .087f));
+			weight = fmul(&m, 1, weight, fsub(&m, 1, constant_float(&m, 1.f), fade));
+			rgb = xyz(&m, result);
+			shoulder = fmax_scalar(&m, 1, fsub(&m, 1, brightest_of(&m, rgb), constant_float(&m, .52f)), 0.f);
+			gain = fdiv(&m, 1, fadd(&m, 1, constant_float(&m, .974f), fmul(&m, 1, weight,
+				fadd(&m, 1, carrier, fmul(&m, 1, constant_float(&m, .31f), data)))),
+				fadd(&m, 1, constant_float(&m, 1.f), fmul(&m, 1, constant_float(&m, .44f), shoulder)));
+			store(&m, modulated, vec4_of(&m, fscale(&m, 3, rgb, gain), extract(&m, result, 3)));
+			selection_end(&m, merge);
+			result = load(&m, m.t_v4, modulated);
+		}
+	}
+	if (!program->source_blend && XGPU_HDR_SHADER_BLENDS(program->hdr) && !options->glass_layer && !state.refract_normal)
 	{
 		/* (no discard between the interlock's begin and end) */
 		if (zsprite_hidden && options->interlock)
@@ -7668,7 +8049,7 @@ a ray has no footprint), as GLSL:
 
 bool passes = true;
 if (rayQueryGetIntersectionGeometryIndexEXT(q, false) == 1) {
-  uint mesh = rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, false) & 0xFFF;
+  uint mesh = (rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, false) >> 2) & 0xFFF;
   uint prim = rayQueryGetIntersectionPrimitiveIndexEXT(q, false) + table[mesh * 4 + 3];
   uint corners = table[mesh * 4] + prim * 3, attributes = table[mesh * 4 + 1];
   uint material = (table[table[mesh * 4 + 2] + prim / 2] >> (prim % 2 * 16)) & 0xFFFF, at = MATERIALS + material * 16;
@@ -7751,8 +8132,9 @@ static unsigned int rt_candidate_commits(struct module *m, struct words *locals,
 	store(m, passes, constant_float(m, 1.0f));
 	selection_begin(m, op2(m, OP_I_EQUAL, m->t_bool, op2(m, OP_RAY_QUERY_GET_INTERSECTION_GEOMETRY_INDEX, m->t_uint, query,
 		candidate), constant_uint(m, 1)), &merge);
-	mesh = uand(m, op2(m, OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_SHADER_BINDING_TABLE_RECORD_OFFSET, m->t_uint, query,
-		candidate), constant_uint(m, XGPU_SPIRV_RT_HIT_MESHES - 1));
+	mesh = uand(m, op2(m, OP_SHIFT_RIGHT_LOGICAL, m->t_uint,
+		op2(m, OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_SHADER_BINDING_TABLE_RECORD_OFFSET, m->t_uint, query,
+			candidate), constant_uint(m, 2)), constant_uint(m, XGPU_SPIRV_RT_HIT_MESHES - 1));
 	record = op2(m, OP_SHIFT_LEFT_LOGICAL, m->t_uint, mesh, constant_uint(m, 2));
 	primitive = uadd(m, op2(m, OP_RAY_QUERY_GET_INTERSECTION_PRIMITIVE_INDEX, m->t_uint, query, candidate),
 		rt_hit_word(m, uadd(m, record, constant_uint(m, 3))));
@@ -7935,8 +8317,9 @@ static unsigned int rt_reflection_texel(struct module *m, struct pixel_state *st
 	label_at(m, merge);
 	kind = op2(m, OP_RAY_QUERY_GET_INTERSECTION_TYPE, m->t_uint, query, committed);
 	/* (the hit's mesh, and its attributes: 0 a mesh of triangles alone) */
-	mesh = uand(m, op2(m, OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_SHADER_BINDING_TABLE_RECORD_OFFSET, m->t_uint, query,
-		committed), constant_uint(m, XGPU_SPIRV_RT_HIT_MESHES - 1));
+	mesh = uand(m, op2(m, OP_SHIFT_RIGHT_LOGICAL, m->t_uint,
+		op2(m, OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_SHADER_BINDING_TABLE_RECORD_OFFSET, m->t_uint, query,
+			committed), constant_uint(m, 2)), constant_uint(m, XGPU_SPIRV_RT_HIT_MESHES - 1));
 	record = op2(m, OP_SHIFT_LEFT_LOGICAL, m->t_uint, mesh, constant_uint(m, 2));
 	selection_begin(m, op2(m, OP_I_NOT_EQUAL, m->t_bool, kind, constant_uint(m, 0)), &hit_merge);
 	attributes = rt_hit_word(m, uadd(m, record, constant_uint(m, 1)));
@@ -9612,8 +9995,9 @@ static void rt_bounce_hit(struct module *m, unsigned int query, unsigned int d, 
 	int corner;
 
 	rt_hits_declare(m);
-	mesh = uand(m, op2(m, OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_SHADER_BINDING_TABLE_RECORD_OFFSET, m->t_uint, query,
-		committed), constant_uint(m, XGPU_SPIRV_RT_HIT_MESHES - 1));
+	mesh = uand(m, op2(m, OP_SHIFT_RIGHT_LOGICAL, m->t_uint,
+		op2(m, OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_SHADER_BINDING_TABLE_RECORD_OFFSET, m->t_uint, query,
+			committed), constant_uint(m, 2)), constant_uint(m, XGPU_SPIRV_RT_HIT_MESHES - 1));
 	record = op2(m, OP_SHIFT_LEFT_LOGICAL, m->t_uint, mesh, constant_uint(m, 2));
 	/* (an alpha-tested triangle's index past the opaque ones: geometry 1) */
 	alpha_tested = op2(m, OP_I_EQUAL, m->t_bool, op2(m, OP_RAY_QUERY_GET_INTERSECTION_GEOMETRY_INDEX, m->t_uint, query,
@@ -11767,12 +12151,21 @@ static unsigned int water_refraction(struct module *m, struct pixel_state *state
 		operands_own[2] = IMAGE_OPERANDS_LOD;
 		operands_own[3] = zero;
 		own = op(m, OP_IMAGE_SAMPLE_EXPLICIT_LOD, m->t_v4, 4, operands_own);
-		mixed = ext3(m, GLSL_F_MIX, m->t_v3,
-			ext2(m, GLSL_POW, m->t_v3, fmax_scalar(m, 3, xyz(m, own), 0.0f), constant_splat(m, 3, 2.2f)),
-			ext2(m, GLSL_POW, m->t_v3, fmax_scalar(m, 3, xyz(m, texel), 0.0f), constant_splat(m, 3, 2.2f)),
-			splat(m, 3, share));
-		texel = vec4_of(m, ext2(m, GLSL_POW, m->t_v3, fmax_scalar(m, 3, mixed, 0.0f), constant_splat(m, 3, 1.0f / 2.2f)),
-			extract(m, texel, 3));
+		if (state->options->linear_target != XGPU_SPIRV_LINEAR_NONE)
+		{
+			mixed = ext3(m, GLSL_F_MIX, m->t_v3, fmax_scalar(m, 3, xyz(m, own), 0.0f),
+				fmax_scalar(m, 3, xyz(m, texel), 0.0f), splat(m, 3, share));
+			texel = vec4_of(m, mixed, extract(m, texel, 3));
+		}
+		else
+		{
+			mixed = ext3(m, GLSL_F_MIX, m->t_v3,
+				ext2(m, GLSL_POW, m->t_v3, fmax_scalar(m, 3, xyz(m, own), 0.0f), constant_splat(m, 3, 2.2f)),
+				ext2(m, GLSL_POW, m->t_v3, fmax_scalar(m, 3, xyz(m, texel), 0.0f), constant_splat(m, 3, 2.2f)),
+				splat(m, 3, share));
+			texel = vec4_of(m, ext2(m, GLSL_POW, m->t_v3, fmax_scalar(m, 3, mixed, 0.0f), constant_splat(m, 3, 1.0f / 2.2f)),
+				extract(m, texel, 3));
+		}
 	}
 	colour = select_n(m, 3, compare(m, OP_F_ORD_GREATER_THAN, fdot(m, t, t), zero), xyz(m, texel),
 		constant_splat(m, 3, 0.0f));

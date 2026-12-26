@@ -1,0 +1,357 @@
+// Wavefront PT Stage 1C (Wave 38A): Specialized Single-RayQuery Compacted DI Shadow Visibility.
+// Decouples ALL rayQueryEXT shadow rays (ReSTIR DI + Sun + Changing/Flashlight) out of
+// lt2_pt_wf_di_shade_unified.comp so Stage 1B runs as a pure compute shader at 2-2.5x higher
+// VGPR occupancy, while Stage 1C executes 100%-warp-packed indirect shadow rays via a single
+// fused opaque+cutout+glass rayQueryEXT traversal (cutting TLAS traversals 2->1 on glass maps
+// with zero cone-footprint/to_world overhead and specialization dead-stripping of dead paths).
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#ifdef LT_RQ_PROCEED_FIRST
+#extension GL_EXT_control_flow_attributes : require
+#endif
+#define LT2_OWN uvec4 seed; ivec4 full_corners; ivec4 read; uvec4 wf;
+#include "lt2_common.glsl"
+#include "lt2_lights.glsl"
+#include "lt2_pt_light_change.glsl"
+#define WF_NEED_RAY_OPS
+#define WF_NO_PRIMARY_VIS
+#include "lt2_pt_wf_common.glsl"
+#include "lt2_ray_vis.glsl"
+
+/* Must match lt2_pt_wf_di_helpers.glsl (bit 30 = VERIFIED_CLEAR; bit 31 is GI_DEFER). */
+#ifndef WF_DI_PACK_VERIFIED
+#define WF_DI_PACK_VERIFIED 0x40000000u
+#endif
+
+// Specialization constant bitmask (pt_wavefront.c "@<hex>"):
+//   bit 0 (1): HAS_SUN      - compile inline_sun fast path, sun kind==1 & saw_sun ballot
+//   bit 1 (2): HAS_CHANGING - compile changing/flashlight path-skip traversal & chg/fl accumulators
+//   bit 2 (4): PRIM_RAD     - compile WF_IMG_PRIM_RAD vs LT2_IMAGE_FINAL output path
+layout(constant_id = 0) const uint LT2_SPEC_FLAGS = 0x7u;
+#define SPEC_HAS_SUN      ((LT2_SPEC_FLAGS & 1u) != 0u)
+#define SPEC_HAS_CHANGING ((LT2_SPEC_FLAGS & 2u) != 0u)
+#define SPEC_PRIM_RAD     ((LT2_SPEC_FLAGS & 4u) != 0u)
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+void main()
+{
+    uint max_jobs = own.wf.z >> 1u;
+    uint total = min(lt2_buffers[WF_BUF_COUNTS].words[279], max_jobs);
+    uint job_id = (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * 64u + gl_LocalInvocationIndex;
+    bool active_job = job_id < total;
+
+    // Hoist dispatch-uniform metadata once per warp (zero per-ray SSBO/image reloads).
+    bool has_glass = wf_has_glass();
+    float sun0_reach = 0.0;
+    if (SPEC_HAS_SUN)
+    {
+        float sw = texelFetch(lt2_float[LT2_IMAGE_LIGHTS], ivec2(0, 0), 0).w;
+        sun0_reach = sw > 0.0 ? sw : LT2_SUN_TOOL_REACH;
+    }
+    bool regir_bvh_ok = false;
+    uint bvh_lamp_count = 0u;
+    if ((own.seed.w & (WF_FLAG_LAMP_GRID | PT_FLAG_REGIR_VIS)) ==
+        (WF_FLAG_LAMP_GRID | PT_FLAG_REGIR_VIS) &&
+        lt2_buffers[WF_BUF_LAMP_GRID].words[0u] == WF_LAMP_BVH_MAGIC &&
+        lt2_buffers[WF_BUF_LAMP_GRID].words[5u] != 0u)
+    {
+        bvh_lamp_count = lt2_buffers[WF_BUF_LAMP_GRID].words[1u];
+        regir_bvh_ok = bvh_lamp_count > 0u;
+    }
+
+    bool saw_sun = false;
+
+    if (active_job)
+    {
+        uint rbase = job_id * 4u;
+        vec3 origin = vec3(
+            uintBitsToFloat(lt2_buffers[WF_BUF_RESULTS].words[rbase + 0u]),
+            uintBitsToFloat(lt2_buffers[WF_BUF_RESULTS].words[rbase + 1u]),
+            uintBitsToFloat(lt2_buffers[WF_BUF_RESULTS].words[rbase + 2u]));
+        uint px_meta = lt2_buffers[WF_BUF_RESULTS].words[rbase + 3u];
+        ivec2 di_px = ivec2(int(px_meta & 0x1FFFu), int((px_meta >> 13u) & 0x1FFFu));
+        bool first_person = (px_meta & (1u << 26u)) != 0u;
+        bool has_di_ray = (px_meta & (1u << 28u)) != 0u;
+        uint n_vis = (px_meta >> 29u) & 0x7u;
+
+        uint mbase = job_id * 2u;
+        uint m0 = lt2_buffers[WF_BUF_MODEL_META].words[mbase + 0u];
+        uint m1 = lt2_buffers[WF_BUF_MODEL_META].words[mbase + 1u];
+        // n_vis == 0 sentinel: inline single-sun matte outdoor job (pre-lifted origin in
+        // WF_BUF_RESULTS, oct sun dir in m0, diffuse rgb9e5 in m1; zero WF_BUF_HITS traffic).
+        bool inline_sun = SPEC_HAS_SUN && SPEC_PRIM_RAD && (n_vis == 0u);
+        uint loop_n = inline_sun ? 1u : n_vis;
+        uint ray_base = inline_sun ? 0u : (m0 & 0x01FFFFFFu);
+        float roughness = inline_sun ? 1.0 : (float((m0 >> 25u) & 0x3Fu) * (1.0 / 63.0));
+        vec3 face = inline_sun ? vec3(0.0) : lt2_unfold(unpackSnorm2x16(m1));
+
+        wf_ray_mask = wf_path_mask_fp(first_person);
+
+        vec3 diffuse = vec3(0.0);
+        vec3 specular = vec3(0.0);
+        vec3 chg_d = vec3(0.0);
+        vec3 chg_s = vec3(0.0);
+        vec3 fl_d = vec3(0.0);
+        vec3 fl_s = vec3(0.0);
+        bool had_chg = false;
+
+#ifdef LT_RQ_PROCEED_FIRST
+        [[dont_unroll]]
+#endif
+        for (uint i = 0u; i < loop_n; ++i)
+        {
+            uint dir_pk;
+            float tmax;
+            vec3 ld;
+            vec3 ls;
+            uint w4 = 0u;
+            uint w5 = 1u;
+            bool is_di;
+            uint kind;
+
+            if (inline_sun)
+            {
+                dir_pk = m0;
+                tmax = sun0_reach;
+                ld = wf_unpack_rgb9e5(m1);
+                ls = vec3(0.0);
+                is_di = false;
+                kind = 1u;
+            }
+            else
+            {
+                uint hb = (ray_base + i) * 6u;
+                dir_pk = lt2_buffers[WF_BUF_HITS].words[hb + 0u];
+                tmax = uintBitsToFloat(lt2_buffers[WF_BUF_HITS].words[hb + 1u]);
+                ld = wf_unpack_rgb9e5(lt2_buffers[WF_BUF_HITS].words[hb + 2u]);
+                ls = wf_unpack_rgb9e5(lt2_buffers[WF_BUF_HITS].words[hb + 3u]);
+                w4 = lt2_buffers[WF_BUF_HITS].words[hb + 4u];
+                w5 = lt2_buffers[WF_BUF_HITS].words[hb + 5u];
+
+                is_di = has_di_ray && (i == 0u);
+                kind = is_di ? 0u : (w5 & 3u);
+
+                // Base carry slot (already-verified own_verified_clear DI radiance): zero ray trace.
+                if ((SPEC_HAS_SUN || SPEC_HAS_CHANGING) && !is_di && kind == 0u)
+                {
+                    if (!any(isnan(ld)) && !any(isinf(ld)))
+                        diffuse += max(ld, vec3(0.0));
+                    if (!any(isnan(ls)) && !any(isinf(ls)))
+                        specular += max(ls, vec3(0.0));
+                    continue;
+                }
+            }
+
+            vec3 through = vec3(0.0);
+            if (tmax > 0.0)
+            {
+                vec3 rdir = lt2_unfold(unpackSnorm2x16(dir_pk));
+                vec3 rorig = origin;
+                if (SPEC_HAS_SUN && !inline_sun && !is_di && kind == 1u)
+                    rorig += face * uintBitsToFloat(w4);
+
+                if (SPEC_HAS_CHANGING)
+                {
+                    uvec3 skip = uvec3(0u);
+                    uint emitter = 0u;
+                    bool fp_self = false;
+                    if (!is_di && kind >= 2u)
+                    {
+                        uint row = w4 & 0xFFFFu;
+                        uint owner = w4 >> 16u;
+                        fp_self = (w5 & 4u) != 0u;
+                        Lt2LightMore m = lt2_light_more(row);
+                        bool carried = m.carrier != 0u && m.emitter == 0u &&
+                            (m.flags & (LT2_LIGHT_FLAG_FLASHLIGHT | LT2_LIGHT_FLAG_FIRST_PERSON)) == 0u;
+                        skip = carried ? uvec3(0u) : uvec3(m.owner, m.carrier, fp_self ? owner : 0u);
+                        emitter = carried ? (WF_EMITTER_OBJECT | m.carrier) : m.emitter;
+                    }
+                    uint saved_mask = wf_ray_mask;
+                    if (fp_self)
+                        wf_ray_mask &= ~LT2_PATH_MASK_FIRST_PERSON;
+                    through = lt2_ray_vis_path_fused_glass(rorig, rdir, tmax, skip, emitter, has_glass);
+                    wf_ray_mask = saved_mask;
+                }
+                else
+                {
+                    through = lt2_ray_vis_fused_glass(rorig, rdir, tmax, has_glass);
+                }
+            }
+
+            if (any(isnan(through)) || any(isinf(through)))
+                through = vec3(0.0);
+            through = max(through, vec3(0.0));
+            if (inline_sun)
+            {
+                if (wf_luminance(through) > 0.0)
+                {
+                    saw_sun = true;
+                    vec3 add_d = ld * through;
+                    if (!any(isnan(add_d)) && !any(isinf(add_d)))
+                        diffuse = max(add_d, vec3(0.0));
+                }
+                break;
+            }
+            vec3 add_d = ld * through;
+            vec3 add_s = ls * through;
+            if (any(isnan(add_d)) || any(isinf(add_d))) add_d = vec3(0.0);
+            if (any(isnan(add_s)) || any(isinf(add_s))) add_s = vec3(0.0);
+            add_d = max(add_d, vec3(0.0));
+            add_s = max(add_s, vec3(0.0));
+
+            if (is_di)
+            {
+                bool vis_hit = wf_luminance(through) > 0.0;
+                if (regir_bvh_ok && tmax > 0.0 &&
+                    ((uint(di_px.x) + uint(di_px.y) * 3u + own.seed.x) & 3u) == 0u)
+                {
+                    uint lamp_idx = w4 & 0xFFFFu;
+                    if (lamp_idx < bvh_lamp_count)
+                    {
+                        bool cell_ok;
+                        uint cid = wf_regir_cell_id(origin, face, cell_ok);
+                        if (cell_ok)
+                        {
+                            uint sid = wf_lamp_bvh_subtree(lamp_idx);
+                            uint word_off = (vis_hit ? 0u : 2u) + (sid >> 5u);
+                            uint bit = 1u << (sid & 31u);
+                            uint vidx = cid * 4u + word_off;
+                            if ((lt2_buffers[PT_BUF_REGIR_VIS_CURR].words[vidx] & bit) == 0u)
+                                atomicOr(lt2_buffers[PT_BUF_REGIR_VIS_CURR].words[vidx], bit);
+                        }
+                    }
+                }
+                if (vis_hit)
+                {
+                    bool clear_all = through.r >= 0.999 && through.g >= 0.999 && through.b >= 0.999;
+                    uint ry = clear_all ? w5 : (w5 & ~WF_DI_PACK_VERIFIED);
+                    imageStore(lt2_uint_out[WF_IMG_DI_RES_CURR], di_px, uvec4(w4, ry, 0u, 0u));
+                    diffuse += add_d;
+                    specular += add_s;
+                }
+                else
+                {
+                    imageStore(lt2_uint_out[WF_IMG_DI_RES_CURR], di_px, uvec4(0u));
+                }
+            }
+            else if (SPEC_HAS_SUN && kind == 1u)
+            {
+                if (wf_luminance(through) > 0.0)
+                {
+                    saw_sun = true;
+                    diffuse += add_d;
+                    specular += add_s;
+                }
+            }
+            else if (SPEC_HAS_CHANGING && kind == 2u)
+            {
+                chg_d += add_d;
+                chg_s += add_s;
+                had_chg = true;
+            }
+            else if (SPEC_HAS_CHANGING)
+            {
+                fl_d += add_d;
+                fl_s += add_s;
+            }
+        }
+
+        if (inline_sun)
+        {
+            if (any(isnan(diffuse)) || any(isinf(diffuse))) diffuse = vec3(0.0);
+            diffuse = max(diffuse, vec3(0.0));
+            if ((own.seed.w & WF_FLAG_PLAYABLE) != 0u)
+            {
+                float d_lum = wf_luminance(diffuse);
+                if (d_lum > 16.0)
+                {
+                    float d_ex = d_lum - 16.0;
+                    diffuse *= (16.0 + d_ex / (1.0 + d_ex * (1.0 / 16.0))) / d_lum;
+                }
+            }
+            imageStore(lt2_uint_out[WF_IMG_PRIM_RAD], di_px,
+                uvec4(wf_pack_rgb9e5(diffuse), 0u, 0u, 0u));
+        }
+        else
+        {
+            if (SPEC_HAS_CHANGING)
+            {
+                if (had_chg && (own.seed.w & WF_FLAG_PLAYABLE) != 0u)
+                {
+                    float d_lum = wf_luminance(chg_d);
+                    if (d_lum > 10.0)
+                    {
+                        float ex = d_lum - 10.0;
+                        chg_d *= (10.0 + ex / (1.0 + ex * (1.0 / 6.0))) / d_lum;
+                    }
+                    float s_lum = wf_luminance(chg_s);
+                    if (s_lum > 2.5)
+                    {
+                        float ex = s_lum - 2.5;
+                        chg_s *= (2.5 + ex / (1.0 + ex * (1.0 / 1.5))) / s_lum;
+                    }
+                }
+                chg_d += fl_d;
+                chg_s += fl_s;
+                diffuse += chg_d;
+                specular += chg_s;
+            }
+
+            if (any(isnan(diffuse)) || any(isinf(diffuse))) diffuse = vec3(0.0);
+            if (any(isnan(specular)) || any(isinf(specular))) specular = vec3(0.0);
+            diffuse = max(diffuse, vec3(0.0));
+            specular = max(specular, vec3(0.0));
+
+            // Gentle C1-smooth Reinhard luminance knee above 16.0 on final primary radiance
+            // output — never clamping WF_IMG_DI_RES_CURR.
+            if ((own.seed.w & WF_FLAG_PLAYABLE) != 0u)
+            {
+                float d_lum = wf_luminance(diffuse);
+                if (d_lum > 16.0)
+                {
+                    float d_ex = d_lum - 16.0;
+                    diffuse *= (16.0 + d_ex / (1.0 + d_ex * (1.0 / 16.0))) / d_lum;
+                }
+                float s_knee = mix(12.0, 4.0, smoothstep(0.10, 0.35, roughness));
+                float s_lum = wf_luminance(specular);
+                if (s_lum > s_knee)
+                {
+                    float s_ex = s_lum - s_knee;
+                    specular *= (s_knee + s_ex / (1.0 + s_ex / s_knee)) / s_lum;
+                }
+            }
+
+            if (SPEC_PRIM_RAD)
+            {
+                imageStore(lt2_uint_out[WF_IMG_PRIM_RAD], di_px,
+                    uvec4(wf_pack_rgb9e5(diffuse), wf_pack_rgb9e5(specular), 0u, 0u));
+            }
+            else
+            {
+                bool playable = (own.seed.w & WF_FLAG_PLAYABLE) != 0u;
+                bool rr = (own.seed.w & WF_FLAG_RR) != 0u;
+                bool weapon_history = !rr && first_person && playable;
+                vec2 weapon_light = SPEC_HAS_CHANGING
+                    ? vec2(wf_luminance(chg_d), wf_luminance(chg_s)) : vec2(0.0);
+                float d_alpha = weapon_history ? pt_change_pack(weapon_light) : 0.0;
+                float s_alpha = playable ? roughness : 1.0;
+                ivec2 offset = ivec2(pass.size.x, 0);
+                imageStore(lt2_float_out[LT2_IMAGE_FINAL], di_px, vec4(diffuse, d_alpha));
+                imageStore(lt2_float_out[LT2_IMAGE_FINAL], di_px + offset, vec4(specular, s_alpha));
+            }
+        }
+    }
+
+    if (SPEC_HAS_SUN)
+    {
+        uint curr_vis = 272u + (own.seed.x & 1u) * 2u;
+        if (any(notEqual(subgroupBallot(saw_sun), uvec4(0u))) && subgroupElect())
+        {
+            lt2_buffers[WF_BUF_COUNTS].words[13] = 1u;
+            lt2_buffers[WF_BUF_COUNTS].words[curr_vis + 1u] = 1u;
+        }
+    }
+}

@@ -62,7 +62,7 @@ bool lt2_vis_alpha_passes(rayQueryEXT q, vec3 d, vec2 cone)
 {
     if (rayQueryGetIntersectionGeometryIndexEXT(q, false) != 1)
         return true;
-    uint mesh = uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, false)) & (HIT_MESHES - 1u);
+    uint mesh = LT2_SBT_MESH(uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, false)));
     uint record = mesh << 2;
     uint primitive = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, false)) + table.words[record + 3u];
     uint material_word = table.words[table.words[record + 2u] + (primitive >> 1)];

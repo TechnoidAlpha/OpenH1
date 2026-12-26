@@ -71,6 +71,7 @@ half floats, rows from the first.
 #include "host.h"
 #include "xgpu_vulkan.h"
 #include "xgpu_vulkan_lt.h"
+#include "xgpu_vulkan_lt_sky_atmo.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -111,6 +112,9 @@ static struct
 	struct xgpu_vulkan_image *map, *other, *work, *dump, *same[SKY_SAME_STEPS];
 	/* 1024x1024 RGBA16F octahedral radiance map with 11 hardware mip levels */
 	struct xgpu_vulkan_image *radiance_mip;
+	/* 1024x1024 RGBA16F raw captured celestials+scenery octahedral map (Track 2 physical sky) */
+	struct xgpu_vulkan_image *env_raw;
+	uint64_t capture_gen;
 	/* (radiance: MAP's, its rgb alone) */
 	struct xgpu_vulkan_pipeline_description pass, radiance, copy;
 	unsigned generation;
@@ -139,7 +143,7 @@ static struct xgpu_vulkan_image *sky_image_of(struct xgpu_vulkan_image *image, u
 	memset(&description, 0, sizeof(description));
 	description.type = XGPU_VULKAN_IMAGE_2D;
 	description.format = format;
-	description.usage = XGPU_VULKAN_USAGE_SAMPLED | XGPU_VULKAN_USAGE_TARGET;
+	description.usage = XGPU_VULKAN_USAGE_SAMPLED | XGPU_VULKAN_USAGE_TARGET | XGPU_VULKAN_USAGE_COMPUTE;
 	description.width = width;
 	description.height = height;
 	description.depth_or_layers = 1;
@@ -152,6 +156,18 @@ static struct xgpu_vulkan_image *sky_image(struct xgpu_vulkan_image *image, uint
 	return sky_image_of(image, format, SKY_WIDTH, SKY_HEIGHT);
 }
 
+static struct xgpu_vulkan_image *sky_map_image(struct xgpu_vulkan_image *image)
+{
+	if (image)
+		return image;
+	/* LT2_IMAGE_SKY is read by Window-2 async compute (weather_precip fallback):
+	 * allocate CONCURRENT when async compute images are available (safe no-op otherwise). */
+	xgpu_vulkan_image_async_hint(1);
+	image = sky_image(NULL, XGPU_VULKAN_FORMAT_RGBA32F);
+	xgpu_vulkan_image_async_hint(0);
+	return image;
+}
+
 static struct xgpu_vulkan_image *sky_mip_image(struct xgpu_vulkan_image *image)
 {
 	struct xgpu_vulkan_image_description description;
@@ -161,12 +177,17 @@ static struct xgpu_vulkan_image *sky_mip_image(struct xgpu_vulkan_image *image)
 	memset(&description, 0, sizeof(description));
 	description.type = XGPU_VULKAN_IMAGE_2D;
 	description.format = XGPU_VULKAN_FORMAT_RGBA16F;
-	description.usage = XGPU_VULKAN_USAGE_SAMPLED | XGPU_VULKAN_USAGE_TARGET;
+	description.usage = XGPU_VULKAN_USAGE_SAMPLED | XGPU_VULKAN_USAGE_TARGET | XGPU_VULKAN_USAGE_COMPUTE;
 	description.width = SKY_MIP_SIZE;
 	description.height = SKY_MIP_SIZE;
 	description.depth_or_layers = 1;
 	description.levels = SKY_MIP_LEVELS;
-	return xgpu_vulkan_image_create(&description);
+	/* LT2_IMAGE_SKY_MIP is read directly by Window-2 async compute (weather_precip):
+	 * allocate CONCURRENT when async compute images are available (safe no-op otherwise). */
+	xgpu_vulkan_image_async_hint(1);
+	image = xgpu_vulkan_image_create(&description);
+	xgpu_vulkan_image_async_hint(0);
+	return image;
 }
 
 static int sky_shaders(void)
@@ -324,7 +345,9 @@ static void sky_restart(void)
 	xgpu_vulkan_image_destroy(sky.other);
 	xgpu_vulkan_image_destroy(sky.work);
 	xgpu_vulkan_image_destroy(sky.radiance_mip);
-	sky.map = sky.other = sky.work = sky.radiance_mip = NULL;
+	xgpu_vulkan_image_destroy(sky.env_raw);
+	sky.map = sky.other = sky.work = sky.radiance_mip = sky.env_raw = NULL;
+	sky.capture_gen = 0;
 	sky.light = -1;
 }
 
@@ -345,6 +368,17 @@ static int sky_stage(int stage, int light, int watch)
 1024x1024 high-resolution octahedral radiance mip chain */
 static int sky_radiance(int light)
 {
+	if (xgpu_vulkan_lt_sky_atmo_active())
+	{
+		sky.env_raw = sky_image_of(sky.env_raw, XGPU_VULKAN_FORMAT_RGBA16F, SKY_MIP_SIZE, SKY_MIP_SIZE);
+		sky.radiance_mip = sky_mip_image(sky.radiance_mip);
+		if (!sky.env_raw || !sky.radiance_mip)
+			return 0;
+		if (!sky_draw_with(&sky.copy, SKY_DRAW_MAP_HR, light, sky.atlas, NULL, SKY_MIP_SIZE, 0, sky.env_raw))
+			return 0;
+		sky.capture_gen++;
+		return 1;
+	}
 	if (!sky_draw(&sky.radiance, SKY_DRAW_MAP, light, sky.atlas, sky.map))
 		return 0;
 	sky.radiance_mip = sky_mip_image(sky.radiance_mip);
@@ -372,7 +406,7 @@ int xgpu_vulkan_lt_sky_frame(int light, int cut)
 	faces (here a change of light), or a cut) */
 	whole = !sky.map || light != sky.light || !from_faces || cut;
 	stage = whole ? 0 : sky.stage;
-	sky.map = sky_image(sky.map, XGPU_VULKAN_FORMAT_RGBA32F);
+	sky.map = sky_map_image(sky.map);
 	sky.other = sky_image(sky.other, XGPU_VULKAN_FORMAT_RGBA32F);
 	sky.work = sky_image(sky.work, XGPU_VULKAN_FORMAT_RGBA32F);
 	if (!sky.map || !sky.other || !sky.work)
@@ -395,6 +429,23 @@ int xgpu_vulkan_lt_sky_frame(int light, int cut)
 	}
 	/* (never the image the sets name while it is drawn into) */
 	xgpu_vulkan_lt_sky_set(NULL);
+	/* When physical sky atmosphere is active, sky_radiance() captures ONLY preserved
+	celestials/scenery into sky.env_raw; lt2_sky_atmo_env.comp then fills sky.radiance_mip
+	and sky.map level 0 and calls xgpu_vulkan_lt_sky_rebuild_tables(). */
+	if (xgpu_vulkan_lt_sky_atmo_active())
+	{
+		if (from_faces && !sky_radiance(light))
+		{
+			sky.light = -1;
+			return 0;
+		}
+		sky.atlas = NULL;
+		sky.radiance_mip = sky_mip_image(sky.radiance_mip);
+		if (sky.light < 0)
+			sky.light = light;
+		xgpu_vulkan_lt_sky_set(sky.map);
+		return 1;
+	}
 	/* (this frame's radiance: before LOW reads it, after TABLE, which
 	copies its snapshot's over it) */
 	if (from_faces && (whole || stage < SKY_STAGES - 1))
@@ -447,6 +498,50 @@ struct xgpu_vulkan_image *xgpu_vulkan_lt_sky_image(void)
 struct xgpu_vulkan_image *xgpu_vulkan_lt_sky_mip_image(void)
 {
 	return sky.radiance_mip && sky.light >= 0 ? sky.radiance_mip : NULL;
+}
+
+struct xgpu_vulkan_image *xgpu_vulkan_lt_sky_env_raw_image(void)
+{
+	return sky.env_raw && sky.capture_gen > 0 ? sky.env_raw : NULL;
+}
+
+uint64_t xgpu_vulkan_lt_sky_capture_generation(void)
+{
+	return sky.capture_gen;
+}
+
+int xgpu_vulkan_lt_sky_ensure_images(void)
+{
+	sky_restart();
+	sky.map = sky_map_image(sky.map);
+	sky.other = sky_image(sky.other, XGPU_VULKAN_FORMAT_RGBA32F);
+	sky.work = sky_image(sky.work, XGPU_VULKAN_FORMAT_RGBA32F);
+	sky.radiance_mip = sky_mip_image(sky.radiance_mip);
+	if (!sky.map || !sky.other || !sky.work || !sky.radiance_mip)
+		return 0;
+	if (sky.light < 0)
+		sky.light = 1;
+	xgpu_vulkan_lt_sky_set(sky.map);
+	return 1;
+}
+
+void xgpu_vulkan_lt_sky_rebuild_tables(int light)
+{
+	int stage, drawn = 1;
+
+	sky_restart();
+	if (!sky.map || !sky.other || !sky.work || !sky_shaders())
+		return;
+	light = light != 0;
+	xgpu_vulkan_lt_sky_set(NULL);
+	for (stage = 0; drawn && stage < SKY_STAGES; stage++)
+		drawn = sky_stage(stage, light, 0);
+	sky.stage = 0;
+	if (drawn)
+	{
+		sky.light = light;
+		xgpu_vulkan_lt_sky_set(sky.map);
+	}
 }
 
 void xgpu_vulkan_lt_sky_prepare(void)

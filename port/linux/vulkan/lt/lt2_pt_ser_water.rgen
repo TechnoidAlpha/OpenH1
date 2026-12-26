@@ -1,0 +1,1062 @@
+// LT2_PT_SER_WATER.RGEN
+//
+// Wave 15B: Unified Hardware SER Water Reflections (Ada / Blackwell):
+// Shares the EXACT SAME VK_KHR_ray_tracing_pipeline + 4096-entry Hit SBT as
+// lt2_pt_ser_bounce.rgen (lt2_pt_ser_anyhit.rahit + lt2_pt_ser_{bsp,model}.rchit +
+// lt2_pt_ser_miss.rmiss + SerPayload):
+//   1. Non-water blocks (~60% of frame) clear any dirty layer texels and exit with 0 rays.
+//   2. Far-horizon open-ocean blocks (blk_horizon_ext >= 0.985) write horizon sky radiance
+//      directly and exit with 0 rays (skipping wake/sim/rain math, TLAS trace, and SER).
+//   3. Traces 1 Hardware RT ray per block via hitObjectTraceRayNV (Geometry 1 alpha-cutout
+//      and transparent glass handled by lt2_pt_ser_anyhit.rahit).
+//   4. Sky misses (~65% of ocean rays) resolve filtered per-pixel sky and exit BEFORE SER.
+//   5. Warm SHaRC multi-bounce GI hits on static BSP / still scenery resolve in ~10 cycles
+//      (read-only, zero async SHaRC write races) and exit BEFORE SER.
+//   6. Surviving geometry hits (close-up cliffs, Pelicans, Chief R15, emissives, cold cells)
+//      call reorderThreadNV(hObj, mat_id & 63u, 6u) + hitObjectExecuteShaderNV(hObj, 0) to
+//      shade via Canonical PBR + direct sun + changing lights + static lamps + sky in
+//      hardware-reordered warps, returning radiance directly in payload.b2_origin.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_ray_tracing : require
+#extension GL_NV_shader_invocation_reorder : require
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_ballot : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
+#define LT2_RAYGEN 1
+#define WF_HAVE_FP16 1
+#define LT2_OWN uvec4 seed; ivec4 full_corners; ivec4 read; uvec4 wf;
+#include "lt2_common.glsl"
+#include "lt2_material.glsl"
+#include "lt2_lights.glsl"
+#include "lt2_sky_tag.glsl"
+#include "sky.glsl"
+#include "hit_skinned.glsl"
+#include "lt2_pt_sharc.glsl"
+#define WF_NEED_RAY_OPS
+#define WF_USE_SHARC
+#include "lt2_pt_wf_common.glsl"
+#include "lt2_water_wakes.glsl"
+#include "lt2_water_common.glsl"
+#include "lt2_surface_sim.glsl"
+
+// Minimal helpers needed by lt2_glow_draw.glsl (avoids pulling material.glsl into RayGen).
+#ifndef EVAL_CLASS_ENVIRONMENT
+#define EVAL_CLASS_ENVIRONMENT 1u
+#endif
+#ifndef EVAL_CLASS_MODEL
+#define EVAL_CLASS_MODEL 2u
+#endif
+#ifndef EVAL_SELF_ILLUMINATION
+#define EVAL_SELF_ILLUMINATION (1u << 12)
+#endif
+#ifndef EVAL_REFLECTION
+#define EVAL_REFLECTION (1u << 19)
+#endif
+#ifndef EVAL_DYNAMIC_MIRROR
+#define EVAL_DYNAMIC_MIRROR (1u << 21)
+#endif
+#ifndef PBR_MAT_VALID
+#define PBR_MAT_VALID (1u << 0u)
+#endif
+#ifndef PBR_MAT_HAS_ILLUM_MAP
+#define PBR_MAT_HAS_ILLUM_MAP (1u << 15u)
+#endif
+#ifndef PBR_MAT_HAS_SPECULAR
+#define PBR_MAT_HAS_SPECULAR (1u << 18u)
+#endif
+#ifndef PBR_MAT_IS_DYNAMIC_MIRROR
+#define PBR_MAT_IS_DYNAMIC_MIRROR (1u << 20u)
+#endif
+#ifndef PBR_MAT_HAS_RADIOSITY_EMIT
+#define PBR_MAT_HAS_RADIOSITY_EMIT (1u << 27u)
+#endif
+#ifndef PBR_MAT_CAN_SHARC_CACHE
+#define PBR_MAT_CAN_SHARC_CACHE (1u << 28u)
+#endif
+#ifndef PBR_DOMAIN_SOSO
+#define PBR_DOMAIN_SOSO 2u
+#endif
+
+vec4 eval_color(uint word)
+{
+    return unpackUnorm4x8(word).zyxw;
+}
+
+vec4 eval_texel(uint slot, vec2 st, vec2 dx, vec2 dy, bool point)
+{
+    slot = min(slot, HIT_TEXTURES - 1u);
+    if (!point)
+        return textureGrad(hit_textures[nonuniformEXT(slot)], st, dx, dy);
+    vec2 size = vec2(textureSize(hit_textures[nonuniformEXT(slot)], 0));
+    float rho = max(length(dx * size), length(dy * size));
+    int levels = textureQueryLevels(hit_textures[nonuniformEXT(slot)]);
+    int level = clamp(int(floor(log2(max(rho, 1.0e-8)) + 0.5)), 0, levels - 1);
+    ivec2 at = ivec2(floor(fract(st) * vec2(textureSize(hit_textures[nonuniformEXT(slot)], level))));
+    return texelFetch(hit_textures[nonuniformEXT(slot)], at, level);
+}
+
+#include "lt2_glow_draw.glsl"
+#define LT2_EFFECTS_NO_PROBES
+#include "lt2_effects.glsl"
+#include "lt2_pt_ser_payload.glsl"
+#include "lt2_pt_media.glsl"
+
+layout(location = 0) rayPayloadEXT SerPayload payload;
+
+#define LT2_REFLECT_GLASS_LAYER (LT2_IMAGE_OWN_REFLECT + 1)
+#define LT2_REFLECT_GLASS_LIGHT (LT2_IMAGE_OWN_REFLECT + 2)
+#define LT2_REFLECT_GLASS_RATIO (LT2_IMAGE_OWN_REFLECT + 6)
+#define LT2_MASK_REFLECTIONS    0x1Bu
+#define WATER_SER_BLOCK_MOST    16
+#define WATER_SER_FLAG_CLEAR    1u
+#define WATER_SER_FLAG_WAKES    2u
+#define WATER_SER_FLAG_RAIN     4u
+
+float water_pixel_angle(float width)
+{
+    return 2.0 * length(pass.camera[2].xyz) /
+        (length(camera_axis(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz)) * max(width, 1.0));
+}
+
+float water_ray_lift(float wide)
+{
+    return 0.004 + 1.5 * wide;
+}
+
+float water_horizon_ext(float px_dist, float ndv_px, float open_gate)
+{
+    float far_ext = smoothstep(115.0, 260.0, px_dist);
+    float dist_ext = smoothstep(75.0, 210.0, px_dist) * (1.0 - smoothstep(0.015, 0.14, ndv_px));
+    float graz_ext = (1.0 - smoothstep(0.005, 0.042, ndv_px)) * smoothstep(45.0, 120.0, px_dist);
+    float h = clamp(max(far_ext, max(dist_ext, graz_ext)), 0.0, 1.0) * open_gate;
+    return h * h * (3.0 - 2.0 * h);
+}
+
+vec3 water_sky_radiance_lod(vec3 d, float lod)
+{
+    if (textureSize(lt2_float[LT2_IMAGE_SKY_MIP], 0).x >= 256)
+        return max(textureLod(sampler2D(lt2_float[LT2_IMAGE_SKY_MIP], lt2_linear),
+            sky_square(normalize(d)), lod).rgb, vec3(0.0));
+    if (textureSize(lt2_float[LT2_IMAGE_SKY], 0).x != 2 * SKY_SIZE)
+        return vec3(0.0);
+    vec2 q = sky_square(normalize(d)) * float(SKY_SIZE) - 0.5;
+    ivec2 i = ivec2(floor(q));
+    vec2 f = q - vec2(i);
+    ivec2 top = ivec2(SKY_SIZE - 1);
+    vec3 a = texelFetch(lt2_float[LT2_IMAGE_SKY], clamp(i, ivec2(0), top), 0).rgb;
+    vec3 b = texelFetch(lt2_float[LT2_IMAGE_SKY], clamp(i + ivec2(1, 0), ivec2(0), top), 0).rgb;
+    vec3 c = texelFetch(lt2_float[LT2_IMAGE_SKY], clamp(i + ivec2(0, 1), ivec2(0), top), 0).rgb;
+    vec3 e = texelFetch(lt2_float[LT2_IMAGE_SKY], clamp(i + ivec2(1, 1), ivec2(0), top), 0).rgb;
+    return max(mix(mix(a, b, f.x), mix(c, e, f.x), f.y), vec3(0.0));
+}
+
+vec3 water_sky_lobe(vec3 d, float alpha)
+{
+    float mip_size = float(textureSize(lt2_float[LT2_IMAGE_SKY_MIP], 0).x);
+    if (mip_size >= 256.0)
+    {
+        float lod = clamp(log2(max(alpha * (mip_size / 1.77245385), 1.0)), 0.0, 8.0);
+        vec3 filtered = water_sky_radiance_lod(d, lod);
+        float sh_w = smoothstep(0.45, 0.90, alpha);
+        if (sh_w <= 0.0 || textureSize(lt2_float[LT2_IMAGE_SKY], 0).x != 2 * SKY_SIZE)
+            return filtered;
+        float a2 = alpha * alpha;
+        vec3 smooth_sky = vec3(0.0);
+        vec3 u = normalize(d);
+        for (int i = 0; i < 9; i++)
+        {
+            float band = i == 0 ? 0.0 : i < 4 ? 2.0 : 6.0;
+            smooth_sky += exp(-band * a2) * texelFetch(lt2_float[LT2_IMAGE_SKY], ivec2(SKY_SIZE + i, SKY_SH_ROW), 0).rgb *
+                sky_sh_basis(i, u);
+        }
+        return max(mix(filtered, max(smooth_sky, vec3(0.0)), sh_w), vec3(0.0));
+    }
+    vec3 sharp = water_sky_radiance_lod(d, 0.0);
+    if (alpha <= 1.0e-2 || textureSize(lt2_float[LT2_IMAGE_SKY], 0).x != 2 * SKY_SIZE)
+        return sharp;
+    float a2 = alpha * alpha;
+    vec3 smooth_sky = vec3(0.0);
+    vec3 u = normalize(d);
+    for (int i = 0; i < 9; i++)
+    {
+        float band = i == 0 ? 0.0 : i < 4 ? 2.0 : 6.0;
+        smooth_sky += exp(-band * a2) * texelFetch(lt2_float[LT2_IMAGE_SKY], ivec2(SKY_SIZE + i, SKY_SH_ROW), 0).rgb *
+            sky_sh_basis(i, u);
+    }
+    return max(mix(max(smooth_sky, vec3(0.0)), sharp, exp(-12.0 * a2)), vec3(0.0));
+}
+
+vec3 water_sky_horizon_rad(vec3 view_px)
+{
+    vec2 hxy = view_px.xy;
+    float hlen = length(hxy);
+    vec3 hdir = hlen > 1.0e-5 ? normalize(vec3(hxy / hlen, 0.018)) : vec3(0.0, 0.0, 1.0);
+    return water_sky_radiance_lod(hdir, 1.5);
+}
+
+vec3 water_sky_filtered(vec3 dir, float alpha, float cone_ang)
+{
+    return water_sky_lobe(dir, max(alpha, cone_ang * 0.5));
+}
+
+void water_depth_metrics(ivec2 px, ivec2 layer_size, ivec2 inputs_size, vec3 p_px, vec3 eye,
+    out float shore_damp, out float open_gate)
+{
+    shore_damp = 1.0;
+    open_gate = 0.0;
+    if (inputs_size.x <= 1 || inputs_size.y <= 1)
+        return;
+    vec2 inputs_f = (vec2(px) + 0.5) * vec2(inputs_size) / vec2(max(layer_size, ivec2(1)));
+    ivec2 base = clamp(ivec2(floor(inputs_f - 0.5)), ivec2(0), max(inputs_size - 2, ivec2(0)));
+    float t_water = length(p_px - eye);
+    float open_w = 0.0;
+    float sub_w = 0.0;
+    float sub_depth_sum = 0.0;
+    for (int dy = 0; dy < 2; ++dy)
+    {
+        for (int dx = 0; dx < 2; ++dx)
+        {
+            ivec2 tap = clamp(base + ivec2(dx, dy), ivec2(0), inputs_size - 1);
+            uvec4 w = texelFetch(lt2_uint[LT2_IMAGE_FULL_INPUTS], tap, 0);
+            vec2 dpx = (vec2(tap) + 0.5) - inputs_f;
+            vec2 b2 = clamp(vec2(1.0) - abs(dpx), vec2(0.0), vec2(1.0));
+            float bw = max(b2.x * b2.y, 1.0e-3);
+            if (w.z == 0u)
+            {
+                open_w += bw;
+                continue;
+            }
+            if (lt2_first_person(w.w))
+                continue;
+            float t_tap = uintBitsToFloat(w.z);
+            if (t_tap >= t_water - 0.06)
+            {
+                sub_w += bw;
+                sub_depth_sum += max(t_tap - t_water, 0.0) * bw;
+            }
+        }
+    }
+    if (sub_w <= 1.0e-4)
+    {
+        shore_damp = 1.0;
+        open_gate = open_w > 1.0e-4 ? 1.0 : 0.0;
+        return;
+    }
+    float open_frac = open_w / max(open_w + sub_w, 1.0e-4);
+    float depth_ray = mix(sub_depth_sum / sub_w, 14.0, smoothstep(0.15, 0.85, open_frac));
+    shore_damp = smoothstep(0.01, 0.14, depth_ray);
+    float ndv = t_water > 1.0e-5 ? abs(eye.z - p_px.z) / t_water : 1.0;
+    float vert_depth = depth_ray * ndv;
+    float open_depth = max(vert_depth, depth_ray * 0.35);
+    open_gate = smoothstep(0.6, 2.5, open_depth);
+}
+
+vec3 water_wake_perturb_dir(vec3 p_water, vec3 l_base, vec3 eye, float depth_damp)
+{
+    if (depth_damp <= 1.0e-4)
+        return l_base;
+    vec2 grad_xy;
+    float foam;
+    lt2_water_wakes_eval(p_water, grad_xy, foam);
+    float g2 = dot(grad_xy, grad_xy);
+    if (g2 <= 1.0e-8)
+        return l_base;
+    vec3 to_water = p_water - eye;
+    float t2 = dot(to_water, to_water);
+    if (!(t2 > 1.0e-6))
+        return l_base;
+    float dist = sqrt(t2);
+    vec3 view_dir = to_water / dist;
+    float ndv = abs(view_dir.z);
+    float wake_damp = depth_damp * smoothstep(0.06, 0.26, ndv) * (1.0 - smoothstep(6.0, 32.0, dist));
+    if (wake_damp <= 1.0e-4)
+        return l_base;
+    float player_dz = eye.z - p_water.z;
+    vec2 from_player = p_water.xy - eye.xy;
+    float pr = length(from_player);
+    if (pass.size.w == 0 && player_dz > -0.10 && player_dz < 0.85 && pr > 1.0e-3 && pr < 1.75)
+    {
+        float dt_m = max(pass.time.y, 1.0 / 240.0);
+        vec2 move_xy = eye.xy - pass.previous[0].xy;
+        float move_len = length(move_xy);
+        float move_speed = move_len / dt_m;
+        if (move_speed > 0.15)
+        {
+            vec2 move_dir = move_xy / max(move_len, 1.0e-5);
+            float fwd_dot = dot(from_player / pr, move_dir);
+            float move_w = smoothstep(0.15, 0.85, move_speed);
+            float behind_w = 1.0 - smoothstep(-0.25, 0.35, fwd_dot);
+            float near_player = (1.0 - smoothstep(0.95, 1.75, pr)) * (1.0 - smoothstep(0.55, 0.85, abs(player_dz)));
+            float trail_mask = mix(1.0, behind_w, move_w * near_player);
+            wake_damp *= mix(0.15, 1.0, trail_mask);
+        }
+    }
+    float glen = sqrt(g2);
+    if (glen > 0.95)
+        grad_xy *= 0.95 / glen;
+    vec3 n_raw = l_base - view_dir;
+    if (dot(n_raw, n_raw) <= 1.0e-6)
+        return l_base;
+    vec3 n_base = normalize(n_raw);
+    vec3 n_wake = n_base - vec3(grad_xy * (0.32 * wake_damp), 0.0);
+    n_wake.z = max(n_wake.z, 0.18);
+    n_wake = normalize(n_wake);
+    vec3 l_wake = reflect(view_dir, n_wake);
+    if (l_base.z > 0.0)
+        l_wake.z = max(l_wake.z, 0.012);
+    return normalize(l_wake);
+}
+
+vec3 water_wave_sim_perturb_dir(vec3 p_water, vec3 l_base, vec3 eye, float depth_damp)
+{
+    if (depth_damp <= 1.0e-4)
+        return l_base;
+    vec2 grad_xy;
+    float foam, caustic;
+    if (!lt2_water_sim_sample(p_water, grad_xy, foam, caustic))
+        return l_base;
+    float g2 = dot(grad_xy, grad_xy);
+    if (g2 <= 1.0e-8)
+        return l_base;
+    vec3 to_water = p_water - eye;
+    float t2 = dot(to_water, to_water);
+    if (!(t2 > 1.0e-6))
+        return l_base;
+    float dist = sqrt(t2);
+    vec3 view_dir = to_water / dist;
+    float ndv = abs(view_dir.z);
+    float sim_damp = depth_damp * smoothstep(0.05, 0.24, ndv) * (1.0 - smoothstep(10.0, 22.0, dist));
+    if (sim_damp <= 1.0e-4)
+        return l_base;
+    vec3 n_raw = l_base - view_dir;
+    if (dot(n_raw, n_raw) <= 1.0e-6)
+        return l_base;
+    vec3 n_base = normalize(n_raw);
+    vec3 n_wave = n_base - vec3(grad_xy * (0.38 * sim_damp), 0.0);
+    n_wave.z = max(n_wave.z, 0.16);
+    n_wave = normalize(n_wave);
+    vec3 l_wave = reflect(view_dir, n_wave);
+    if (l_base.z > 0.0)
+        l_wave.z = max(l_wave.z, 0.012);
+    return normalize(l_wave);
+}
+
+vec3 water_rain_perturb_dir(vec3 p_water, vec3 l_base, vec3 eye)
+{
+    if (pass.weather_params.x < 0.5 || pass.weather_params.x > 1.5 || pass.weather_roof.w <= 0.0)
+        return l_base;
+    float sky_vis = lt2_weather_sky_exposure(p_water);
+    if (sky_vis <= 0.20)
+        return l_base;
+    vec3 to_water = p_water - eye;
+    float t2 = dot(to_water, to_water);
+    if (!(t2 > 1.0e-6) || t2 > 38.0 * 38.0)
+        return l_base;
+    float dist = sqrt(t2);
+    float fade = smoothstep(38.0, 10.0, dist) * sky_vis * clamp(pass.weather_params.z, 0.0, 1.0);
+    vec2 grad_xy = lt2_weather_ripple_grad(p_water.xy, pass.time.x, pass.weather_roof.w);
+    float glen = length(grad_xy);
+    if (glen <= 1.0e-5)
+        return l_base;
+    if (glen > 0.14)
+        grad_xy *= 0.14 / glen;
+    vec3 view_dir = to_water / dist;
+    vec3 n_raw = l_base - view_dir;
+    if (dot(n_raw, n_raw) <= 1.0e-6)
+        return l_base;
+    vec3 n_rain = normalize(n_raw) - vec3(grad_xy * (0.65 * fade), 0.0);
+    n_rain.z = max(n_rain.z, 0.15);
+    n_rain = normalize(n_rain);
+    vec3 l_rain = reflect(view_dir, n_rain);
+    if (l_base.z > 0.0)
+        l_rain.z = max(l_rain.z, 0.01);
+    return normalize(l_rain);
+}
+
+vec3 water_damp_grazing_dir(vec3 p_px, vec3 l_dir, vec3 eye)
+{
+    vec3 to_eye = eye - p_px;
+    float d2 = dot(to_eye, to_eye);
+    if (!(d2 > 1.0e-6))
+        return l_dir;
+    vec3 v = to_eye * inversesqrt(d2);
+    vec3 n_flat = vec3(0.0, 0.0, v.z >= 0.0 ? 1.0 : -1.0);
+    float ndv = dot(n_flat, v);
+    if (ndv >= 0.24)
+        return l_dir;
+    vec3 n_raw = l_dir + v;
+    if (dot(n_raw, n_raw) <= 1.0e-6)
+        return reflect(-v, n_flat);
+    vec3 n_rip = normalize(n_raw);
+    float keep = smoothstep(0.025, 0.24, ndv);
+    vec3 n_damped = normalize(mix(n_flat, n_rip, keep));
+    vec3 l_damped = reflect(-v, n_damped);
+    l_damped.z = n_flat.z * max(l_damped.z * n_flat.z, mix(0.014, 0.006, keep));
+    return normalize(l_damped);
+}
+
+uint water_glow_draw(uint instance, uint material)
+{
+    uint at = pass.scene_at.x + SCENE_INSTANCE_OFFSET + pass.scene_at.y * SCENE_INSTANCE_COPY +
+        instance * SCENE_INSTANCE_WORDS;
+    uint submitted = (table.words[at + SCENE_INSTANCE_FLAGS] >> SCENE_INSTANCE_GLOW_INDEX_SHIFT) &
+        SCENE_INSTANCE_GLOW_INDEX_MASK;
+    uint lo = 0u, hi = pass.scene_at.w;
+    while (lo < hi)
+    {
+        uint mid = (lo + hi) >> 1;
+        if (table.words[pass.scene_at.z + mid * 96u] < submitted)
+            lo = mid + 1u;
+        else
+            hi = mid;
+    }
+    for (uint i = lo; i < pass.scene_at.w; i++)
+    {
+        uint draw = pass.scene_at.z + i * 96u;
+        if (table.words[draw] != submitted)
+            break;
+        if (table.words[draw + 1u] == material)
+            return draw;
+    }
+    return 0u;
+}
+
+vec3 water_path_glow(vec3 origin, vec3 d, float t_max, vec2 cone, float nearest_glass)
+{
+    vec3 sum = vec3(0.0);
+    if (pass.scene_at.w == 0u)
+        return sum;
+    rayQueryEXT q;
+    LT2_RAY_WALK(q, rayQueryInitializeEXT(q, scene, gl_RayFlagsNoOpaqueEXT, LT2_PATH_MASK_GLOW, origin, 0.0, d, t_max))
+    {
+        float ct = rayQueryGetIntersectionTEXT(q, false);
+        int geom = rayQueryGetIntersectionGeometryIndexEXT(q, false);
+        uint sbt = LT2_SBT_MESH(uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, false)));
+        uint instance = uint(rayQueryGetIntersectionInstanceIdEXT(q, false));
+        uint prim = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, false));
+        vec2 bary = rayQueryGetIntersectionBarycentricsEXT(q, false);
+        mat4x3 to_world = rayQueryGetIntersectionObjectToWorldEXT(q, false);
+
+        uint mesh = sbt;
+        uint record = mesh << 2, attributes = table.words[record + 1u];
+        if (attributes == 0u)
+            continue;
+        uint primitive = prim + (geom == 1 ? table.words[record + 3u] : 0u);
+        uint corners = table.words[record] + primitive * 3u;
+        uint material_word = table.words[table.words[record + 2u] + (primitive >> 1)];
+        uint material = (material_word >> ((primitive & 1u) << 4)) & 0xFFFFu;
+        uint draw = water_glow_draw(instance, material);
+        if (draw == 0u)
+            continue;
+
+        uint triangles = (attributes - table.words[record]) / 3u;
+        uint positions = table.words[record + 2u] + (triangles + 1u) / 2u;
+        uint skinned = hit_skinned_at(instance);
+        vec2 uv[3];
+        vec3 p[3];
+        for (int corner = 0; corner < 3; corner++)
+        {
+            uint index = table.words[corners + uint(corner)];
+            uint first = attributes + index * 6u;
+            uv[corner] = vec2(uintBitsToFloat(table.words[first]), uintBitsToFloat(table.words[first + 1u]));
+            p[corner] = to_world * vec4(hit_skinned_position(skinned, positions, index), 1.0);
+        }
+        vec3 e1 = p[1] - p[0], e2 = p[2] - p[0];
+        if (dot(cross(e1, e2), d) >= 0.0)
+            continue;
+        vec3 w = vec3(1.0 - bary.x - bary.y, bary);
+        vec2 st = w.x * uv[0] + w.y * uv[1] + w.z * uv[2];
+        vec2 dx, dy;
+        wf_cone_footprint(d, cone.x + cone.y * ct, e1, e2, uv, dx, dy);
+        vec3 emission = pow(glow_run(draw, st, dx, dy), vec3(2.2)) * lt2_material_emission_scale(material) * 1.35;
+        if (any(greaterThan(emission, vec3(0.0))))
+        {
+            if (nearest_glass <= ct)
+                emission *= wf_transmission(origin, d, ct, cone);
+            sum += emission;
+        }
+    }
+    return sum;
+}
+
+vec2 water_oct_fold(vec3 v)
+{
+    vec2 p = v.xy / max(abs(v.x) + abs(v.y) + abs(v.z), 1.0e-6);
+    if (v.z < 0.0)
+        p = vec2((1.0 - abs(p.y)) * (p.x >= 0.0 ? 1.0 : -1.0),
+                 (1.0 - abs(p.x)) * (p.y >= 0.0 ? 1.0 : -1.0));
+    return p;
+}
+
+void water_write_block_pixels(ivec2 first, ivec2 last, int side, uint water_mask, uint clear_mask,
+    uvec4 blk_words[4], bool clear_layer, bool have_screen, bool has_sky, bool sky_miss, vec3 eye,
+    float blk_depth_damp, float blk_open_gate, bool blk_wakes, bool blk_sim, bool blk_rain,
+    vec3 l, float blk_alpha, float cone_ang, float px_ang, float edge_frac, float edge_far,
+    float edge_w_blk, float grazing_fade, float far_blend, float dc_lum, float hit_sky_mix,
+    float blk_horizon_ext, vec4 light, vec4 effects, vec3 h_through, float met)
+{
+    bool plain_hit_block = !sky_miss && hit_sky_mix <= 0.01 && blk_horizon_ext <= 0.005;
+    for (int y = first.y; y < last.y; y++)
+        for (int x = first.x; x < last.x; x++)
+        {
+            uint slot = side <= 2 ? uint(((y - first.y) << 1) | (x - first.x)) : 0u;
+            uint bit = side <= 2 ? (1u << slot) : 0u;
+            if (side <= 2 && plain_hit_block)
+            {
+                if ((water_mask & bit) != 0u)
+                    imageStore(lt2_float_out[LT2_REFLECT_GLASS_LIGHT], ivec2(x, y), light);
+                if (clear_layer && (clear_mask & bit) != 0u)
+                    imageStore(lt2_uint_out[LT2_REFLECT_GLASS_LAYER], ivec2(x, y), uvec4(0u));
+                continue;
+            }
+            if (side <= 2 && (water_mask & bit) == 0u)
+            {
+                if (clear_layer && (clear_mask & bit) != 0u)
+                    imageStore(lt2_uint_out[LT2_REFLECT_GLASS_LAYER], ivec2(x, y), uvec4(0u));
+                continue;
+            }
+            vec3 p_wpx;
+            vec3 l_base_px;
+            if (side <= 2)
+            {
+                uvec4 words = blk_words[slot];
+                p_wpx = uintBitsToFloat(words.xyz);
+                l_base_px = lt2_unfold(unpackSnorm2x16(words.w));
+            }
+            else
+            {
+                uvec4 words = texelFetch(lt2_uint[LT2_REFLECT_GLASS_LAYER], ivec2(x, y), 0);
+                if (words.x == 0u && words.y == 0u && words.z == 0u)
+                {
+                    if (clear_layer && words.w != 0u)
+                        imageStore(lt2_uint_out[LT2_REFLECT_GLASS_LAYER], ivec2(x, y), uvec4(0u));
+                    continue;
+                }
+                p_wpx = uintBitsToFloat(words.xyz);
+                l_base_px = lt2_unfold(unpackSnorm2x16(words.w));
+                if (blk_wakes)
+                    l_base_px = water_wake_perturb_dir(p_wpx, l_base_px, eye, blk_depth_damp);
+                if (blk_sim)
+                    l_base_px = water_wave_sim_perturb_dir(p_wpx, l_base_px, eye, blk_depth_damp);
+                if (blk_rain)
+                    l_base_px = water_rain_perturb_dir(p_wpx, l_base_px, eye);
+                l_base_px = water_damp_grazing_dir(p_wpx, l_base_px, eye);
+            }
+
+            vec3 to_w = p_wpx - eye;
+            float px_dist = length(to_w);
+            vec3 view_px = px_dist > 1.0e-5 ? (to_w / px_dist) : vec3(0.0, 0.0, -1.0);
+            float ndv_px = abs(view_px.z);
+            float horizon_ext = (blk_open_gate > 1.0e-4 && eye.z >= p_wpx.z && has_sky)
+                ? water_horizon_ext(px_dist, ndv_px, blk_open_gate) : 0.0;
+            float px_dist_aa = smoothstep(18.0, 110.0, px_dist);
+            float smooth_sky_a = clamp(0.015 + 0.13 * px_dist_aa + 0.08 * edge_w_blk, 0.015, 0.26);
+            float smooth_sky_c = clamp(px_ang * 0.75 + smooth_sky_a * 0.45 + 0.025 * px_dist_aa, 0.0, 0.20);
+
+            vec4 out_light;
+            if (horizon_ext >= 0.999)
+            {
+                vec3 horizon_sky = have_screen ? vec3(0.0) : water_sky_horizon_rad(view_px);
+                out_light = vec4(water_clamp_radiance(horizon_sky), 1.0);
+            }
+            else if (sky_miss || hit_sky_mix > 0.01 || horizon_ext > 0.005)
+            {
+                vec3 l_px = normalize(mix(l_base_px, l, far_blend));
+                float sky_a = sky_miss ? smooth_sky_a : max(blk_alpha, 0.20);
+                float sky_c = sky_miss ? smooth_sky_c : max(cone_ang, 0.12);
+                sky_a = mix(sky_a, 0.02, horizon_ext);
+                sky_c = mix(sky_c, 0.01, horizon_ext);
+                if (eye.z >= p_wpx.z)
+                {
+                    float min_sky_z = mix(max(0.015, sky_a * 0.14), 0.012, horizon_ext);
+                    if (l_px.z < min_sky_z)
+                    {
+                        l_px.z = min_sky_z;
+                        l_px = normalize(l_px);
+                    }
+                }
+                vec3 px_rad = water_sky_filtered(l_px, sky_a, sky_c) * (sky_miss ? h_through : vec3(1.0));
+                if (sky_miss)
+                {
+                    float lum = wf_luminance(px_rad);
+                    float horizon_clear = smoothstep(0.03, 0.20, abs(l_px.z)) * (1.0 - horizon_ext);
+                    float sky_lift = 0.16 * (1.0 - max(edge_far, edge_frac * 0.85)) *
+                        grazing_fade * horizon_clear;
+                    px_rad *= 1.0 + sky_lift * smoothstep(1.0, 2.6, lum / dc_lum);
+                }
+                vec3 px_seen = effects.rgb + effects.a * px_rad;
+                if (any(isnan(px_seen)) || any(isinf(px_seen)))
+                    px_seen = px_rad;
+                px_seen = water_clamp_radiance(px_seen);
+                vec3 final_rad = sky_miss ? px_seen : mix(light.rgb, px_seen, hit_sky_mix);
+                if (horizon_ext > 0.005)
+                {
+                    vec3 horizon_sky = water_sky_horizon_rad(view_px);
+                    final_rad = mix(final_rad, horizon_sky, horizon_ext);
+                    if (have_screen)
+                        final_rad *= (1.0 - horizon_ext);
+                }
+                out_light = vec4(water_clamp_radiance(final_rad), max(met, horizon_ext > 0.005 ? 1.0 : 0.0));
+            }
+            else
+            {
+                out_light = light;
+            }
+            imageStore(lt2_float_out[LT2_REFLECT_GLASS_LIGHT], ivec2(x, y), out_light);
+            if (clear_layer)
+                imageStore(lt2_uint_out[LT2_REFLECT_GLASS_LAYER], ivec2(x, y), uvec4(0u));
+        }
+}
+
+void main()
+{
+    int side = clamp(int(own.seed.z), 1, WATER_SER_BLOCK_MOST);
+    bool clear_layer = (own.seed.y & WATER_SER_FLAG_CLEAR) != 0u;
+    ivec2 first = own.full_corners.xy + ivec2(gl_LaunchIDEXT.xy) * side;
+    if (any(greaterThanEqual(first, own.full_corners.zw)))
+        return;
+    ivec2 last = min(first + side, own.full_corners.zw);
+
+    vec3 point = vec3(0.0);
+    float count = 0.0;
+    uint water_mask = 0u;
+    uint clear_mask = 0u;
+    bool dirty_layer = false;
+    uvec4 blk_words[4];
+
+    for (int y = first.y; y < last.y; y++)
+        for (int x = first.x; x < last.x; x++)
+        {
+            uvec4 words = texelFetch(lt2_uint[LT2_REFLECT_GLASS_LAYER], ivec2(x, y), 0);
+            uint slot = side <= 2 ? uint(((y - first.y) << 1) | (x - first.x)) : 0u;
+            uint bit = side <= 2 ? (1u << slot) : 0u;
+            if (words.x == 0u && words.y == 0u && words.z == 0u)
+            {
+                if (words.w != 0u)
+                {
+                    dirty_layer = true;
+                    clear_mask |= bit;
+                }
+                continue;
+            }
+            dirty_layer = true;
+            water_mask |= bit;
+            clear_mask |= bit;
+            if (side <= 2)
+                blk_words[slot] = words;
+            point += uintBitsToFloat(words.xyz);
+            count += 1.0;
+        }
+
+    // Immediate zero-ray exit for non-water blocks (~60% of outdoor frames).
+    if (count <= 0.0)
+    {
+        if (clear_layer && dirty_layer)
+        {
+            for (int y = first.y; y < last.y; y++)
+                for (int x = first.x; x < last.x; x++)
+                {
+                    if (side <= 2)
+                    {
+                        uint slot = uint(((y - first.y) << 1) | (x - first.x));
+                        if ((clear_mask & (1u << slot)) != 0u)
+                            imageStore(lt2_uint_out[LT2_REFLECT_GLASS_LAYER], ivec2(x, y), uvec4(0u));
+                    }
+                    else
+                    {
+                        uvec4 words = texelFetch(lt2_uint[LT2_REFLECT_GLASS_LAYER], ivec2(x, y), 0);
+                        if (words.x != 0u || words.y != 0u || words.z != 0u || words.w != 0u)
+                            imageStore(lt2_uint_out[LT2_REFLECT_GLASS_LAYER], ivec2(x, y), uvec4(0u));
+                    }
+                }
+        }
+        return;
+    }
+
+    vec3 eye = pass.camera[0].xyz;
+    ivec2 layer_size = textureSize(lt2_uint[LT2_REFLECT_GLASS_LAYER], 0);
+    ivec2 inputs_size = textureSize(lt2_uint[LT2_IMAGE_FULL_INPUTS], 0);
+    ivec2 screen_size = textureSize(lt2_float[LT2_REFLECT_GLASS_RATIO], 0);
+    bool have_screen = (screen_size == layer_size);
+    bool has_sky = textureSize(lt2_float[LT2_IMAGE_SKY], 0).x == 2 * SKY_SIZE;
+
+    point /= count;
+    vec3 to_eye_blk = eye - point;
+    float dist_eye = length(to_eye_blk);
+    float ndv_blk = dist_eye > 1.0e-5 ? abs(to_eye_blk.z) / dist_eye : 1.0;
+
+    float blk_depth_damp = 1.0;
+    float blk_open_gate = 0.0;
+    ivec2 mid_px = (first + last) >> 1;
+    water_depth_metrics(mid_px, layer_size, inputs_size, point, eye, blk_depth_damp, blk_open_gate);
+
+    float blk_horizon_ext = (has_sky && blk_open_gate > 1.0e-4 && eye.z >= point.z)
+        ? water_horizon_ext(dist_eye, ndv_blk, blk_open_gate) : 0.0;
+
+    // Far-horizon open-ocean early-out: >= 0.985 horizon extinction contributes <= 0.000225
+    // (sub-LSB) after (1 - ext)^2 screen attenuation -> skip wake/sim/rain, TLAS trace & SER!
+    if (blk_horizon_ext >= 0.985)
+    {
+        vec3 view_blk = dist_eye > 1.0e-5 ? (-to_eye_blk / dist_eye) : vec3(0.0, 0.0, -1.0);
+        vec3 h_rad = (have_screen && blk_horizon_ext >= 0.999)
+            ? vec3(0.0)
+            : water_sky_horizon_rad(view_blk) * (have_screen ? (1.0 - blk_horizon_ext) : 1.0);
+        vec4 out_v = vec4(water_clamp_radiance(h_rad), 1.0);
+        for (int y = first.y; y < last.y; y++)
+            for (int x = first.x; x < last.x; x++)
+            {
+                if (side <= 2)
+                {
+                    uint slot = uint(((y - first.y) << 1) | (x - first.x));
+                    uint bit = 1u << slot;
+                    if ((water_mask & bit) != 0u)
+                        imageStore(lt2_float_out[LT2_REFLECT_GLASS_LIGHT], ivec2(x, y), out_v);
+                    if (clear_layer && (clear_mask & bit) != 0u)
+                        imageStore(lt2_uint_out[LT2_REFLECT_GLASS_LAYER], ivec2(x, y), uvec4(0u));
+                }
+                else
+                {
+                    uvec4 words = texelFetch(lt2_uint[LT2_REFLECT_GLASS_LAYER], ivec2(x, y), 0);
+                    if (words.x != 0u || words.y != 0u || words.z != 0u)
+                        imageStore(lt2_float_out[LT2_REFLECT_GLASS_LIGHT], ivec2(x, y), out_v);
+                    if (clear_layer && (words.x != 0u || words.y != 0u || words.z != 0u || words.w != 0u))
+                        imageStore(lt2_uint_out[LT2_REFLECT_GLASS_LAYER], ivec2(x, y), uvec4(0u));
+                }
+            }
+        return;
+    }
+
+    // Distance-gated ripple perturbations (zero wake/sim/rain reads on distant ocean).
+    bool blk_wakes = ((own.seed.y & WATER_SER_FLAG_WAKES) != 0u) && dist_eye < 34.0 && lt2_water_wakes_count() > 0u;
+    bool blk_sim = dist_eye < 24.0 && lt2_water_sim_active();
+    bool blk_rain = ((own.seed.y & WATER_SER_FLAG_RAIN) != 0u) && dist_eye < 40.0 &&
+        pass.weather_params.x > 0.5 && pass.weather_params.x < 1.5 && pass.weather_roof.w > 0.0;
+
+    vec3 along = vec3(0.0);
+    for (int y = first.y; y < last.y; y++)
+        for (int x = first.x; x < last.x; x++)
+        {
+            uint slot = side <= 2 ? uint(((y - first.y) << 1) | (x - first.x)) : 0u;
+            uvec4 words;
+            if (side <= 2)
+            {
+                if ((water_mask & (1u << slot)) == 0u)
+                    continue;
+                words = blk_words[slot];
+            }
+            else
+            {
+                words = texelFetch(lt2_uint[LT2_REFLECT_GLASS_LAYER], ivec2(x, y), 0);
+                if (words.x == 0u && words.y == 0u && words.z == 0u)
+                    continue;
+            }
+            vec3 p_px = uintBitsToFloat(words.xyz);
+            vec3 l_orig = lt2_unfold(unpackSnorm2x16(words.w));
+            vec3 l_base = l_orig;
+            if (blk_wakes)
+                l_base = water_wake_perturb_dir(p_px, l_base, eye, blk_depth_damp);
+            if (blk_sim)
+                l_base = water_wave_sim_perturb_dir(p_px, l_base, eye, blk_depth_damp);
+            if (blk_rain)
+                l_base = water_rain_perturb_dir(p_px, l_base, eye);
+            l_base = water_damp_grazing_dir(p_px, l_base, eye);
+            if (side <= 2 && any(notEqual(l_base, l_orig)))
+                blk_words[slot].w = packSnorm2x16(water_oct_fold(l_base));
+            along += l_base;
+        }
+
+    float total_px = float((last.x - first.x) * (last.y - first.y));
+    float edge_frac = total_px > 1.0 ? clamp(1.0 - count / total_px, 0.0, 1.0) : 0.0;
+    float resultant = length(along) / count;
+    vec3 l = length(along) > 1.0e-6 ? normalize(along) : vec3(0.0, 0.0, 1.0);
+    float grazing_fade = smoothstep(0.04, 0.22, ndv_blk);
+    float dist_aa = smoothstep(18.0, 110.0, dist_eye);
+    float edge_far = edge_frac * dist_aa;
+    float edge_w_blk = edge_frac * mix(0.45, 1.0, dist_aa);
+    float r_v = clamp(resultant, 0.0, 0.9999);
+    float kappa = r_v * (3.0 - r_v * r_v) / (1.0 - r_v * r_v);
+    float block_alpha = count > 1.0 ? clamp(sqrt(1.0 / (2.0 * max(kappa, 1.0e-3))), 0.0, 0.24) : 0.0;
+    float blk_alpha = clamp(block_alpha + 0.14 * dist_aa + 0.12 * edge_w_blk, 0.0, 0.34);
+    float rect_w = float(own.full_corners.z - own.full_corners.x);
+    float px_ang = water_pixel_angle(rect_w);
+    float blk_wide = px_ang * float(side) * dist_eye;
+    float cone_ang = clamp(px_ang * float(side) * 0.75 + blk_alpha * 0.45 + 0.035 * dist_aa + 0.08 * edge_w_blk,
+        0.0, 0.22);
+    float far_blend = mix(0.45 * smoothstep(30.0, 120.0, dist_eye), 0.90, max(edge_far, 1.0 - grazing_fade));
+    float dc_lum = 0.05;
+    if (has_sky)
+    {
+        vec3 sky_dc = max(texelFetch(lt2_float[LT2_IMAGE_SKY], ivec2(SKY_SIZE, SKY_SH_ROW), 0).rgb * 0.28209479,
+            vec3(0.05));
+        dc_lum = max(wf_luminance(sky_dc), 0.05);
+    }
+
+    uint refl_mask = LT2_MASK_REFLECTIONS & ~LT2_PATH_MASK_PLAYER;
+    wf_ray_mask = refl_mask;
+    vec3 r_origin = point + l * water_ray_lift(blk_wide);
+    vec2 r_cone = vec2(blk_wide, px_ang * float(side) + 2.0 * blk_alpha);
+
+    payload.nearest_glass = uintBitsToFloat(0x7f800000u);
+    hitObjectNV hObj;
+    hitObjectTraceRayNV(hObj, scene, 0u, refl_mask, 0u, 0u, 0u, r_origin, 0.0, l, LT2_BAKE_REACH, 0);
+
+    bool hit = !hitObjectIsMissNV(hObj);
+    float hit_t = hit ? hitObjectGetRayTMaxNV(hObj) : LT2_BAKE_REACH;
+    float nearest_glass = payload.nearest_glass;
+    vec3 h_through = nearest_glass <= hit_t ? wf_transmission(r_origin, l, hit_t, r_cone) : vec3(1.0);
+
+    bool sky_miss = false;
+    bool geom_hit = false;
+    bool need_ser_shade = false;
+    uint ser_hint = 0u;
+    uint ser_packed_flags = WF_RAY_FLAG_SPECULAR;
+    vec3 r_behind = vec3(0.0);
+    float met = 0.0;
+
+    if (hit)
+    {
+        // Geometry hit: inspect hit metadata for BSP backface & warm SHaRC multi-bounce GI fast-path.
+        uint h_sbt = hitObjectGetShaderBindingTableRecordIndexNV(hObj);
+        uint h_instance = uint(hitObjectGetInstanceIdNV(hObj));
+        uint h_custom = uint(hitObjectGetInstanceCustomIndexNV(hObj));
+        uint h_primitive = uint(hitObjectGetPrimitiveIndexNV(hObj));
+        uint h_geom = uint(hitObjectGetGeometryIndexNV(hObj));
+        mat4x3 h_to_world = hitObjectGetObjectToWorldNV(hObj);
+
+        uint mesh = LT2_SBT_MESH(h_sbt);
+        bool is_identity =
+            all(equal(h_to_world[0], vec3(1.0, 0.0, 0.0))) &&
+            all(equal(h_to_world[1], vec3(0.0, 1.0, 0.0))) &&
+            all(equal(h_to_world[2], vec3(0.0, 0.0, 1.0))) &&
+            all(equal(h_to_world[3], vec3(0.0, 0.0, 0.0)));
+        bool is_bsp = mesh == table.words[LT2_BAKE_HEADER + 1u] && is_identity && h_custom == 0u;
+
+        uint inst_at = pass.scene_at.x + SCENE_INSTANCE_OFFSET + pass.scene_at.y * SCENE_INSTANCE_COPY +
+            min(h_instance, SCENE_INSTANCES_MOST - 1u) * SCENE_INSTANCE_WORDS;
+        bool is_still_scenery = !is_bsp &&
+            (table.words[inst_at + SCENE_INSTANCE_FLAGS] & (SCENE_INSTANCE_STILL_BIT | SCENE_INSTANCE_SHARC_BIT)) != 0u &&
+            table.words[inst_at + SCENE_INSTANCE_SKINNED] == 0u;
+
+        uint record = mesh << 2;
+        uint attributes = table.words[record + 1u];
+        uint prim = h_primitive + (h_geom == 1u ? table.words[record + 3u] : 0u);
+        uint mat_id = 0u;
+        bool has_emission = false;
+        bool bsp_backface = false;
+        bool sharc_resolved = false;
+
+        if (attributes != 0u)
+        {
+            uint mat_word = table.words[table.words[record + 2u] + (prim >> 1u)];
+            mat_id = (mat_word >> ((prim & 1u) << 4u)) & 0xFFFFu;
+            uint pbr_hdr = (mat_id < LT2_MATERIALS_MOST)
+                ? lt2_buffers[LT2_BUFFER_PBR_MATERIALS].words[(mat_id << 5u) + 0u] : 0u;
+            uint pbr_flags = (mat_id < LT2_MATERIALS_MOST)
+                ? lt2_buffers[LT2_BUFFER_PBR_MATERIALS].words[(mat_id << 5u) + 1u] : 0u;
+            bool pbr_valid = (pbr_flags & PBR_MAT_VALID) != 0u;
+            bool mat_can_sharc = false;
+            bool is_dynamic_mirror = false;
+            if (pbr_valid)
+            {
+                uint pbr_dom = pbr_hdr & 7u;
+                mat_can_sharc = (pbr_flags & PBR_MAT_CAN_SHARC_CACHE) != 0u;
+                is_dynamic_mirror = (pbr_flags & PBR_MAT_IS_DYNAMIC_MIRROR) != 0u;
+                has_emission = ((pbr_flags & (PBR_MAT_HAS_RADIOSITY_EMIT | PBR_MAT_HAS_ILLUM_MAP)) != 0u) ||
+                    (pbr_dom == PBR_DOMAIN_SOSO && !mat_can_sharc);
+            }
+            else
+            {
+                uint ev_at = HIT_EVALS + mat_id * 32u;
+                uint ev_bits = table.words[ev_at + 1u];
+                uint ev_class = ev_bits & 15u;
+                bool is_env = (ev_class == EVAL_CLASS_ENVIRONMENT);
+                is_dynamic_mirror = is_env && ((ev_bits & EVAL_DYNAMIC_MIRROR) != 0u);
+                has_emission = (is_env && (ev_bits & EVAL_SELF_ILLUMINATION) != 0u) ||
+                    (uintBitsToFloat(table.words[ev_at + 31u]) > 0.0);
+                mat_can_sharc = !has_emission && !is_dynamic_mirror &&
+                    (is_env || (ev_class == EVAL_CLASS_MODEL &&
+                        table.words[HIT_MATERIALS + (mat_id << 4u) + 15u] == 0u));
+            }
+
+            bool try_sharc = (is_bsp || is_still_scenery) && mat_can_sharc && !has_emission &&
+                !is_dynamic_mirror && ((own.seed.w & WF_FLAG_SHARC) != 0u);
+            if (is_bsp || try_sharc)
+            {
+                uint corners = table.words[record] + prim * 3u;
+                uint triangles = (attributes - table.words[record]) / 3u;
+                uint positions = table.words[record + 2u] + (triangles + 1u) / 2u;
+                uint i0 = table.words[corners + 0u];
+                uint w0 = positions + i0 * 3u;
+                uint w1 = positions + table.words[corners + 1u] * 3u;
+                uint w2 = positions + table.words[corners + 2u] * 3u;
+                vec3 p0 = uintBitsToFloat(uvec3(table.words[w0], table.words[w0 + 1u], table.words[w0 + 2u]));
+                vec3 p1 = uintBitsToFloat(uvec3(table.words[w1], table.words[w1 + 1u], table.words[w1 + 2u]));
+                vec3 p2 = uintBitsToFloat(uvec3(table.words[w2], table.words[w2 + 1u], table.words[w2 + 2u]));
+                if (!is_bsp)
+                {
+                    p0 = h_to_world * vec4(p0, 1.0);
+                    p1 = h_to_world * vec4(p1, 1.0);
+                    p2 = h_to_world * vec4(p2, 1.0);
+                }
+                vec3 hit_face = cross(p1 - p0, p2 - p0);
+                float f2 = dot(hit_face, hit_face);
+                if (is_bsp)
+                {
+                    vec3 n0 = lt2_unfold(unpackSnorm2x16(table.words[attributes + i0 * 6u + 2u]));
+                    hit_face = f2 > 0.0 ? hit_face * inversesqrt(f2) : n0;
+                    if (dot(hit_face, n0) < 0.0)
+                        hit_face = -hit_face;
+                    if (dot(hit_face, l) > 0.0)
+                        bsp_backface = true;
+                }
+                else
+                {
+                    hit_face = f2 > 0.0 ? hit_face * inversesqrt(f2) : -l;
+                    if (dot(hit_face, l) > 0.0)
+                        hit_face = -hit_face;
+                }
+
+                if (!bsp_backface && try_sharc)
+                {
+                    vec3 hit_p = r_origin + l * hit_t;
+                    float cell_sz = sharc_cell_size(hit_p, eye);
+                    float wide = r_cone.x + r_cone.y * hit_t;
+                    // Never magnify a raw SHaRC voxel on sharp water reflections when wide < cell_sz.
+                    bool footprint_ok = (hit_t > 1.5 * cell_sz && wide >= 1.25 * cell_sz);
+                    if (footprint_ok)
+                    {
+                        vec3 cached_rad;
+                        if (sharc_query_min(hit_p, hit_face, eye, 12u, cached_rad) ||
+                            (hit_t >= 6.0 && wide >= 2.5 * cell_sz && sharc_query_lod_min(hit_p, hit_face, eye, 1, 12u, cached_rad)))
+                        {
+                            r_behind = max(cached_rad, vec3(0.0)) * h_through;
+                            if (any(isnan(r_behind)) || any(isinf(r_behind)))
+                                r_behind = vec3(0.0);
+                            sharc_resolved = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        if (!bsp_backface && attributes != 0u)
+        {
+            geom_hit = true;
+            met = 1.0;
+            if (!sharc_resolved)
+            {
+                bool want_delta = has_emission || (!is_bsp && !is_still_scenery) || (hit_t < 6.0);
+                ser_hint = mat_id & 63u;
+                ser_packed_flags = WF_RAY_FLAG_SPECULAR | (want_delta ? WF_RAY_FLAG_DELTA : 0u);
+                need_ser_shade = true;
+            }
+        }
+    }
+
+    // Surviving geometry hits: Hardware SER thread reordering by (hit-group, mat_id & 63u)
+    // and Canonical PBR + direct sun + changing lights + static lamps + sky shading via
+    // lt2_pt_ser_bsp.rchit / lt2_pt_ser_model.rchit! Sky misses and warm SHaRC hits never
+    // enter Hardware SER reordering.
+    if (need_ser_shade)
+    {
+        uint seed_h = pcg4d(uvec4(gl_LaunchIDEXT.xy, own.seed.x, 0x57415452u)).x;
+
+        payload.ray_idx = 0u;
+        payload.packed_flags = ser_packed_flags;
+        payload.seed_h = seed_h;
+        payload.wt_th = ser_pack_wt_th(vec3(1.0), h_through);
+        // Clamp cone_y <= 0.24 so sharc_eligible stays false in .rchit (zero concurrent SHaRC
+        // writes while async sharc_resolve runs on vk.async_queue).
+        payload.cone_xy = ser_pack_cone(r_cone.x, min(r_cone.y, 0.24));
+        // Reuse .rchit's bounce-2 deferred-return path: executes full Canonical PBR + direct sun +
+        // lights + sky and returns out_rt * rad directly in payload.b2_origin with zero wf_results writes.
+        // LT2_SER_PAY_FLAG_NO_MEDIA ensures .rchit returns pure surface radiance so water applies
+        // lt2_pt_media.glsl ONCE uniformly across SER hits and SHaRC hits.
+        payload.ser_flags = SER_PAY_FLAG_IS_BOUNCE2 | SER_PAY_FLAG_B2_DEFER_INIT |
+            SER_PAY_FLAG_B2_GLOSSY | LT2_SER_PAY_FLAG_NO_MEDIA;
+        payload.b2_origin = vec3(0.0);
+
+        reorderThreadNV(hObj, ser_hint, 6u);
+        hitObjectExecuteShaderNV(hObj, 0);
+
+        r_behind = payload.b2_origin;
+        if (any(isnan(r_behind)) || any(isinf(r_behind)))
+            r_behind = vec3(0.0);
+    }
+
+    if (!geom_hit)
+    {
+        vec3 sky_chk = water_sky_lobe(l, blk_alpha) * h_through;
+        met = wf_luminance(sky_chk) > 0.0 ? 1.0 : 0.0;
+        sky_miss = has_sky && met > 0.5;
+    }
+
+    // Single unified glow + effects + grazing/seam sky blend + per-pixel write site
+    // (keeps RayGen SASS footprint half the size for high SM instruction cache hit rate).
+    vec4 r_eff = vec4(0.0, 0.0, 0.0, 1.0);
+    bool do_vol = geom_hit ? true : (!(sky_miss && dist_eye > 25.0) && !hit);
+    if (do_vol)
+    {
+        float glow_reach = geom_hit ? min(hit_t, 16.0) : 24.0;
+        vec3 r_glow = (pass.scene_at.w != 0u && (!geom_hit || hit_t < 16.0))
+            ? water_path_glow(r_origin, l, glow_reach, r_cone, nearest_glass) : vec3(0.0);
+        if (pass.lane[LT2_LANE_EFFECTS].x != 0u)
+            r_eff = lt2_effects_along(r_origin, l, geom_hit ? hit_t : LT2_BAKE_REACH);
+        r_eff.rgb += r_eff.a * r_glow;
+        if (!geom_hit && wf_luminance(r_eff.rgb) > 0.0)
+            met = 1.0;
+    }
+
+    vec4 light = vec4(0.0);
+    float hit_sky_mix = 0.0;
+    if (geom_hit)
+    {
+        // Wave 22C: Unified world-space participating media along the water reflection ray
+        // (analytic atmospheric/planar fog + equi-angular local halos; analytic fog avoids
+        // tracing 2 extra sun-shaft shadow rays per reflected geometry hit).
+        // PT_MEDIA_FLAG_NO_PLANAR_ABOVE keeps ocean-surface upward reflections free of underwater murk.
+        if (hit_t > 0.25)
+        {
+            PtMediaDesc md;
+            if (pt_media_load(md))
+            {
+                float media_jit = fract(52.9829189 * fract(dot(vec2(gl_LaunchIDEXT.xy) + 0.5, vec2(0.06711056, 0.00583715))));
+                vec4 media_st = pt_media_eval_segment(md, r_origin, l, hit_t,
+                    PT_MEDIA_FLAG_LOCAL_EQUI | PT_MEDIA_FLAG_NO_PLANAR_ABOVE, media_jit);
+                r_behind = r_behind * media_st.a + media_st.rgb;
+            }
+        }
+        vec3 seen = r_eff.rgb + r_eff.a * r_behind;
+        vec3 radiance = water_clamp_radiance(any(isnan(seen)) || any(isinf(seen)) ? r_behind : seen);
+        light = vec4(radiance, 1.0);
+
+        float horizon_grazing = 1.0 - smoothstep(0.008, 0.085, abs(l.z));
+        float shallow_edge = 1.0 - blk_depth_damp;
+        float horiz_player_dist = length(point.xy - eye.xy);
+        float foot_damp = (1.0 - smoothstep(0.15, 1.0, hit_t)) *
+            (1.0 - smoothstep(0.35, 1.25, horiz_player_dist));
+        float seam_hit = (1.0 - smoothstep(0.08, 0.50, hit_t)) *
+            max(edge_frac, max(horizon_grazing, shallow_edge));
+        // Only blend silhouette edges toward sky at far distance (edge_far >= 18 wu), never on
+        // close-range foreground silhouettes (Chief's head, pistol, beach boulders) where forcing
+        // sky radiance onto partial 2x2 water blocks creates a bright halo outline!
+        float sil_blend = edge_far * 0.60;
+        if (has_sky)
+        {
+            float max_sky_mix = (horizon_grazing > 0.5 || edge_far > 0.25) ? 1.0 : 0.85;
+            float horizon_blend = max(horizon_grazing * (0.38 + 0.45 * edge_frac),
+                smoothstep(0.5, 0.95, horizon_grazing));
+            float far_edge_blend = max(sil_blend, smoothstep(0.25, 0.75, edge_far));
+            hit_sky_mix = clamp(max(max(far_edge_blend, horizon_blend),
+                max(seam_hit * 0.70, foot_damp * 0.75)), 0.0, max_sky_mix);
+        }
+    }
+
+    water_write_block_pixels(first, last, side, water_mask, clear_mask, blk_words,
+        clear_layer, have_screen, has_sky, sky_miss, eye,
+        blk_depth_damp, blk_open_gate, blk_wakes, blk_sim, blk_rain,
+        l, blk_alpha, cone_ang, px_ang, edge_frac, edge_far,
+        edge_w_blk, grazing_fade, far_blend, dc_lum, hit_sky_mix,
+        blk_horizon_ext, light, r_eff, geom_hit ? vec3(1.0) : h_through, met);
+}

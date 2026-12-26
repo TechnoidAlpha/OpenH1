@@ -1,58 +1,113 @@
 #version 460
-#extension GL_GOOGLE_include_directive : require
-#include "pt_display.glsl"
 
-// The full 3D scene, including the forward draws between PT composition and
-// temporal AA. The HUD is drawn later. Inputs and outputs are full windows.
+// Pure linear HDR transfer fallback for non-RGBA16F DLSS-RR destinations or SR fallback.
+// Inputs and outputs are full windows (no pt_shoulder / pt_unshoulder double-tonemap).
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(binding = 0) uniform sampler2D scene;
 layout(binding = 1) uniform sampler2D albedo;
 layout(binding = 2, rgba16f) uniform writeonly image2D destination;
+layout(binding = 3) uniform sampler2D pre_transp;
+layout(binding = 4, r8) uniform writeonly image2D bias_mask;
 layout(push_constant) uniform Transfer { uint encode; } transfer;
 
-// Bounded-slope inverse shoulder for RR decode: matches pt_unshoulder identically up to the
-// point where its derivative reaches 8x (peak = 1 - sqrt(0.005) ~= 0.9293, linear ~= 1.1657),
-// then continues C1-smoothly at constant slope 8x instead of 100x so additive forward
-// transparents/holograms drawn over opaque walls don't explode into 100-nit fireflies.
-vec3 rr_unshoulder_safe(vec3 light)
+vec3 rr_soft_cap_peak(vec3 lin, float knee, float span, float desat_strength)
 {
-    float peak = max(max(light.r, light.g), light.b);
-    if (peak <= pt_knee)
-        return light;
-    const float max_slope = 8.0;
-    const float join_p = 1.0 - sqrt((1.0 - pt_knee) * (1.0 - pt_knee) / max_slope);
-    const float join_l = pt_knee + (1.0 - pt_knee) * (join_p - pt_knee) / (1.0 - join_p);
-    float linear = peak >= join_p ? join_l + (peak - join_p) * max_slope :
-        pt_knee + (1.0 - pt_knee) * (peak - pt_knee) / (1.0 - peak);
-    return light * (linear / peak);
+    float peak = max(lin.r, max(lin.g, lin.b));
+    if (peak > knee)
+    {
+        float excess = peak - knee;
+        float mapped = knee + span * excess / (excess + span);
+        lin *= mapped / peak;
+        if (desat_strength > 0.0)
+        {
+            // Smooth incandescent core desaturation on extreme stacked additive transparents
+            // (mirrors pt_display.glsl's highlight desaturation) so ultra-saturated neon
+            // magenta Needler impacts never create extreme negative YCoCg Cg holes inside
+            // DLSS 4 Transformer's FP16 axial attention.
+            float hot = excess / (excess + span);
+            lin = mix(lin, vec3(mapped), desat_strength * hot);
+        }
+    }
+    return lin;
+}
+
+vec3 rr_sanitize_hdr(vec3 c)
+{
+    vec3 lin = vec3(
+        (isnan(c.r) || isinf(c.r)) ? 0.0 : max(c.r, 0.0),
+        (isnan(c.g) || isinf(c.g)) ? 0.0 : max(c.g, 0.0),
+        (isnan(c.b) || isinf(c.b)) ? 0.0 : max(c.b, 0.0));
+    // Chromaticity-preserving rational HDR soft-shoulder above 8.0 (asymptotic cap 12.0,
+    // matching lt2_pt_bloom_down.comp's 12.0 bloom_prefilter ceiling):
+    // bit-exact identity for all normal/HDR opaque lighting <= 8.0 (800+ nits, >99.4% SDR white),
+    // while preventing AutoExposure + albedo demodulation overflow inside DLSS 4 Transformer.
+    return rr_soft_cap_peak(lin, 8.0, 4.0, 0.0);
 }
 
 void main()
 {
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    // Low two bits:
+    //   0 = decode gamma->linear (RR input)
+    //   1 = encode linear->gamma (RR output)
+    //   2 = SR fallback (pass-through clamp)
+    //   3 = pure linear HDR sanitize + soft-cap (RR input, writes destination)
+    // Bit 2 (4u): also emit the DLSS-RR reactive bias mask from post- vs pre-transparent scene color.
+    uint mode = transfer.encode & 3u;
+    bool linear_in = mode == 3u;
     ivec2 size = imageSize(destination);
     if (any(greaterThanEqual(p, size)))
         return;
     vec4 color = texelFetch(scene, p, 0);
-    ivec2 guide = ivec2((vec2(p) + 0.5) * vec2(textureSize(albedo, 0)) / vec2(size));
-    bool opaque = texelFetch(albedo, guide, 0).a >= 0.5;
-    if (transfer.encode == 1u)
+    bool write_bias = (transfer.encode & 4u) != 0u;
+    vec3 cur_c = vec3(
+        (isnan(color.r) || isinf(color.r)) ? 0.0 : max(color.r, 0.0),
+        (isnan(color.g) || isinf(color.g)) ? 0.0 : max(color.g, 0.0),
+        (isnan(color.b) || isinf(color.b)) ? 0.0 : max(color.b, 0.0));
+    vec4 pre = vec4(0.0);
+    if (write_bias)
     {
-        if (opaque)
-            color.rgb = pt_shoulder(color.rgb, false);
-        color.rgb = pow(max(color.rgb, vec3(0.0)), vec3(1.0 / 2.2));
+        vec3 cur_enc = clamp(cur_c / (1.0 + cur_c), 0.0, 1.0);
+        pre = texelFetch(pre_transp, p, 0);
+        vec3 diff = abs(cur_enc - pre.rgb);
+        float delta = max(diff.r, max(diff.g, diff.b));
+        float transp_bias = smoothstep(0.025, 0.18, delta);
+        float bias = clamp(max(transp_bias, pre.a), 0.0, 1.0);
+        imageStore(bias_mask, p, vec4(bias, 0.0, 0.0, 0.0));
     }
-    else
+    if (linear_in)
     {
-        color.rgb = pow(max(color.rgb, vec3(0.0)), vec3(2.2));
-        if (opaque)
-            color.rgb = rr_unshoulder_safe(color.rgb);
-        if (transfer.encode == 2u)
+        vec3 lin = cur_c;
+        if (write_bias)
         {
-            if (opaque)
-                color.rgb = pt_shoulder(color.rgb, false);
-            color.rgb = pow(color.rgb, vec3(1.0 / 2.2));
+            // Separate pre-DLSS additive transparent excess (Needler impacts/supercombines,
+            // 1P viewmodel shield flares, stacked plasma particles) from the opaque PT scene.
+            // Guide buffers (diffuse_albedo, specular_albedo, normals, depth, motion) belong
+            // to the opaque geometry BEHIND the transparent: bright stacked additive transparents
+            // over dark metal/weapons (albedo ~0.02-0.08) get amplified by AutoExposure / albedo
+            // demodulation inside DLSS 4 Transformer, triggering axial row/column cross-hatching.
+            // Soft-cap the guide-less transparent excess proportionally to the underlying albedo
+            // while keeping opaque lighting & reflections bit-exact untouched up to 8.0 linear.
+            vec3 pre_lin = pre.rgb / max(vec3(1.0) - pre.rgb, vec3(1.0 / 64.0));
+            vec3 base_c = min(lin, pre_lin);
+            vec3 add_c = max(lin - pre_lin, vec3(0.0));
+            vec3 alb = max(texelFetch(albedo, p, 0).rgb, vec3(0.0));
+            float alb_peak = max(alb.r, max(alb.g, alb.b));
+            float alb_w = smoothstep(0.05, 0.35, alb_peak);
+            float add_knee = mix(1.4, 2.8, alb_w);
+            add_c = rr_soft_cap_peak(add_c, add_knee, add_knee, 0.35);
+            lin = base_c + add_c;
         }
+        imageStore(destination, p, vec4(rr_sanitize_hdr(lin), color.a));
+        return;
     }
+    bool decode = mode != 1u;
+    bool encode = mode != 0u;
+    if (decode)
+        color.rgb = pow(max(color.rgb, vec3(0.0)), vec3(2.2));
+    if (mode == 0u)
+        color.rgb = rr_sanitize_hdr(color.rgb);
+    if (encode)
+        color.rgb = pow(max(color.rgb, vec3(0.0)), vec3(1.0 / 2.2));
     imageStore(destination, p, vec4(min(color.rgb, vec3(65504.0)), color.a));
 }

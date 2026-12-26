@@ -1,0 +1,24 @@
+{
+  "b30": {
+    "title": "B30 · Interior",
+    "input": [1920,1080], "output": [3840,2160],
+    "pose": 600, "warm": 180, "held": 60, "start": 684, "motion": 24,
+    "timing": [540,120,2], "plays": 16,
+    "regions": {"Floor": [950,850,2600,1450], "Cyan light": [1700,1110,1990,1330]},
+    "motion_region": [750,850,2800,1450]
+  },
+  "bloodgulch": {
+    "title": "Blood Gulch · Multiplayer",
+    "input": [1920,1080], "output": [3840,2160],
+    "pose": 700, "warm": 100, "held": 24, "start": 745, "motion": 16,
+    "timing": [640,120,2], "plays": 16,
+    "regions": {"Center": [960,540,2880,1620]}, "motion_region": [960,540,2880,1620]
+  },
+  "c40": {
+    "title": "C40 · Campaign",
+    "input": [1920,1080], "output": [3840,2160],
+    "pose": 1500, "warm": 100, "held": 24, "start": 1545, "motion": 16,
+    "timing": [1440,120,2], "plays": 16,
+    "regions": {"Center": [960,540,2880,1620]}, "motion_region": [960,540,2880,1620]
+  }
+}

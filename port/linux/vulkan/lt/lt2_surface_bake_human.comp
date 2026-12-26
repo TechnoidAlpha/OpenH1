@@ -1,0 +1,1134 @@
+// LT2_SURFACE_BAKE_HUMAN.COMP
+//
+// Track 4 — Load-Time Procedural Human UV-Chart PBR Baker (Pillar #1B):
+// Bakes 1024x1024 tangent-space normal (+ micro-height in A, RGBA16F) and physical PBR
+// ORM (+ tint/skin-safe albedo modulation in A, RGBA8) maps at map load for all 4 UNSC
+// Human studies directly from the user's retail diffuse/multipurpose bitmaps + UV-chart masks:
+//   - Armored Marine (R6: marine_helmet, marine_arms, marine_legs, marine_torso)
+//   - Field Marine   (R6: marine_body, marine_hats)
+//   - Crewman        (Crew-R4: crewman_body)
+//   - Pilot          (Pilot-R4: pilot_body with exact verified non-overlapping UV island masks)
+//
+// Downsampled afterwards via lt2_surface_mip_toksvig.comp for exact Toksvig normal-variance
+// roughness broadening across all 11 mip levels (zero distant shimmer, full close-up crispness).
+//
+// Outputs (mip 0):
+//   binding 0 (out_normal, RGBA16F): DX tangent-space normal encoded as (n * 127 + 128) / 255
+//       matching pt_eval_pbr.glsl::pbr_decode_dx_normal_tbn (T * t.x - B * t.y + N * t.z),
+//       so slope_tb (along +T, +B) packs as normalize(vec3(slope_tb.x, -slope_tb.y, 1.0)).
+//       Alpha stores continuous skin SSS coverage [0, 1] (mip-filtered by lt2_surface_mip_toksvig.comp;
+//       0.0 on eyes/teeth/hair/gloves/cloth/visor/armor, continuous [0, 1] on face/ears/hands).
+//   binding 1 (out_orm, RGBA8):
+//       R = cavity/seam/crevice AO [0, 1]
+//       G = mip-0 linear GGX roughness [0, 1] (0.48 center on skin zones per Astra §3)
+//       B = metallic / conductor weight [0, 1] (0.0 dielectric on skin zones)
+//       A = albedo multiplier packed as (mul - 0.25) / 1.50 (0.5 => 1.0x neutral, skin/CC safe)
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "human_hair.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, rgba16f) uniform writeonly image2D out_normal;
+layout(set = 0, binding = 1, rgba8)   uniform writeonly image2D out_orm;
+layout(set = 0, binding = 2) uniform sampler2D src_base;
+layout(set = 0, binding = 3) uniform sampler2D src_multi;
+
+layout(push_constant) uniform Push
+{
+    uvec4 params; // x = bake_w, y = bake_h, z = part_profile (0..8), w = has_multi (0 or 1)
+} pc;
+
+#define HUMAN_PROF_MARINE_HELMET 0u
+#define HUMAN_PROF_MARINE_HUD    1u
+#define HUMAN_PROF_MARINE_ARMS   2u
+#define HUMAN_PROF_MARINE_LEGS   3u
+#define HUMAN_PROF_MARINE_TORSO  4u
+#define HUMAN_PROF_FIELD_BODY    5u
+#define HUMAN_PROF_FIELD_HAT     6u
+#define HUMAN_PROF_CREW_BODY     7u
+#define HUMAN_PROF_PILOT_BODY    8u
+#define HUMAN_PROF_FACE          9u
+#define HUMAN_PROF_EYES          10u
+#define HUMAN_PROF_TEETH         11u
+
+// Explicit Human Skin UV Zone IDs (Astra Asset Handoff Spec §3; mirrors actor_human.glsl)
+#define HUMAN_SKIN_ZONE_NONE     0u // eyes, teeth, hair, gloves, cloth, visor, armor, boots, straps
+#define HUMAN_SKIN_ZONE_FACE     1u // dedicated face atlases & Pilot face island
+#define HUMAN_SKIN_ZONE_EARS     2u // ear regions of face/head atlases
+#define HUMAN_SKIN_ZONE_HANDS    3u // exposed hands, palms & forearms (marine_arms, field_body, crew_body)
+
+// ---------- Deterministic UV-space noise & SDF helpers (exact match to actor_human.glsl)
+
+vec4 hb_fetch(sampler2D src, vec2 uv, float lod)
+{
+    vec2 inset=.5/vec2(textureSize(src,0));
+    return textureLod(src,clamp(uv,inset,1.-inset),lod);
+}
+
+float hb_hash21(vec2 p)
+{
+    vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z);
+}
+
+float hb_vnoise(vec2 p)
+{
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    vec2 u = f * f * (3.0 - 2.0 * f);
+    float a = hb_hash21(i);
+    float b = hb_hash21(i + vec2(1.0, 0.0));
+    float c = hb_hash21(i + vec2(0.0, 1.0));
+    float d = hb_hash21(i + vec2(1.0, 1.0));
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y) * 2.0 - 1.0;
+}
+
+vec3 hb_vnoise_g(vec2 p)
+{
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    vec2 u = f * f * (3.0 - 2.0 * f);
+    vec2 du = 6.0 * f * (1.0 - f);
+    float a = hb_hash21(i);
+    float b = hb_hash21(i + vec2(1.0, 0.0));
+    float c = hb_hash21(i + vec2(0.0, 1.0));
+    float d = hb_hash21(i + vec2(1.0, 1.0));
+    float k0 = a;
+    float k1 = b - a;
+    float k2 = c - a;
+    float k3 = a - b - c + d;
+    float val = (k0 + k1 * u.x + k2 * u.y + k3 * u.x * u.y) * 2.0 - 1.0;
+    vec2 g = vec2(k1 + k3 * u.y, k2 + k3 * u.x) * (2.0 * du);
+    return vec3(val, g);
+}
+
+float hb_lobe(float x, float w)
+{
+    float t = x / max(w, 1.0e-4);
+    return exp(-(t * t));
+}
+
+float hb_ramp(float d, float w)
+{
+    float hw = max(w, 0.35);
+    return 1.0 - smoothstep(-hw, hw, d);
+}
+
+float hb_box(vec2 p, vec2 b, float r)
+{
+    vec2 q = abs(p) - b + r;
+    return length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - r;
+}
+
+float hb_seg_dist(vec2 p, vec2 a, vec2 b)
+{
+    vec2 u = b - a;
+    float t = clamp(dot(p - a, u) / max(dot(u, u), 1.0e-8), 0.0, 1.0);
+    return length(p - a - u * t);
+}
+
+float hb_luma(vec3 c)
+{
+    return dot(c, vec3(0.2126, 0.7152, 0.0722));
+}
+
+vec3 hb_anchor_albedo(vec3 study_lin, vec3 raw_diff, float raw_preserve)
+{
+    vec3 lifted = study_lin * 1.28;
+    float raw_l = hb_luma(raw_diff);
+    float study_l = max(hb_luma(lifted), 1.0e-3);
+    float mod_l = clamp(0.58 + 0.42 * clamp(raw_l / study_l, 0.35, 1.75), 0.55, 1.32);
+    return mix(lifted * mod_l, raw_diff, clamp(raw_preserve, 0.0, 1.0));
+}
+
+// Convert tangent slope (along +T, +B) into DX tangent normal packed as (n * 127 + 128) / 255.
+vec4 pack_dx_normal_height(vec2 slope_tb, float max_slope, float height01)
+{
+    float sl = length(slope_tb);
+    if (sl > max_slope)
+        slope_tb *= max_slope / sl;
+    // pt_eval_pbr::pbr_decode_dx_normal_tbn computes T * t.x - B * t.y + N * t.z
+    vec3 n = normalize(vec3(slope_tb.x, -slope_tb.y, 1.0));
+    vec3 enc = clamp((n * 127.0 + vec3(128.0)) / 255.0, vec3(0.0), vec3(1.0));
+    return vec4(enc, clamp(height01, 0.0, 1.0));
+}
+
+float pack_albedo_mod(float mul)
+{
+    return clamp((mul - 0.25) / 1.50, 0.0, 1.0);
+}
+
+// Map physical F0 + coat into pbr_apply_synth_pbr metallic channel [0, 1].
+float f0_to_metal(vec3 f0)
+{
+    float peak = max(f0.r, max(f0.g, f0.b));
+    if (peak <= 0.055)
+        return 0.0;
+    return clamp(sqrt(clamp((peak - 0.04) / 0.38, 0.0, 1.0)), 0.0, 0.94);
+}
+
+// Gentle 3x3 Sobel luminance relief on retail diffuse bitmap
+vec2 retail_sobel_slope(vec2 uv, vec2 texel)
+{
+    float tl = hb_luma(hb_fetch(src_base, uv + vec2(-texel.x,  texel.y), 0.0).rgb);
+    float tc = hb_luma(hb_fetch(src_base, uv + vec2(     0.0,  texel.y), 0.0).rgb);
+    float tr = hb_luma(hb_fetch(src_base, uv + vec2( texel.x,  texel.y), 0.0).rgb);
+    float ml = hb_luma(hb_fetch(src_base, uv + vec2(-texel.x,      0.0), 0.0).rgb);
+    float mr = hb_luma(hb_fetch(src_base, uv + vec2( texel.x,      0.0), 0.0).rgb);
+    float bl = hb_luma(hb_fetch(src_base, uv + vec2(-texel.x, -texel.y), 0.0).rgb);
+    float bc = hb_luma(hb_fetch(src_base, uv + vec2(     0.0, -texel.y), 0.0).rgb);
+    float br = hb_luma(hb_fetch(src_base, uv + vec2( texel.x, -texel.y), 0.0).rgb);
+    float dx = (tr + 2.0 * mr + br) - (tl + 2.0 * ml + bl);
+    float dy = (tl + 2.0 * tc + tr) - (bl + 2.0 * bc + br);
+    return vec2(-dx, dy) * 0.25;
+}
+
+// Continuous skin-tone chromaticity & luminance safeguard (mirrors actor_human.glsl):
+// Preserves all human skin tones (fair, tan, olive, and dark brown Sgt. Johnson) while
+// cleanly excluding hair, eyebrows, eye sclera/pupils, teeth, dark lip seams, and straps.
+float hb_skin_chroma_weight(vec3 base_srgb, bool is_face_atlas)
+{
+    vec3 c = clamp(base_srgb, vec3(0.0), vec3(1.0));
+    float cmax = max(c.r, max(c.g, c.b));
+    float cmin = min(c.r, min(c.g, c.b));
+    float luma = dot(c, vec3(0.2126, 0.7152, 0.0722));
+    float sat = (cmax > 1.0e-4) ? ((cmax - cmin) / cmax) : 0.0;
+    float r_over_g = (c.r - c.g) / max(cmax, 0.05);
+    float r_over_b = (c.r - c.b) / max(cmax, 0.05);
+    float warm_rg = smoothstep(-0.02, 0.055, r_over_g);
+    float warm_rb = smoothstep(0.03, 0.14, r_over_b);
+    float not_white_gray = smoothstep(0.06, 0.16, sat);
+    float luma_lo = is_face_atlas ? 0.075 : 0.045;
+    float luma_hi = is_face_atlas ? 0.155 : 0.095;
+    float not_dark = smoothstep(luma_lo, luma_hi, luma);
+    float not_sclera = 1.0 - smoothstep(0.72, 0.88, luma) * (1.0 - smoothstep(0.10, 0.24, r_over_b));
+    return clamp(warm_rg * warm_rb * not_white_gray * not_dark * not_sclera, 0.0, 1.0);
+}
+
+// Explicit UV-zone continuous skin coverage [0, 1] + zone ID (mirrors actor_human.glsl bit-for-bit).
+float hb_skin_zone_mask(uint part_profile, vec2 uv, vec3 base_srgb, out uint zone_id)
+{
+    zone_id = HUMAN_SKIN_ZONE_NONE;
+    if (hum_hair(int(part_profile),uv,base_srgb)) return 0.;
+    vec2 aUV = fract(uv);
+
+    if (part_profile == HUMAN_PROF_FACE)
+    {
+        bool is_ear = (aUV.x < 0.16 || aUV.x > 0.84) && (aUV.y > 0.22 && aUV.y < 0.72);
+        zone_id = is_ear ? HUMAN_SKIN_ZONE_EARS : HUMAN_SKIN_ZONE_FACE;
+        return hb_skin_chroma_weight(base_srgb, true);
+    }
+    if (part_profile == HUMAN_PROF_MARINE_ARMS)
+    {
+        vec2 q = aUV * vec2(256.0, 512.0);
+        if (q.x < 133.0 && q.y > 280.0 && q.y < 369.0)
+        {
+            zone_id = HUMAN_SKIN_ZONE_HANDS;
+            float feather = (1.0 - smoothstep(130.5, 133.0, q.x))
+                          * smoothstep(280.0, 282.5, q.y)
+                          * (1.0 - smoothstep(366.5, 369.0, q.y));
+            return feather * hb_skin_chroma_weight(base_srgb, false);
+        }
+        return 0.0;
+    }
+    if (part_profile == HUMAN_PROF_FIELD_BODY)
+    {
+        vec2 q = aUV * vec2(512.0, 256.0);
+        if (q.x < 184.0 && q.y < 92.0)
+        {
+            zone_id = HUMAN_SKIN_ZONE_HANDS;
+            float feather = (1.0 - smoothstep(181.5, 184.0, q.x))
+                          * (1.0 - smoothstep(89.5, 92.0, q.y));
+            return feather * hb_skin_chroma_weight(base_srgb, false);
+        }
+        return 0.0;
+    }
+    if (part_profile == HUMAN_PROF_CREW_BODY)
+    {
+        vec2 q = aUV * vec2(512.0, 256.0);
+        if (q.x < 69.0 && q.y < 90.0)
+        {
+            zone_id = HUMAN_SKIN_ZONE_HANDS;
+            float feather = (1.0 - smoothstep(66.5, 69.0, q.x))
+                          * (1.0 - smoothstep(87.5, 90.0, q.y));
+            return feather * hb_skin_chroma_weight(base_srgb, false);
+        }
+        return 0.0;
+    }
+    if (part_profile == HUMAN_PROF_PILOT_BODY)
+    {
+        vec2 q = aUV * vec2(512.0, 512.0);
+        bool is_collar_rib = ((q.x >= 108.0 && q.x < 154.0 && q.y >= 356.0 && q.y < 415.0)
+                           || (q.x >= 214.0 && q.x < 316.0 && q.y >= 186.0 && q.y < 249.0)
+                           || (q.x >= 223.0 && q.x < 254.0 && q.y >= 248.0 && q.y < 274.0));
+        if (q.x > 240.0 && q.y < 222.0 && !is_collar_rib)
+        {
+            bool is_ear = (q.x < 285.0 || q.x > 468.0) && (q.y > 55.0 && q.y < 160.0);
+            zone_id = is_ear ? HUMAN_SKIN_ZONE_EARS : HUMAN_SKIN_ZONE_FACE;
+            float in_box = smoothstep(240.0, 242.5, q.x) * (1.0 - smoothstep(219.5, 222.0, q.y));
+            float d_collar = max(max(214.0 - q.x, q.x - 316.0), max(186.0 - q.y, q.y - 249.0));
+            float out_collar = smoothstep(0.0, 2.5, d_collar);
+            return in_box * out_collar * hb_skin_chroma_weight(base_srgb, true);
+        }
+        return 0.0;
+    }
+    return 0.0;
+}
+
+// ---------- Zone evaluators (mirroring actor_human.glsl R6 / Crew-R4 / Pilot-R4 + Astra §3 Skin)
+
+void bake_skin(vec3 raw_diff, float skin_cov, float age, float grit, vec3 pores_g, vec3 fiber_g,
+               out float ao, out float rough, out float metal, out float alb_mod, out vec2 slope_tb, out float h01)
+{
+    // 100% skin-tone preserving (identical mod for Sgt. Johnson, olive, fair Marines & Pilot).
+    // Astra §3 starting physical skin parameters: dielectric (metal = 0.0), roughness = 0.48.
+    // Smoothly transitions non-skin atlas features (hair/eyebrows/straps) to matte neutral.
+    float sc = clamp(skin_cov, 0.0, 1.0);
+    float flush = (0.032 * age + 0.028 * grit) * sc;
+    float skin_r = clamp(0.48 + 0.025 * grit + 0.015 * age, 0.44, 0.54);
+    float hair_r = clamp(0.68 + 0.040 * grit, 0.58, 0.78);
+    ao = 1.0;
+    rough = mix(hair_r, skin_r, sc);
+    metal = 0.0;
+    alb_mod = clamp(1.0 + flush, 0.92, 1.08);
+    slope_tb = (pores_g.yz * 0.022 + fiber_g.yz * 0.014) * mix(0.65, 1.0, sc);
+    h01 = sc;
+}
+
+void bake_boot(vec2 q, bool is_sole, vec3 raw_diff, float age, float grit, float breakup, vec3 fiber_g,
+               out float ao, out float rough, out float metal, out float alb_mod, out vec2 slope_tb, out float h01)
+{
+    float rand_v = 0.46 * age + 0.24 * breakup + 0.30 * grit;
+    float sole_w = is_sole ? 1.0 : 0.0;
+    float groove = is_sole ? hb_lobe(mod(q.x * 0.72 + q.y * 0.18, 4.0) - 2.0, 0.55) : 0.0;
+    float welt = (!is_sole) ? hb_lobe(mod(q.y, 26.0) - 3.0, 0.85) : 0.0;
+    float polish = clamp(0.42 + 0.36 * rand_v, 0.0, 1.0) * (1.0 - sole_w);
+    float scuff = smoothstep(0.32, 0.72, rand_v + 0.15) * (1.0 - sole_w);
+
+    vec3 leather = mix(vec3(0.014, 0.013, 0.014), vec3(0.026, 0.028, 0.034), polish) * (1.0 + 0.25 * rand_v);
+    vec3 boot_col = mix(leather, vec3(0.008, 0.008, 0.009), sole_w);
+    boot_col = mix(boot_col, vec3(0.048, 0.036, 0.025), 0.52 * scuff);
+    boot_col *= 1.0 - 0.55 * groove;
+    boot_col += vec3(0.016, 0.012, 0.009) * welt;
+    vec3 target_c = mix(boot_col, raw_diff * 0.72, 0.22);
+
+    ao = clamp(1.0 - 0.52 * groove, 0.35, 1.0);
+    rough = clamp(mix(0.495 - 0.14 * polish, 0.81, sole_w) + 0.075 * rand_v + 0.08 * scuff, 0.30, 0.92);
+    metal = 0.0;
+    float raw_l = max(hb_luma(raw_diff), 0.012);
+    alb_mod = clamp(hb_luma(target_c) / max(raw_l * ao, 0.012), 0.40, 1.35);
+    slope_tb = fiber_g.yz * 0.035 + vec2(0.18 * groove, 0.14 * welt);
+    h01 = clamp(0.5 - 0.28 * groove + 0.14 * welt, 0.0, 1.0);
+}
+
+void bake_cloth(vec2 q, vec3 drab, vec3 raw_diff, float raw_preserve,
+                float seam, float pitch, bool do_camo,
+                float age, float macro_age, float grit, float breakup, vec3 fiber_g,
+                out float ao, out float rough, out float metal, out float alb_mod, out vec2 slope_tb, out float h01)
+{
+    vec2 warp = vec2(q.x + 0.08 * age, q.y + 0.05 * breakup) * pitch;
+    float weft = sin(3.14159 * (warp.x + warp.y * 0.56)) * cos(3.14159 * (warp.y - warp.x * 0.48));
+    float stain = smoothstep(0.18, 0.68, 0.45 * age + 0.24 * grit + 0.29 * macro_age);
+    float wash = clamp(0.28 + 0.32 * age + 0.24 * breakup + 0.16 * grit, 0.0, 1.0);
+
+    vec3 study_c = drab * (1.0 + 0.18 * age + 0.12 * grit + 0.068 * weft);
+    if (do_camo)
+    {
+        float camo = smoothstep(-0.19, 0.24, macro_age + 0.48 * age + 0.18 * breakup);
+        study_c = mix(study_c * 0.78, study_c * vec3(1.24, 1.21, 1.16), camo);
+    }
+    study_c *= 1.0 - 0.22 * stain;
+    vec3 target_c = hb_anchor_albedo(study_c, raw_diff, raw_preserve);
+
+    float line_t = exp(-max(seam, 0.0) * 0.55);
+    float stitch = hb_ramp(abs(mod(q.x + q.y, 2.6) - 1.3) - 0.82, 0.30) * hb_lobe(seam - 2.4, 0.42);
+    ao = clamp(1.0 - 0.44 * line_t, 0.42, 1.0);
+    rough = clamp(0.815 - 0.065 * wash + 0.042 * weft + 0.048 * grit, 0.64, 0.94);
+    metal = 0.0;
+
+    float raw_l = max(hb_luma(raw_diff), 0.015);
+    float mod_base = clamp(hb_luma(target_c) / raw_l, 0.55, 1.35);
+    // Keep tint-safe near 1.0 when raw_preserve is high (Crewman change-color uniform)
+    alb_mod = clamp(mix(mod_base, 1.0 + 0.06 * weft - 0.14 * stain, clamp(raw_preserve, 0.0, 1.0)) + 0.20 * stitch,
+                    0.40, 1.45);
+    slope_tb = fiber_g.yz * 0.055 + vec2(0.045 * weft, 0.095 * stitch - 0.085 * line_t);
+    h01 = clamp(0.5 - 0.25 * line_t + 0.12 * stitch + 0.06 * weft, 0.0, 1.0);
+}
+
+void bake_armor(bool field_wear, vec2 q, vec3 coat_col, vec3 raw_diff,
+                float seam, float edge_d, float fastener, float insert_v, float line_ink,
+                float age, float macro_age, float grit, float breakup, vec3 pores_g, vec3 fiber_g,
+                out float ao, out float rough, out float metal, out float alb_mod, out vec2 slope_tb, out float h01)
+{
+    float min_edge = min(min(abs(edge_d), abs(seam)), abs(fastener));
+    float edge_run = exp(-0.24 * min_edge);
+    float scuff = hb_vnoise(vec2(q.x * 0.19, q.y * 0.69) + vec2(1.2, 4.7));
+    float grind = hb_vnoise(vec2(q.x * 0.04 + q.y * 0.006, q.y * 2.15) + vec2(7.4, 2.1));
+    float tooth = 0.42 * age + 0.46 * breakup + 0.22 * grit + 0.22 * scuff;
+    float scab = smoothstep(0.50, 0.84, 0.38 * edge_run + tooth + 0.12 * grind);
+    float loss = smoothstep(0.44, 0.84, 0.34 * age + 0.48 * tooth + 0.50 * edge_run + 0.18 * grind);
+    if (field_wear)
+    {
+        float band = 1.0 - smoothstep(1.0, 6.0, abs(edge_d));
+        float rub = smoothstep(0.14, 0.61, 0.47 * scuff + 0.31 * breakup +
+                               0.20 * grind + 0.16 * age + 0.24 * band);
+        loss = max(loss, 0.91 * band * rub);
+    }
+    float polish = smoothstep(0.76, 1.08, 0.40 * grit + 0.28 * age + 0.46 * edge_run + 0.18 * grind);
+
+    float gap = max(insert_v, max(hb_lobe(seam, 0.75), hb_ramp(fastener, 0.35)));
+    float rim = hb_lobe(fastener - 1.05, 0.60);
+    float edge_lip = hb_lobe(min(abs(seam), abs(fastener)) - 1.50, 0.66);
+    float abrasion = clamp(loss * (1.0 - gap), 0.0, 1.0);
+
+    vec3 painted = coat_col * (1.0 + 0.18 * age + 0.22 * macro_age + 0.22 * grit + 0.07 * grind);
+    painted = hb_anchor_albedo(painted, raw_diff, 0.30);
+    vec3 bare_sub = mix(vec3(0.095, 0.076, 0.056), vec3(0.155, 0.148, 0.140), scab);
+    vec3 target_c = mix(painted, bare_sub * (0.68 + 0.22 * scuff), abrasion);
+    target_c = mix(target_c, vec3(0.195, 0.014, 0.008), clamp(line_ink, 0.0, 1.0));
+    target_c += vec3(0.058, 0.052, 0.044) * rim + vec3(0.028) * edge_lip;
+
+    vec3 bare_f0 = mix(vec3(0.22, 0.198, 0.165), vec3(0.38, 0.34, 0.29), polish);
+    vec3 f0 = mix(vec3(0.044, 0.041, 0.038), bare_f0, abrasion);
+    f0 = f0 * (1.0 - 0.82 * gap) + vec3(0.095) * rim;
+
+    ao = clamp(1.0 - 0.78 * gap, 0.20, 1.0);
+    rough = mix(0.465 + 0.088 * grit + 0.040 * grind, 0.315 + 0.085 * grind - 0.08 * polish, abrasion);
+    rough = clamp(rough + 0.16 * gap, 0.20, 0.88);
+    metal = f0_to_metal(f0);
+
+    float raw_l = max(hb_luma(raw_diff), 0.015);
+    float denom = max(raw_l * (1.0 - metal * 0.65), 0.015);
+    alb_mod = clamp(hb_luma(target_c) / denom, 0.38, 1.60);
+    slope_tb = pores_g.yz * 0.020 + fiber_g.yz * 0.024 +
+               vec2(0.085 * edge_lip, -0.095 * edge_lip + 0.045 * grind * abrasion);
+    h01 = clamp(0.5 - 0.35 * gap + 0.14 * rim + 0.10 * edge_lip, 0.0, 1.0);
+}
+
+void main()
+{
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    uvec2 sz = pc.params.xy;
+    if (px.x >= int(sz.x) || px.y >= int(sz.y))
+        return;
+
+    uint part_profile = pc.params.z;
+    bool has_multi = (pc.params.w != 0u);
+    vec2 uv = (vec2(px) + 0.5) / vec2(sz);
+
+    vec3 base_srgb = clamp(hb_fetch(src_base, uv, 0.0).rgb, vec3(0.0), vec3(1.0));
+    vec3 raw_diff = pow(base_srgb, vec3(2.2));
+    vec3 mp_mask = has_multi ? hb_fetch(src_multi, uv, 0.0).rgb : vec3(0.0);
+    vec2 src_texel = vec2(1.0) / max(vec2(textureSize(src_base, 0)), vec2(1.0));
+    vec2 sobel_tb = retail_sobel_slope(uv, src_texel);
+
+    vec2 chart_sz = vec2(512.0, 256.0);
+    if (part_profile == HUMAN_PROF_MARINE_HELMET) chart_sz = vec2(128.0, 128.0);
+    else if (part_profile == HUMAN_PROF_MARINE_HUD) chart_sz = vec2(64.0, 64.0);
+    else if (part_profile == HUMAN_PROF_MARINE_ARMS) chart_sz = vec2(256.0, 512.0);
+    else if (part_profile == HUMAN_PROF_FIELD_HAT) chart_sz = vec2(256.0, 256.0);
+    else if (part_profile == HUMAN_PROF_PILOT_BODY || part_profile == HUMAN_PROF_FACE) chart_sz = vec2(512.0, 512.0);
+
+    vec2 q = uv * chart_sz;
+    uint skin_zone = HUMAN_SKIN_ZONE_NONE;
+    float skin_cov = hb_skin_zone_mask(part_profile, uv, base_srgb, skin_zone);
+
+    float macro_age = hb_vnoise(uv * 7.5 + vec2(2.3, 5.7));
+    float age       = hb_vnoise(uv * 22.0 + vec2(11.4, 3.1));
+    float breakup   = hb_vnoise(uv * 68.0 + vec2(5.2, 19.8));
+    vec3 fiber_g    = hb_vnoise_g(uv * 195.0 + vec2(17.9, 8.4));
+    vec3 pores_g    = hb_vnoise_g(uv * 460.0 + vec2(31.2, 14.6));
+    float grit = 0.28 * pores_g.x + 0.36 * fiber_g.x + 0.42 * breakup + 0.34 * age;
+
+    float ao = 1.0;
+    float rough = clamp(0.62 - 0.25 * mp_mask.r, 0.12, 0.94);
+    float metal = 0.0;
+    float alb_mod = 1.0;
+    vec2 slope_tb = vec2(0.0);
+    float h01 = 0.5;
+    float sobel_w = 0.35;
+
+    // =========================================================================
+    // PROFILE 0: ARMORED MARINE HELMET (128x128)
+    // =========================================================================
+    if (part_profile == HUMAN_PROF_MARINE_HELMET)
+    {
+        if (q.x >= 75.0 && q.y > 92.0)
+        {
+            float rib = sin(q.x * 1.45);
+            ao = clamp(0.92 - 0.08 * abs(rib), 0.72, 1.0);
+            rough = clamp(0.81 + 0.044 * age, 0.68, 0.92);
+            metal = 0.0;
+            alb_mod = clamp(0.82 * (1.0 + 0.14 * grit + 0.08 * rib), 0.50, 1.15);
+            slope_tb = fiber_g.yz * 0.055 + vec2(0.042 * rib, 0.0);
+            h01 = clamp(0.5 + 0.10 * rib, 0.0, 1.0);
+        }
+        else
+        {
+            bool ear = (q.y > 62.0 && q.y < 105.0 && q.x < 75.0);
+            bool mic_zone = (q.y >= 110.0 && q.x < 75.0);
+            vec3 coat_c = ear ? vec3(0.036, 0.037, 0.033) : vec3(0.027, 0.020, 0.017);
+            float seam = 1.0e4, fastener = 1.0e4, edge_d = 1.0e4, insert_v = 0.0, line_ink = 0.0;
+            if (ear)
+            {
+                fastener = min(length(q - vec2(39.0, 88.0)), length(q - vec2(53.0, 88.0))) - 2.26;
+                seam = hb_seg_dist(q, vec2(1.0, 104.0), vec2(68.0, 104.0));
+                edge_d = min(abs(q.x - 69.0), abs(q.y - 83.0));
+                float marking = hb_ramp(hb_box(q - vec2(57.8, 100.0), vec2(4.8, 2.3), 0.31), 0.25);
+                line_ink = marking * (0.28 + 0.72 * hb_ramp(abs(mod(q.x + 0.65 * q.y, 2.7) - 1.35) - 0.79, 0.25));
+            }
+            else if (mic_zone)
+            {
+                float mic = hb_ramp(hb_box(q - vec2(59.0, 120.0), vec2(10.0, 4.0), 2.7), 0.35);
+                coat_c = mix(vec3(0.019, 0.020, 0.019), vec3(0.075, 0.077, 0.070), mic);
+                insert_v = mic * hb_ramp(abs(mod(q.x, 2.95) - 1.48) - 0.68, 0.22) * hb_ramp(abs(q.y - 120.0) - 1.9, 0.3);
+                seam = abs(q.y - 120.0);
+            }
+            else
+            {
+                edge_d = min(abs(q.y - 78.0), abs(q.y - 38.0));
+                seam = hb_seg_dist(q, vec2(86.0, 80.0), vec2(111.0, 80.0));
+                if (q.x < 23.0 && q.y < 45.0)
+                    coat_c = vec3(0.011);
+            }
+            bake_armor(false, q, coat_c, raw_diff, seam, edge_d, fastener, insert_v, line_ink,
+                       age, macro_age, grit, breakup, pores_g, fiber_g,
+                       ao, rough, metal, alb_mod, slope_tb, h01);
+            if (ear)
+            {
+                vec2 center = vec2((q.x < 46.0) ? 39.0 : 53.0, 88.0);
+                vec2 r = q - center;
+                float sock = length(r);
+                float ring = hb_lobe(sock - 3.01, 0.38);
+                float csink = hb_lobe(sock - 2.29, 0.66);
+                metal = max(metal, 0.55 * ring);
+                alb_mod = clamp(alb_mod + 0.18 * ring, 0.35, 1.60);
+                slope_tb -= r * (0.042 * csink);
+            }
+            if (mic_zone)
+            {
+                rough = clamp(rough - 0.14, 0.24, 0.65);
+                metal = clamp(metal + 0.16, 0.0, 0.85);
+            }
+        }
+    }
+    // =========================================================================
+    // PROFILE 2: ARMORED MARINE ARMS (256x512)
+    // =========================================================================
+    else if (part_profile == HUMAN_PROF_MARINE_ARMS)
+    {
+        bool is_skin = (q.x < 133.0 && q.y > 280.0 && q.y < 369.0);
+        bool is_suit = (!is_skin && q.x < 126.0 && q.y < 283.0);
+        if (is_skin)
+        {
+            bake_skin(raw_diff, skin_cov, age, grit, pores_g, fiber_g, ao, rough, metal, alb_mod, slope_tb, h01);
+            sobel_w = 0.12;
+        }
+        else if (is_suit)
+        {
+            float seam = min(abs(q.y - 271.0), abs(q.y - 222.0));
+            bake_cloth(q, vec3(0.052, 0.066, 0.059), raw_diff, 0.42, seam, 1.0, true,
+                       age, macro_age, grit, breakup, fiber_g,
+                       ao, rough, metal, alb_mod, slope_tb, h01);
+        }
+        else if (q.y < 118.0 || q.y > 355.0)
+        {
+            float seam = 1.0e4, edge_d = 1.0e4, fastener = 1.0e4;
+            vec3 coat_c = vec3(0.026, 0.021, 0.018);
+            if (q.y < 118.0)
+            {
+                edge_d = min(min(abs(q.x - 140.0), abs(q.x - 232.0)), min(abs(q.y - 8.0), abs(q.y - 110.0)));
+                seam = hb_seg_dist(q, vec2(147.0, 106.0), vec2(222.0, 110.0));
+            }
+            else
+            {
+                fastener = min(length(q - vec2(145.0, 417.0)), length(q - vec2(179.0, 417.0))) - 4.0;
+                float pad = hb_box(q - vec2(162.0, 393.0), vec2(32.0, 34.0), 14.0);
+                seam = abs(pad);
+                edge_d = min(abs(q.y - 407.0), abs(q.y - 500.0));
+                coat_c *= 1.0 - 0.36 * hb_ramp(pad, 0.5);
+                coat_c *= vec3(0.82, 0.85, 0.90);
+            }
+            bake_armor(q.y < 118.0, q, coat_c, raw_diff, seam, edge_d, fastener, 0.0, 0.0,
+                       age, macro_age, grit, breakup, pores_g, fiber_g,
+                       ao, rough, metal, alb_mod, slope_tb, h01);
+            if (q.y > 398.0 && q.x < 62.0)
+            {
+                float lining = 1.0 - smoothstep(35.0, 45.0, q.x - (q.y - 405.0) * 0.086);
+                ao = clamp(ao * (1.0 - 0.65 * lining), 0.22, 1.0);
+                metal *= (1.0 - 0.70 * lining);
+                rough = clamp(rough + 0.18 * lining, 0.18, 0.92);
+            }
+        }
+        else
+        {
+            float ridges = sin(q.y * 1.05);
+            ao = clamp(0.92 - 0.08 * abs(ridges), 0.72, 1.0);
+            rough = clamp(0.64 + 0.072 * age, 0.52, 0.80);
+            metal = 0.0;
+            alb_mod = clamp(0.90 * (1.0 + 0.14 * grit + 0.10 * ridges), 0.55, 1.25);
+            slope_tb = fiber_g.yz * 0.042 + vec2(0.0, 0.055 * ridges);
+            h01 = clamp(0.5 + 0.12 * ridges, 0.0, 1.0);
+        }
+    }
+    // =========================================================================
+    // PROFILE 3: ARMORED MARINE LEGS (512x256)
+    // =========================================================================
+    else if (part_profile == HUMAN_PROF_MARINE_LEGS)
+    {
+        bool is_sole = (q.x > 484.0 && q.y > 192.0);
+        bool is_boot = is_sole || (q.x > 284.0 && q.y > 222.0);
+        if (is_boot)
+        {
+            bake_boot(q, is_sole, raw_diff, age, grit, breakup, fiber_g, ao, rough, metal, alb_mod, slope_tb, h01);
+        }
+        else if (q.x < 201.0)
+        {
+            float panel = hb_box(q - vec2(67.0, 96.0), vec2(53.0, 36.0), 8.0);
+            bool is_metal = (panel < 0.0) || (q.x > 20.0 && q.x < 62.0 && q.y > 127.0 && q.y < 178.0);
+            if (is_metal)
+            {
+                float fastener = min(length(q - vec2(24.0, 88.0)), length(q - vec2(110.0, 85.0))) - 3.0;
+                float seam = min(abs(panel), min(abs(q.x - 48.0), abs(q.x - 93.0)));
+                bake_armor(panel < 0.0, q, vec3(0.026, 0.023, 0.021), raw_diff, seam, abs(panel), fastener, 0.0, 0.0,
+                           age, macro_age, grit, breakup, pores_g, fiber_g,
+                           ao, rough, metal, alb_mod, slope_tb, h01);
+            }
+            else
+            {
+                float pocket = hb_box(q - vec2(78.0, 28.0), vec2(21.0, 21.0), 4.0);
+                float seam = min(abs(panel), abs(pocket));
+                bake_cloth(q, vec3(0.078, 0.096, 0.088), raw_diff, 0.42, seam, 1.0, true,
+                           age, macro_age, grit, breakup, fiber_g,
+                           ao, rough, metal, alb_mod, slope_tb, h01);
+            }
+        }
+        else
+        {
+            bool is_metal = (q.y > 32.0 || q.x > 402.0);
+            if (is_metal)
+            {
+                float seam = 1.0e4, edge_d = 1.0e4, fastener = 1.0e4, insert_v = 0.0;
+                vec2 extra_slope = vec2(0.0);
+                if (q.x < 401.0)
+                {
+                    float guard = abs(q.x - 275.0);
+                    float z_rib = mod(q.y - 104.0, 17.0) - 8.5;
+                    float foot = hb_ramp(guard - 16.5, 0.6) * step(105.0, q.y) * step(q.y, 190.0);
+                    insert_v = foot * hb_ramp(abs(z_rib) - 2.33, 0.45);
+                    seam = min(abs(guard - 41.0), abs(guard - 17.0));
+                    edge_d = min(abs(guard - 35.0), abs(q.y - 207.0));
+                    fastener = length(vec2(abs(guard - 35.0), q.y - 95.0)) - 3.0;
+                    extra_slope = vec2(0.0, 0.16 * (z_rib / 8.5) * foot);
+                }
+                else
+                {
+                    seam = abs(hb_box(q - vec2(454.0, 84.0), vec2(26.0, 53.0), 6.0));
+                    fastener = length(vec2(abs(q.x - 452.0) - 14.0, q.y - 37.0)) - 3.2;
+                    edge_d = abs(q.x - 434.0);
+                }
+                bake_armor(false, q, vec3(0.025, 0.022, 0.020), raw_diff, seam, edge_d, fastener, insert_v, 0.0,
+                           age, macro_age, grit, breakup, pores_g, fiber_g,
+                           ao, rough, metal, alb_mod, slope_tb, h01);
+                slope_tb += extra_slope;
+            }
+            else
+            {
+                bake_cloth(q, vec3(0.072, 0.088, 0.080), raw_diff, 0.42, 1.0e4, 1.0, true,
+                           age, macro_age, grit, breakup, fiber_g,
+                           ao, rough, metal, alb_mod, slope_tb, h01);
+            }
+        }
+    }
+    // =========================================================================
+    // PROFILE 4: ARMORED MARINE TORSO (512x256)
+    // =========================================================================
+    else if (part_profile == HUMAN_PROF_MARINE_TORSO)
+    {
+        float abs_d = abs(q.x - 67.0);
+        float breast = max(max(84.0 - q.y, q.y - 158.0 - 0.53 * max(0.0, abs_d - 32.0)),
+                           abs_d - 42.0 - 0.32 * max(0.0, q.y - 113.0));
+        if ((q.x > 122.0 && q.x < 213.0 && q.y < 172.0) || (q.x < 123.0 && q.y < 80.0))
+        {
+            float seam = (q.x < 123.0)
+                ? abs(length(q - vec2(67.0, 41.0)) - 37.0)
+                : abs(length((q - vec2(177.0, 120.0)) * vec2(1.0, 1.25)) - 37.0);
+            vec3 drab_c = (q.x < 123.0) ? vec3(0.038, 0.047, 0.042) : vec3(0.062, 0.078, 0.070);
+            bake_cloth(q, drab_c, raw_diff, 0.40, seam, 1.0, true,
+                       age, macro_age, grit, breakup, fiber_g,
+                       ao, rough, metal, alb_mod, slope_tb, h01);
+        }
+        else if (q.x < 147.0)
+        {
+            bool is_metal = (breast < 0.0) || (abs_d < 21.0 + 0.12 * (q.y - 201.0) && q.y > 202.0);
+            if (is_metal)
+            {
+                float seam = (q.y > 202.0) ? abs(q.y - 242.0) : abs(breast);
+                bake_armor(false, q, vec3(0.032, 0.025, 0.019), raw_diff, seam, abs(breast + 5.0), 1.0e4, 0.0, 0.0,
+                           age, macro_age, grit, breakup, pores_g, fiber_g,
+                           ao, rough, metal, alb_mod, slope_tb, h01);
+            }
+            else
+            {
+                float arc = length(vec2(abs_d, (q.y - 202.0) * 1.71));
+                float rib = smoothstep(29.0, 37.0, arc) * (1.0 - smoothstep(50.0, 54.0, arc));
+                float run = cos((q.x - 67.0) * 0.68);
+                float seal = hb_lobe(arc - 54.0, 1.6);
+                ao = clamp(1.0 - 0.65 * seal, 0.28, 1.0);
+                rough = clamp(0.64 + 0.078 * run + 0.06 * age, 0.48, 0.86);
+                metal = 0.0;
+                alb_mod = clamp(0.84 * (0.88 + 0.18 * run * rib + 0.10 * grit), 0.45, 1.22);
+                slope_tb = fiber_g.yz * 0.038 + vec2(0.16 * sin((q.x - 67.0) * 0.68) * rib, 0.0);
+                h01 = clamp(0.5 + 0.18 * run * rib - 0.30 * seal, 0.0, 1.0);
+            }
+        }
+        else if (q.x > 216.0)
+        {
+            float panel = hb_box(q - vec2(277.0, 121.0), vec2(44.0, 50.0), 5.0);
+            float seam = min(abs(panel), min(abs(q.y - 127.0), abs(q.y - 146.0)));
+            float fastener = length(vec2(abs(q.x - 277.0) - 34.0, q.y - 118.0)) - 2.3;
+            float insert_v = (q.y < 75.0 && q.y > 15.0)
+                ? hb_ramp(abs(mod(q.y, 13.0) - 6.5) - 3.7, 0.4) * hb_ramp(abs(q.x - 277.0) - 25.0, 0.5)
+                : 0.0;
+            float bar = hb_lobe(q.y - 69.5, 0.95) * hb_ramp(abs(q.x - 277.0) - 43.0, 0.6);
+            bake_armor(false, q, vec3(0.030, 0.024, 0.019), raw_diff, seam, abs(panel + 4.0), fastener, insert_v, bar,
+                       age, macro_age, grit, breakup, pores_g, fiber_g,
+                       ao, rough, metal, alb_mod, slope_tb, h01);
+            float rail = hb_box(q - vec2(274.0, 49.0), vec2(26.0, 4.0), 2.7);
+            float lock_b = hb_box(q - vec2(308.0, 86.0), vec2(9.0, 7.0), 1.0);
+            float split = hb_ramp(min(rail, lock_b), 0.35);
+            ao = clamp(ao * (1.0 - 0.68 * split), 0.18, 1.0);
+            metal *= (1.0 - 0.70 * split);
+        }
+        else
+        {
+            float x_off = q.x - 163.0;
+            float line = q.y - 164.0 + 0.0097 * x_off * x_off;
+            float rim = hb_lobe(line + 1.5, 1.4);
+            ao = clamp(1.0 - 0.52 * rim, 0.36, 1.0);
+            rough = clamp(0.74 + 0.05 * grit, 0.62, 0.88);
+            metal = 0.0;
+            alb_mod = clamp(0.92 * (1.0 + 0.16 * age + 0.12 * grit), 0.55, 1.25);
+            slope_tb = fiber_g.yz * 0.055 + vec2(0.0, 0.16 * rim);
+            h01 = clamp(0.5 + 0.18 * rim, 0.0, 1.0);
+        }
+    }
+    // =========================================================================
+    // PROFILE 5: FIELD MARINE BODY (512x256)
+    // =========================================================================
+    else if (part_profile == HUMAN_PROF_FIELD_BODY)
+    {
+        bool is_skin = (q.x < 184.0 && q.y < 92.0);
+        bool is_sole = (q.x >= 484.0 && q.y >= 192.0);
+        bool is_boot = is_sole || (q.x >= 285.0 && q.y >= 224.0) || (q.x >= 390.0 && q.y >= 193.0);
+
+        if (is_skin)
+        {
+            bake_skin(raw_diff, skin_cov, age, grit, pores_g, fiber_g, ao, rough, metal, alb_mod, slope_tb, h01);
+            sobel_w = 0.12;
+        }
+        else if (is_boot)
+        {
+            bake_boot(q, is_sole, raw_diff, age, grit, breakup, fiber_g, ao, rough, metal, alb_mod, slope_tb, h01);
+        }
+        else if (q.x >= 184.0 && q.x < 259.0 && q.y < 92.0)
+        {
+            float roll = 1.0 - smoothstep(201.0, 203.0, q.x);
+            float welt = hb_lobe(q.x - 202.0, 0.75);
+            ao = clamp(1.0 - 0.50 * welt, 0.42, 1.0);
+            rough = clamp(0.815 + 0.048 * roll + 0.04 * grit, 0.70, 0.94);
+            metal = 0.0;
+            alb_mod = clamp(1.0 + 0.12 * age + 0.08 * grit, 0.70, 1.25);
+            slope_tb = fiber_g.yz * 0.055 + vec2(0.13 * welt, 0.0);
+            h01 = clamp(0.5 - 0.22 * welt + 0.12 * roll, 0.0, 1.0);
+        }
+        else if (q.x < 100.0 && q.y >= 92.0)
+        {
+            vec2 a = vec2(abs(q.x - 49.0), q.y);
+            float top_p = hb_seg_dist(a, vec2(32.0, 117.0), vec2(23.0, 136.0)) - 10.6;
+            float mid_p = hb_seg_dist(a, vec2(33.0, 150.0), vec2(22.0, 156.0)) - 6.65;
+            float low_p = hb_seg_dist(a, vec2(32.0, 177.0), vec2(22.0, 176.0)) - 6.96;
+            float pod = min(top_p, min(mid_p, low_p));
+            float pocket = hb_box(a - vec2(27.0, 205.0), vec2(14.0, 22.0), 5.0);
+            float flap = hb_box(a - vec2(27.0, 195.0), vec2(14.0, 10.0), 4.0);
+            float bib = hb_box(vec2(a.x, a.y - 161.0), vec2(13.4, 60.0), 6.0);
+            float contour = min(abs(bib), min(abs(flap), abs(pocket)));
+            float shell = hb_ramp(pod, 0.45);
+            float trench = hb_lobe(pod - 0.31, 0.65);
+            float lip = hb_lobe(pod + 1.64, 0.80);
+            float brass = hb_ramp(length(a - vec2(32.0, 117.0)) - 1.96, 0.35);
+
+            ao = clamp(1.0 - 0.62 * trench - 0.52 * hb_lobe(contour, 0.80), 0.25, 1.0);
+            rough = clamp(mix(0.79 + 0.05 * grit, 0.56 + 0.05 * grit, shell) - 0.18 * brass, 0.28, 0.90);
+            metal = clamp(0.62 * brass, 0.0, 0.85);
+            alb_mod = clamp(mix(1.0, 0.88, shell) + 0.14 * lip + 0.25 * brass, 0.45, 1.40);
+            slope_tb = fiber_g.yz * 0.055 + vec2(0.11 * hb_lobe(bib, 1.04) * sign(q.x - 49.0),
+                                                 0.22 * hb_lobe(flap, 1.08) * sign(a.y - 195.0) + 0.15 * lip);
+            h01 = clamp(0.5 + 0.22 * shell - 0.30 * trench + 0.14 * lip, 0.0, 1.0);
+        }
+        else if (q.x > 169.0 && q.x < 261.0 && q.y >= 92.0)
+        {
+            vec2 v = q - vec2(214.0, 153.0);
+            float frame = hb_box(v, vec2(39.0, 42.0), 4.75);
+            float lid = hb_box(v - vec2(0.0, -25.0), vec2(36.0, 9.0), 1.7);
+            float port = hb_box(v - vec2(13.0, 9.0), vec2(9.2, 17.0), 1.6);
+            float bx = hb_box(v - vec2(-14.0, 20.0), vec2(10.0, 7.0), 0.9);
+            float flatch = hb_box(v - vec2(-14.0, -4.0), vec2(8.0, 3.2), 0.84);
+            float cavity = min(port, min(bx, flatch));
+            float slot = hb_ramp(cavity, 0.35);
+            float belt = hb_box(q - vec2(215.0, 219.0), vec2(34.0, 14.0), 3.0);
+            float buckles = hb_lobe(abs(v.x) - 28.0, 2.0) * hb_ramp(abs(v.y + 30.0) - 6.0, 0.5);
+            float line = min(min(abs(frame), abs(lid)), abs(belt));
+            float alloy = hb_ramp(frame, 0.45);
+
+            ao = clamp(1.0 - 0.62 * hb_lobe(line, 1.03) - 0.45 * slot, 0.22, 1.0);
+            rough = clamp(0.75 - 0.26 * alloy + 0.068 * age, 0.38, 0.88);
+            metal = clamp(0.24 * alloy + 0.48 * buckles, 0.0, 0.78);
+            alb_mod = clamp(0.95 * (1.0 + 0.14 * age + 0.10 * grit) + 0.18 * hb_lobe(cavity - 0.87, 0.44), 0.45, 1.40);
+            slope_tb = fiber_g.yz * 0.045 + vec2(0.14 * hb_lobe(cavity, 0.78), 0.18 * hb_lobe(line - 1.0, 1.15));
+            h01 = clamp(0.5 - 0.28 * slot + 0.16 * alloy, 0.0, 1.0);
+        }
+        else
+        {
+            float seam = 1.0e4;
+            if (q.x < 170.0 && q.y >= 92.0)
+                seam = abs(hb_box(q - vec2(133.0, 157.0), vec2(35.0, 34.0), 11.0));
+            else if (q.x >= 259.0 && q.x < 436.0)
+                seam = abs(hb_box(q - vec2(327.0, 28.0), vec2(21.0, 21.0), 4.0));
+            bake_cloth(q, vec3(0.088, 0.102, 0.088), raw_diff, 0.45, seam, 1.0, true,
+                       age, macro_age, grit, breakup, fiber_g,
+                       ao, rough, metal, alb_mod, slope_tb, h01);
+        }
+    }
+    // =========================================================================
+    // PROFILE 6: FIELD MARINE BOONIE / PATROL HAT (256x256)
+    // =========================================================================
+    else if (part_profile == HUMAN_PROF_FIELD_HAT)
+    {
+        float underside = step(222.0, q.y);
+        float brim = smoothstep(225.0, 231.0, q.x);
+        float tape = hb_ramp(abs(q.x - 210.0) - 5.67, 0.45) * (1.0 - underside);
+        float piping = hb_lobe(abs(q.x - 210.0) - 6.0, 0.65) * (1.0 - underside);
+        float row = hb_lobe(mod(q.x, 4.0) - 2.0, 0.62) * brim;
+        float stitch = row * smoothstep(-0.15, 0.20, sin(q.y * 3.84));
+        float eye_d = length(vec2(q.x - 204.0, abs(q.y - 120.0) - 4.0));
+        float hole = hb_ramp(eye_d - 1.17, 0.30);
+        float brass = hb_lobe(eye_d - 1.89, 0.48);
+
+        ao = clamp(1.0 - 0.38 * piping - 0.48 * underside - 0.24 * row - 0.80 * hole, 0.18, 1.0);
+        rough = clamp(0.845 + 0.042 * grit - 0.12 * tape - 0.28 * brass, 0.38, 0.94);
+        metal = clamp(0.65 * brass, 0.0, 0.85);
+        alb_mod = clamp(1.0 + 0.12 * grit + 0.10 * age + 0.16 * stitch + 0.18 * brass, 0.50, 1.38);
+        slope_tb = fiber_g.yz * 0.055 + vec2(0.12 * piping + 0.065 * row, 0.10 * brass);
+        h01 = clamp(0.5 - 0.35 * hole + 0.14 * piping + 0.12 * brass, 0.0, 1.0);
+    }
+    // =========================================================================
+    // PROFILE 7: CREWMAN BODY (512x256, Crew-R4)
+    // =========================================================================
+    else if (part_profile == HUMAN_PROF_CREW_BODY)
+    {
+        bool is_palm = (q.x < 69.0 && q.y < 91.0);
+        bool is_sole = (q.x >= 484.0 && q.y >= 192.0);
+        bool is_boot = is_sole || (q.x >= 285.0 && q.y >= 222.0) || (q.x >= 390.0 && q.y >= 192.0);
+        bool is_sleeve = (q.x > 436.0 && q.y < 184.0);
+        bool is_leg = (q.x >= 260.0 && q.x < 436.0 && q.y < 222.0);
+        bool is_front = (q.x < 96.0 && q.y >= 90.0);
+        bool is_back = (q.x >= 168.0 && q.x < 261.0 && q.y >= 90.0);
+
+        if (is_palm)
+        {
+            bake_skin(raw_diff, skin_cov, age, grit, pores_g, fiber_g, ao, rough, metal, alb_mod, slope_tb, h01);
+            sobel_w = 0.12;
+        }
+        else if (is_boot)
+        {
+            bake_boot(q, is_sole, raw_diff, age, grit, breakup, fiber_g, ao, rough, metal, alb_mod, slope_tb, h01);
+        }
+        else
+        {
+            float border = 1.0e4;
+            bake_cloth(q, vec3(0.118, 0.114, 0.136), raw_diff, 0.72, 1.0e4, 0.78, false,
+                       age, macro_age, grit, breakup, fiber_g,
+                       ao, rough, metal, alb_mod, slope_tb, h01);
+            rough = clamp(rough - 0.08, 0.58, 0.88);
+
+            if (is_sleeve || is_leg)
+            {
+                float strip = abs(q.x - (is_sleeve ? 489.0 : 327.0)) - (is_sleeve ? 4.3 : 4.9);
+                border = abs(strip);
+                if (strip < 0.0)
+                {
+                    rough = 0.71;
+                    alb_mod = clamp(alb_mod * 0.58, 0.35, 1.10);
+                }
+                if (is_sleeve)
+                {
+                    float cap = hb_box(q - vec2(489.0, 10.0), vec2(16.0, 22.0), 14.0);
+                    float cuff = 163.0 - q.y;
+                    border = min(border, min(abs(cap), abs(cuff)));
+                    if (cap < 0.0 || cuff < 0.0)
+                    {
+                        rough = clamp(0.54 + 0.06 * age, 0.42, 0.72);
+                        alb_mod = clamp(alb_mod * 0.88, 0.45, 1.25);
+                    }
+                }
+            }
+            else if (is_front || is_back)
+            {
+                float w = abs(q.x - (is_front ? 48.0 : 213.0));
+                float band = is_front ? (w - 18.0 - 0.004 * pow(max(0.0, q.y - 160.0), 2.0)) : (w - 15.5);
+                float yoke = is_front ? (q.y - 162.0 + 0.005 * w * w) : (q.y - 160.0 + 0.68 * max(0.0, w - 15.5));
+                border = min(abs(yoke), abs(band));
+
+                if (yoke < 0.0)
+                {
+                    rough = clamp(0.56 + 0.06 * age, 0.44, 0.74);
+                    if (is_front && q.y < 128.0 && w < 18.0)
+                    {
+                        alb_mod = clamp(alb_mod * 0.52, 0.32, 1.0);
+                        border = abs(w - 17.0);
+                    }
+                    if (is_front && q.y > 136.0 && q.y < 152.0 && q.x > 54.0 && q.x < 82.0)
+                    {
+                        vec2 tab = q - vec2(68.0, 144.0);
+                        float d_tab = hb_box(tab, vec2(11.3, 2.38), 0.65);
+                        float mark = hb_ramp(d_tab, 0.30);
+                        float letter = hb_ramp(abs(mod(tab.x, 1.36) - 0.68) - 0.31, 0.18) * hb_ramp(abs(tab.y) - 0.97, 0.22);
+                        alb_mod = mix(alb_mod, clamp(1.18 * (1.0 - 0.65 * letter), 0.35, 1.45), mark);
+                        border = min(border, abs(d_tab));
+                    }
+                }
+                else if (band < 0.0)
+                {
+                    float rib = cos((mod(q.y, 6.0) - 3.0) * 1.047);
+                    rough = clamp(0.72 + 0.06 * grit, 0.60, 0.86);
+                    alb_mod = clamp(0.70 * (1.0 + 0.14 * grit + 0.22 * rib), 0.35, 1.15);
+                    if (is_front)
+                    {
+                        float teeth = hb_ramp(abs(w - 1.4) - 0.65, 0.25) *
+                                      hb_ramp(abs(mod(q.y + step(48.0, q.x), 2.17) - 1.09) - 0.60, 0.22);
+                        ao = clamp(ao * (1.0 - 0.55 * hb_ramp(w - 1.6, 0.35)), 0.30, 1.0);
+                        metal = max(metal, 0.58 * teeth);
+                        alb_mod = clamp(alb_mod + 0.25 * teeth, 0.35, 1.45);
+                    }
+                    slope_tb.y += 0.18 * sin((mod(q.y, 6.0) - 3.0) * 1.047);
+                }
+                if (is_back)
+                {
+                    float keeper = hb_lobe(hb_box(q - vec2(213.0, 161.0), vec2(16.0, 5.0), 1.4), 0.87);
+                    metal = max(metal, 0.52 * keeper);
+                    alb_mod = clamp(alb_mod + 0.20 * keeper, 0.35, 1.45);
+                }
+            }
+            else
+            {
+                float s_strip = abs(q.x - 134.0) - 7.0;
+                border = abs(s_strip);
+                if (s_strip < 0.0)
+                {
+                    rough = 0.72;
+                    alb_mod = clamp(0.72 * (1.0 + 0.14 * grit + 0.18 * cos(q.y * 1.4)), 0.38, 1.15);
+                }
+            }
+
+            float piping = hb_lobe(border - 1.2, 0.55);
+            float stitch = hb_lobe(border - 2.33, 0.28) * smoothstep(-0.3, 0.45, sin(q.y * 3.4 + q.x * 2.6));
+            ao = clamp(ao * (1.0 - 0.65 * hb_lobe(border, 0.60)), 0.24, 1.0);
+            alb_mod = clamp(alb_mod * (1.0 + 0.12 * piping) + 0.16 * stitch, 0.35, 1.45);
+            slope_tb.x += 0.12 * piping - 0.12 * hb_lobe(border, 0.58);
+            h01 = clamp(h01 + 0.12 * piping - 0.22 * hb_lobe(border, 0.60), 0.0, 1.0);
+        }
+    }
+    // =========================================================================
+    // PROFILE 8: PILOT BODY (512x512, Pilot-R4 exact verified UV island masks)
+    // =========================================================================
+    else if (part_profile == HUMAN_PROF_PILOT_BODY)
+    {
+        bool is_collar_rib = ((q.x >= 108.0 && q.x < 154.0 && q.y >= 356.0 && q.y < 415.0)
+                           || (q.x >= 214.0 && q.x < 316.0 && q.y >= 186.0 && q.y < 249.0)
+                           || (q.x >= 223.0 && q.x < 254.0 && q.y >= 248.0 && q.y < 274.0));
+        bool is_face = (q.x > 240.0 && q.y < 222.0 && !is_collar_rib);
+        bool is_sole = (q.x >= 481.0 && q.y >= 448.0);
+        bool is_boot = is_sole || (q.x >= 290.0 && q.y >= 479.0) || (q.x >= 435.0 && q.y >= 448.0);
+        bool is_visor = (q.x >= 455.0 && q.y >= 260.0 && q.y < 445.0);
+        bool is_gasket = (q.x >= 438.0 && q.x < 455.0 && q.y >= 390.0 && q.y < 445.0);
+        bool is_helm_hw = ((q.x >= 8.0 && q.x < 40.0 && q.y >= 4.0 && q.y < 46.0)
+                        || (q.x >= 192.0 && q.x < 235.0 && q.y >= 28.0 && q.y < 114.0)
+                        || (q.x >= 171.0 && q.x < 235.0 && q.y >= 45.0 && q.y < 112.0));
+        bool is_helmet = (q.x < 192.0 && q.y < 182.0 && !is_helm_hw);
+        bool is_shirt = (q.x < 140.0 && q.y >= 182.0 && q.y < 324.0);
+        bool is_gloves = (q.x >= 148.0 && q.x < 220.0 && q.y >= 228.0 && q.y < 320.0);
+        bool is_clasp = (q.x >= 160.0 && q.x < 254.0 && q.y >= 328.0 && q.y < 345.0);
+        bool is_trousers = ((q.x >= 260.0 && q.x < 435.0 && q.y >= 256.0 && q.y < 479.0)
+                         || (q.x >= 250.0 && q.x < 260.0 && q.y >= 256.0 && q.y < 328.0));
+
+        if (is_face)
+        {
+            bake_skin(raw_diff, skin_cov, age, grit, pores_g, fiber_g, ao, rough, metal, alb_mod, slope_tb, h01);
+            sobel_w = 0.12;
+        }
+        else if (is_visor)
+        {
+            float r_piv = length(q - vec2(469.0, 326.0));
+            float collar = hb_lobe(r_piv - 8.0, 1.15);
+            float stud = hb_ramp(r_piv - 5.9, 0.45);
+            float scuff = hb_vnoise(vec2(q.x * 0.11, q.y * 2.1));
+            float warm_amber = clamp((base_srgb.r - base_srgb.b) * 1.8, 0.0, 1.0);
+            ao = clamp(1.0 - 0.18 * stud, 0.72, 1.0);
+            rough = clamp(mix(0.115 + 0.025 * abs(scuff), 0.44 + 0.05 * grit, stud), 0.08, 0.65);
+            metal = mix(mix(0.28, 0.56, warm_amber), 0.42, stud);
+            metal = clamp(metal + 0.24 * collar, 0.0, 0.85);
+            alb_mod = clamp(mix(0.72, 0.96, stud) + 0.22 * collar, 0.40, 1.35);
+            slope_tb = fiber_g.yz * 0.012 + normalize(q - vec2(469.0, 326.0) + vec2(1.0e-4)) * (0.08 * collar);
+            h01 = clamp(0.5 + 0.16 * stud + 0.12 * collar, 0.0, 1.0);
+            sobel_w = 0.08;
+        }
+        else if (is_gasket)
+        {
+            ao = 0.92;
+            rough = clamp(0.52 + 0.048 * age, 0.42, 0.66);
+            metal = 0.0;
+            alb_mod = clamp(0.78 * (0.98 + 0.08 * age), 0.45, 1.10);
+            slope_tb = pores_g.yz * 0.014 + fiber_g.yz * 0.015;
+            h01 = 0.48;
+        }
+        else if (is_helmet)
+        {
+            float edge = min(abs(q.y - 156.0), hb_seg_dist(q, vec2(120.0, 6.0), vec2(132.0, 76.0)));
+            float inner = min(hb_seg_dist(q, vec2(125.0, 58.0), vec2(136.0, 65.0)),
+                              hb_seg_dist(q, vec2(136.0, 65.0), vec2(145.0, 81.0)));
+            float joint = max(hb_lobe(edge, 1.27), hb_lobe(inner, 2.4));
+            float chip = smoothstep(0.24, 0.72, breakup + 0.58 * grit) * hb_lobe(edge - 1.42, 1.36);
+            float stud = hb_lobe(length(vec2(q.x - 31.0, abs(q.y - 130.0) - 5.0)), 2.15);
+
+            ao = clamp(1.0 - 0.54 * joint - 0.68 * stud, 0.22, 1.0);
+            rough = clamp(0.495 + 0.060 * age - 0.16 * chip, 0.24, 0.78);
+            metal = clamp(0.72 * chip, 0.0, 0.85);
+            alb_mod = clamp(0.94 * (0.96 + 0.16 * age) + 0.20 * chip, 0.45, 1.40);
+            slope_tb = pores_g.yz * 0.024 + fiber_g.yz * 0.024 + vec2(0.0, 0.14 * hb_lobe(q.y - 155.0, 0.85));
+            h01 = clamp(0.5 - 0.28 * joint - 0.24 * stud, 0.0, 1.0);
+        }
+        else if (is_helm_hw || is_clasp)
+        {
+            float inset = is_clasp ? (0.65 * step(0.0, sin(q.x * 2.3)) * smoothstep(229.0, 240.0, q.x)) : 0.0;
+            ao = clamp(1.0 - 0.72 * inset, 0.24, 1.0);
+            rough = clamp(0.42 + 0.08 * age + 0.20 * inset, 0.28, 0.78);
+            metal = clamp(0.42 * (1.0 - inset), 0.0, 0.65);
+            alb_mod = clamp(0.88 * (1.0 + 0.14 * age), 0.45, 1.20);
+            slope_tb = pores_g.yz * 0.022;
+            h01 = clamp(0.5 - 0.25 * inset, 0.0, 1.0);
+        }
+        else if (is_shirt)
+        {
+            vec2 st = q * vec2(2.18, 2.35) + 0.12 * breakup;
+            vec2 yarn = cos(6.28318 * st);
+            vec2 tang = sin(6.28318 * st);
+            float above = step(2.0, mod(floor(st.x) - floor(st.y), 4.0));
+            float twill = mix(yarn.y, yarn.x, above);
+            float rib = cos(q.x * 4.16);
+            float cuff = smoothstep(292.35, 292.95, q.y);
+            float line = q.x - 68.0 + 1.6 * sin(q.y * 0.045);
+            float turn = q.y - 292.55;
+            float seam = max(max(hb_lobe(line, 0.57), hb_lobe(turn, 0.64)), hb_lobe(q.y - 201.0, 0.60));
+            float stitch = (hb_lobe(turn + 1.68, 0.34) + hb_lobe(turn + 3.41, 0.34) + hb_lobe(q.y - 202.7, 0.38))
+                         * smoothstep(-0.28, 0.21, cos(q.x * 4.32));
+            stitch += hb_lobe(line - 1.41, 0.38) * smoothstep(-0.30, 0.30, cos(q.y * 4.13));
+
+            ao = clamp(1.0 - 0.50 * seam, 0.36, 1.0);
+            rough = clamp(0.785 + 0.045 * age - 0.05 * cuff, 0.65, 0.90);
+            metal = 0.0;
+            alb_mod = clamp(mix(1.0 + 0.12 * (above - 0.5) - 0.08 * twill, 0.74 * (1.0 - 0.16 * rib), cuff)
+                            + 0.18 * stitch, 0.40, 1.38);
+            vec2 yarn_s = mix(vec2(above * tang.x, (1.0 - above) * tang.y), vec2(sin(q.x * 4.16), 0.0), cuff);
+            slope_tb = pores_g.yz * 0.028 + fiber_g.yz * 0.028 + 0.16 * yarn_s +
+                       vec2(0.15 * sign(line) * hb_lobe(line, 0.93), 0.15 * sign(turn) * hb_lobe(turn, 0.96));
+            h01 = clamp(0.5 - 0.26 * seam + 0.08 * twill, 0.0, 1.0);
+        }
+        else if (is_collar_rib)
+        {
+            float flute = sin(q.x * 1.74);
+            ao = clamp(0.90 - 0.10 * abs(flute), 0.70, 1.0);
+            rough = 0.74;
+            metal = 0.0;
+            alb_mod = clamp(0.84 * (0.90 + 0.18 * flute + 0.12 * grit), 0.45, 1.18);
+            slope_tb = vec2(0.12 * flute, 0.0) + fiber_g.yz * 0.042;
+            h01 = clamp(0.5 + 0.14 * flute, 0.0, 1.0);
+        }
+        else if (is_gloves)
+        {
+            float crease = hb_lobe(q.y - 275.0, 8.0);
+            float welt = hb_lobe(q.y - 260.0, 0.90);
+            ao = clamp(1.0 - 0.20 * crease, 0.68, 1.0);
+            rough = clamp(0.50 + 0.072 * grit, 0.38, 0.68);
+            metal = 0.0;
+            alb_mod = clamp(0.92 * (0.98 + 0.18 * age + 0.24 * welt), 0.50, 1.32);
+            slope_tb = pores_g.yz * 0.032 + fiber_g.yz * 0.028 + vec2(0.0, 0.09 * crease);
+            h01 = clamp(0.5 - 0.12 * crease + 0.14 * welt, 0.0, 1.0);
+        }
+        else if (is_trousers)
+        {
+            float seam = min(abs(q.x - 324.0), abs(q.y - 464.0));
+            bake_cloth(q, vec3(0.132, 0.138, 0.124), raw_diff, 0.42, seam, 1.05, false,
+                       age, macro_age, grit, breakup, fiber_g,
+                       ao, rough, metal, alb_mod, slope_tb, h01);
+            rough = clamp(rough - 0.04, 0.64, 0.88);
+        }
+        else if (is_boot)
+        {
+            bake_boot(q, is_sole, raw_diff, age, grit, breakup, fiber_g, ao, rough, metal, alb_mod, slope_tb, h01);
+        }
+        else
+        {
+            // Pilot-R4 oil-treated olive-brown leather flight vest
+            bool back = (q.x > 164.0);
+            float x_d = abs(q.x - (back ? 213.0 : 38.0));
+            float dart = back ? x_d : abs(x_d - (426.0 - q.y) * 0.72);
+            float belt = smoothstep(497.0, 500.0, q.y);
+            float facing = hb_lobe(q.x - 212.0, 3.2) * smoothstep(391.0, 412.0, q.y) * (1.0 - smoothstep(463.0, 490.0, q.y));
+            float hem = max(hb_lobe(q.y - 498.0, 1.16), hb_lobe(q.y - 505.0, 0.87));
+            float side = hb_lobe(q.x - 132.0, 0.97) * smoothstep(426.0, 444.0, q.y);
+            float seam_d = min(dart, x_d);
+            float crease = max(facing, max(hem, max(side, hb_lobe(seam_d, 0.95))));
+            float roll = hb_lobe(seam_d - 2.3, 1.0);
+            float stitch = hb_lobe(q.y - 495.0, 0.62) * smoothstep(-0.25, 0.32, sin(q.x * 3.4));
+
+            ao = clamp(1.0 - 0.56 * crease - 0.18 * belt, 0.28, 1.0);
+            rough = clamp(0.455 + 0.056 * age + 0.075 * crease - 0.04 * roll, 0.32, 0.72);
+            metal = 0.0;
+            alb_mod = clamp(0.96 * (0.98 + 0.12 * age + 0.06 * grit) + 0.18 * roll + 0.16 * stitch, 0.45, 1.40);
+            slope_tb = pores_g.yz * 0.032 + fiber_g.yz * 0.028 +
+                       vec2(0.11 * roll * sign(x_d - 1.0) + 0.07 * facing, 0.08 * hem);
+            h01 = clamp(0.5 - 0.24 * crease + 0.14 * roll, 0.0, 1.0);
+        }
+    }
+
+    // =========================================================================
+    // PROFILE 9: DEDICATED HUMAN FACE ATLAS (512x512; face/ears separated from hair/eyebrows/straps)
+    // =========================================================================
+    else if (part_profile == HUMAN_PROF_FACE)
+    {
+        bake_skin(raw_diff, skin_cov, age, grit, pores_g, fiber_g, ao, rough, metal, alb_mod, slope_tb, h01);
+        sobel_w = 0.12;
+    }
+
+    slope_tb += sobel_tb * sobel_w;
+    if (hum_hair(int(part_profile),uv,base_srgb))
+    {
+        float root;
+        slope_tb = hum_strand(uv,root)+.055*sobel_tb;
+        skin_cov=0.;
+        ao=.77+.14*root;
+        rough=.76+.062*root;
+        metal=0.;
+        alb_mod=1.;
+    }
+
+    // Pack continuous skin SSS coverage [0, 1] into out_normal.a (mip-filtered by lt2_surface_mip_toksvig.comp)
+    imageStore(out_normal, px, pack_dx_normal_height(slope_tb, 0.82, skin_cov));
+    imageStore(out_orm, px, vec4(clamp(ao, 0.08, 1.0),
+                                 clamp(rough, 0.06, 0.95),
+                                 clamp(metal, 0.0, 1.0),
+                                 pack_albedo_mod(alb_mod)));
+}

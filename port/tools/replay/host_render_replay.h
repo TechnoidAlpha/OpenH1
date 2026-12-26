@@ -175,6 +175,8 @@ struct host_render_replay_platform
 	void (*shutdown)(void);
 	/* (the render thread, as a frame ends) its measures since the last */
 	void (*frame_statistics)(struct host_render_replay_statistics *statistics);
+	/* (after replay finishes, before report) drain pending tagged GPU times */
+	void (*gpu_time_drain)(void);
 	/* (after a loop's report) the backend's own lines; NULL none */
 	void (*report)(void);
 	/* (the render thread) a colour target's pixels as an SDR display
@@ -232,6 +234,13 @@ struct host_render_replay_platform
 	Vulkan's ray-traced lighting, HALO_LT_SHADER_DIR); folder NULL: the
 	one it reads from already */
 	void (*shaders_reload)(const char *folder);
+	/* Fast reload keeping the currently held frame's scene, lights, and BLASes resident
+	(only rebuilding pipelines whose SPIR-V changed + refreshing settings). */
+	void (*shaders_reload_keep_scene)(const char *folder);
+	/* Hot-swap individual RT meshes in place on an already-loaded replay frame (NULL: unsupported). */
+	void (*rt_mesh_swap_begin)(void);
+	int (*rt_mesh_swap)(uint32_t id, const void *data, uint32_t size, int skinned);
+	void (*rt_mesh_swap_end)(void);
 	/* Debug (NULL: none): the backend's named view of the last frame it
 	played (the service's "rt_view": Vulkan's "lt2", lt2's light, and
 	"lt2_mask"); 1 on success. view_setting:

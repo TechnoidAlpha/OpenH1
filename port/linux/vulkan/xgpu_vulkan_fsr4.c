@@ -13,13 +13,13 @@ FidelityFX API (its headers: ffx-vk-linux's copy, the SDK 2.4.0's):
   to the DLLs' calling convention. HALO_VULKAN_NO_FSR4 as without them.
 - The version: the upscaler's versions are asked for (ffxQuery's
   GET_VERSIONS) and the newest FSR 4 (a name "4.") taken, as an override of
-  the version the context is made with: none, and FSR 3.1 (ours) upscales,
+  the version the context is made with: none, and FSR 4 is disabled,
   which is said once. The version the context got is logged.
 - Each window (split screen's four) has its own context, made for its
   colour's and destination's sizes and made again (the GPU idle first) when
   they change or the colour's range does (display.hdr's linear light, else
   an SDR picture, which FSR 4 is told is sRGB's curve).
-- The inputs are FSR 3.1's (xgpu_vulkan_fsr.h's frame): the colour, the
+- The inputs are xgpu_vulkan_fsr.h's frame: the colour, the
   depth (reversed), the motion (a fraction of the view: scaled by the
   render's size into its pixels), the jitter, the reset, the camera; the
   exposure 1, a frame 1/60 s; no reactive mask (FSR 4's network finds
@@ -28,9 +28,9 @@ FidelityFX API (its headers: ffx-vk-linux's copy, the SDK 2.4.0's):
   the inputs' top left corner is copied there first. The output is the
   context's own RGBA16F storage image, blitted into the destination's
   rectangle. The sharpening is the SDK's RCAS (display.temporal_aa_sharpness).
-- On the core's command buffer between wide barriers, as FSR 3.1's work.
+- On the core's command buffer between wide barriers.
 - Any failure (a context not made, a dispatch refused) and FSR 4 is let go
-  of for good, said once: FSR 3.1 upscales from the next frame.
+  of for good, said once: native linear blit fallback from the next frame.
 - Its picture checked once (fsr4_check_*): AMD's DLLs offer FSR 4 to a GPU
   by their own test of its family, and a context made and dispatches taken
   do not say that its picture comes out (issue #1838: an RX 6600 on AMD's
@@ -85,10 +85,12 @@ struct fsr4_context
 	int made;
 	/* the sizes and range it was made for */
 	uint32_t source_width, source_height, destination_width, destination_height;
+	/* the last dispatched render/upscale rectangle sizes (forces reset on live change) */
+	uint32_t last_render_width, last_render_height, last_upscale_width, last_upscale_height;
 	int hdr;
 	/* its output (RGBA16F, the destination's size, a storage image) and the
 	inputs copied to the top left corner (made as a window needs them) */
-	struct xgpu_vulkan_image *output, *color, *depth, *motion;
+	struct xgpu_vulkan_image *output, *color, *depth, *motion, *reactive;
 	/* the frames it upscaled (its picture's check from the third) */
 	uint32_t frames;
 };
@@ -115,10 +117,11 @@ static struct
 	PfnFfxConfigure configure;
 	PfnFfxQuery query;
 	PfnFfxDispatch dispatch;
+	int (*set_model)(const char *);
 	VkDeviceContext device;
 	uint64_t version;
 	char version_name[64];
-	int matrix_conversions, logged;
+	int matrix_conversions, has_dot, integrated, lite, logged;
 	PFN_vkCmdCopyImage copy_image;
 	PFN_vkCmdBlitImage blit_image;
 	PFN_vkCmdPipelineBarrier barrier;
@@ -229,7 +232,7 @@ static void fsr4_message(uint32_t type, const wchar_t *message)
 static void fsr4_give_up(const char *why)
 {
 	if (!fsr4.failed)
-		host_logf(HOST_LOG_WARN, "vulkan: display.temporal_aa \"fsr\": FSR 4 %s: FSR 3.1 upscales", why);
+		host_logf(HOST_LOG_WARN, "vulkan: display.temporal_aa \"fsr\": FSR 4 %s: disabled", why);
 	fsr4.failed = 1;
 	fsr4.ready = 0;
 }
@@ -287,6 +290,7 @@ static int fsr4_load(void)
 	fsr4.configure = (PfnFfxConfigure)dlsym(library, "ffxConfigure");
 	fsr4.query = (PfnFfxQuery)dlsym(library, "ffxQuery");
 	fsr4.dispatch = (PfnFfxDispatch)dlsym(library, "ffxDispatch");
+	fsr4.set_model = (int (*)(const char *))dlsym(library, "ffxvkFsr4Model");
 #else
 	return 0;
 #endif
@@ -342,13 +346,16 @@ static int fsr4_version_choose(void)
 }
 
 void xgpu_vulkan_fsr4_device(const struct xgpu_vulkan_fsr_device *device, VkPhysicalDevice physical,
-	int matrix_conversions)
+	int matrix_conversions, int has_dot, int integrated)
 {
 	memset(&fsr4.device, 0, sizeof(fsr4.device));
 	fsr4.device.vkDevice = device->device;
 	fsr4.device.vkPhysicalDevice = physical;
 	fsr4.device.vkDeviceProcAddr = device->get_device_proc_addr;
 	fsr4.matrix_conversions = matrix_conversions;
+	fsr4.has_dot = has_dot != 0;
+	fsr4.integrated = integrated != 0;
+	fsr4.lite = 0;
 	fsr4.copy_image = (PFN_vkCmdCopyImage)device->get_device_proc_addr(device->device, "vkCmdCopyImage");
 	fsr4.blit_image = (PFN_vkCmdBlitImage)device->get_device_proc_addr(device->device, "vkCmdBlitImage");
 	fsr4.barrier = (PFN_vkCmdPipelineBarrier)device->get_device_proc_addr(device->device, "vkCmdPipelineBarrier");
@@ -361,6 +368,9 @@ void xgpu_vulkan_fsr4_device(const struct xgpu_vulkan_fsr_device *device, VkPhys
 FSR 4, once) */
 static int fsr4_begin(void)
 {
+	const char *model_env;
+	int want_lite = 0;
+
 	if (fsr4.tried)
 		return fsr4.ready;
 	fsr4.tried = 1;
@@ -370,13 +380,36 @@ static int fsr4_begin(void)
 	/* (the folder found as the device was made: else not wanted) */
 	if (!fsr4.folder[0] || !fsr4_load())
 		return 0;
+	/* Query on the real GPU first so unsupported pre-RDNA 2 GPUs cleanly
+	disable FSR 4; AMD's SDK DLL natively accepts Steam Deck / Van Gogh (0x90),
+	Strix Point/Halo (0x96), RDNA 2 (0x8F) and RDNA 3/4. FSR4L-i8 uses DP4A
+	(shaderIntegerDotProduct + shaderFloat16) and zero cooperative matrix ops. */
 	if (!fsr4_version_choose())
 	{
 		fsr4_give_up("is not offered for this GPU");
 		return 0;
 	}
+	model_env = getenv("HALO_FSR4_MODEL");
+	if (!model_env || !model_env[0])
+		model_env = getenv("FFXVK_FSR4_MODEL");
+	if (model_env && !strcmp(model_env, "full"))
+		want_lite = 0;
+	else if (model_env && !strcmp(model_env, "lite"))
+		want_lite = fsr4.has_dot;
+	else
+		want_lite = fsr4.integrated && fsr4.has_dot;
+	if (fsr4.set_model)
+	{
+		if (fsr4.set_model(want_lite ? "lite" : NULL) == 0)
+			fsr4.lite = want_lite;
+	}
 	fsr4.ready = 1;
 	return 1;
+}
+
+int xgpu_vulkan_fsr4_available(void)
+{
+	return fsr4_begin();
 }
 
 /* ---------- the contexts */
@@ -407,6 +440,8 @@ static void fsr4_context_free(struct fsr4_context *context)
 		xgpu_vulkan_image_destroy(context->depth);
 	if (context->motion)
 		xgpu_vulkan_image_destroy(context->motion);
+	if (context->reactive)
+		xgpu_vulkan_image_destroy(context->reactive);
 	memset(context, 0, sizeof(*context));
 }
 
@@ -449,8 +484,10 @@ static int fsr4_context_make(struct fsr4_context *context, uint32_t source_width
 	upscale.maxUpscaleSize.width = destination_width;
 	upscale.maxUpscaleSize.height = destination_height;
 	upscale.fpMessage = fsr4_message;
-	context->output = fsr4_image(XGPU_VULKAN_FORMAT_RGBA16F, destination_width, destination_height, 1);
-	if (!context->output || fsr4.create(&context->context, &upscale.header, NULL) != FFX_API_RETURN_OK)
+	/* Lazy-allocate context->output in xgpu_vulkan_fsr4_upscale() only when a frame takes
+	 * the non-direct path (!direct_out); steady-state full-rect storage destinations write
+	 * directly into frame->destination and never touch context->output. */
+	if (fsr4.create(&context->context, &upscale.header, NULL) != FFX_API_RETURN_OK)
 	{
 		fsr4_context_free(context);
 		return 0;
@@ -466,9 +503,9 @@ static int fsr4_context_make(struct fsr4_context *context, uint32_t source_width
 	provider.header.type = FFX_API_QUERY_DESC_TYPE_GET_PROVIDER_VERSION;
 	if (!fsr4.logged && fsr4.query(&context->context, &provider.header) == FFX_API_RETURN_OK)
 	{
-		host_logf(HOST_LOG_INFO, "vulkan: display.temporal_aa \"fsr\": AMD FSR %s (AMD's DLLs in %s), %ux%u to %ux%u",
-			provider.versionName ? provider.versionName : fsr4.version_name, fsr4.folder, source_width, source_height,
-			destination_width, destination_height);
+		host_logf(HOST_LOG_INFO, "vulkan: display.temporal_aa \"fsr\": AMD FSR %s%s (AMD's DLLs in %s), %ux%u to %ux%u",
+			provider.versionName ? provider.versionName : fsr4.version_name, fsr4.lite ? " Lite" : "",
+			fsr4.folder, source_width, source_height, destination_width, destination_height);
 		fsr4.logged = 1;
 	}
 	return 1;
@@ -490,6 +527,8 @@ static uint32_t fsr4_format(VkFormat format)
 	case VK_FORMAT_B8G8R8A8_UNORM: return FFX_API_SURFACE_FORMAT_B8G8R8A8_UNORM;
 	case VK_FORMAT_A2B10G10R10_UNORM_PACK32: return FFX_API_SURFACE_FORMAT_R10G10B10A2_UNORM;
 	case VK_FORMAT_B10G11R11_UFLOAT_PACK32: return FFX_API_SURFACE_FORMAT_R11G11B10_FLOAT;
+	case VK_FORMAT_R8_UNORM: return FFX_API_SURFACE_FORMAT_R8_UNORM;
+	case VK_FORMAT_R16_SFLOAT: return FFX_API_SURFACE_FORMAT_R16_FLOAT;
 	case VK_FORMAT_D24_UNORM_S8_UINT: case VK_FORMAT_X8_D24_UNORM_PACK32: return FFX_API_SURFACE_FORMAT_R32_UINT;
 	case VK_FORMAT_D32_SFLOAT: case VK_FORMAT_D32_SFLOAT_S8_UINT: return FFX_API_SURFACE_FORMAT_R32_FLOAT;
 	default: return FFX_API_SURFACE_FORMAT_UNKNOWN;
@@ -577,7 +616,8 @@ FFX_API_SURFACE_FORMAT_UNKNOWN and viewed by AMD's backend as
 VK_FORMAT_UNDEFINED (the validation layers' VUID-VkImageViewCreateInfo-
 image-12397 and -None-02273), a view no driver need read (#1838) */
 static int fsr4_inputs(VkCommandBuffer commands, struct fsr4_context *context, const struct xgpu_vulkan_fsr_frame *frame,
-	struct xgpu_vulkan_image **color, struct xgpu_vulkan_image **depth, struct xgpu_vulkan_image **motion)
+	struct xgpu_vulkan_image *reactive_in, struct xgpu_vulkan_image **color, struct xgpu_vulkan_image **depth,
+	struct xgpu_vulkan_image **motion, struct xgpu_vulkan_image **reactive)
 {
 	const struct xgpu_vulkan_image_description *source = xgpu_vulkan_image_description(frame->color);
 	int corner = !frame->source[0] && !frame->source[1];
@@ -587,6 +627,7 @@ static int fsr4_inputs(VkCommandBuffer commands, struct fsr4_context *context, c
 	*color = frame->color;
 	*depth = frame->depth;
 	*motion = frame->motion;
+	*reactive = reactive_in;
 	if (corner && !convert)
 		return 1;
 	/* (a colour of another format than the copy's: made again) */
@@ -603,6 +644,18 @@ static int fsr4_inputs(VkCommandBuffer commands, struct fsr4_context *context, c
 	if (!corner && !context->motion)
 		context->motion = fsr4_image(xgpu_vulkan_image_description(frame->motion)->format, source->width,
 			source->height, 0);
+	if (!corner && reactive_in)
+	{
+		uint8_t r_fmt = xgpu_vulkan_image_description(reactive_in)->format;
+
+		if (context->reactive && xgpu_vulkan_image_description(context->reactive)->format != r_fmt)
+		{
+			xgpu_vulkan_image_destroy(context->reactive);
+			context->reactive = NULL;
+		}
+		if (!context->reactive)
+			context->reactive = fsr4_image(r_fmt, source->width, source->height, 0);
+	}
 	if (!context->color || (!corner && (!context->depth || !context->motion)))
 		return 0;
 	if (convert)
@@ -616,6 +669,13 @@ static int fsr4_inputs(VkCommandBuffer commands, struct fsr4_context *context, c
 		fsr4_copy_to_corner(commands, frame->motion, VK_IMAGE_ASPECT_COLOR_BIT, frame->source, context->motion);
 		*depth = context->depth;
 		*motion = context->motion;
+		if (reactive_in && context->reactive)
+		{
+			fsr4_copy_to_corner(commands, reactive_in, VK_IMAGE_ASPECT_COLOR_BIT, frame->source, context->reactive);
+			*reactive = context->reactive;
+		}
+		else
+			*reactive = NULL;
 	}
 	fsr4_memory_barrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
 	return 1;
@@ -751,7 +811,7 @@ static int fsr4_check_read(void)
 		"its input all black where shown; %u black in FSR 4's own output)", lit, (uint32_t)(FSR4_CHECK * FSR4_CHECK),
 		output_black);
 	fsr4_give_up("gave a black picture");
-	/* (its contexts let go of, the GPU idle first: FSR 3.1's from now) */
+	/* (its contexts let go of, the GPU idle first: linear fallback from now) */
 	xgpu_vulkan_wait(xgpu_vulkan_fence());
 	for (index = 0; index < XGPU_VULKAN_FSR_WINDOWS; index++)
 		fsr4_context_free(&fsr4.contexts[index]);
@@ -762,12 +822,13 @@ int xgpu_vulkan_fsr4_upscale(int window, const struct xgpu_vulkan_fsr_frame *fra
 {
 	struct fsr4_context *context = window >= 0 && window < XGPU_VULKAN_FSR_WINDOWS ? &fsr4.contexts[window] : NULL;
 	const struct xgpu_vulkan_image_description *source, *destination;
-	struct xgpu_vulkan_image *read[3], *written[2], *color, *depth, *motion, *check;
+	struct xgpu_vulkan_image *read[4], *written[2], *color, *depth, *motion, *reactive_in, *reactive, *check;
 	struct ffxDispatchDescUpscale dispatch;
 	VkCommandBuffer commands;
 	VkImageBlit blit;
 	int32_t render[2], upscale[2];
-	int hdr = frame->hdr != 0, ok, format;
+	int hdr = frame->hdr != 0, ok, format, direct_out = 0, size_changed;
+	uint32_t read_count;
 
 	if (!context || fsr4.failed || !frame->color || !frame->depth || !frame->motion || !frame->destination ||
 		!fsr4_begin() || !fsr4_check_read())
@@ -778,7 +839,7 @@ int xgpu_vulkan_fsr4_upscale(int window, const struct xgpu_vulkan_fsr_frame *fra
 	render[1] = frame->source[3] - frame->source[1];
 	upscale[0] = frame->destination_rectangle[2] - frame->destination_rectangle[0];
 	upscale[1] = frame->destination_rectangle[3] - frame->destination_rectangle[1];
-	/* (as FSR 3.1's: a rectangle inside its images, the inputs of one size) */
+	/* (a rectangle inside its images, the inputs of one size) */
 	if (render[0] < 8 || render[1] < 8 || upscale[0] < 8 || upscale[1] < 8 || frame->source[0] < 0 ||
 		frame->source[1] < 0 || frame->source[2] > (int32_t)source->width || frame->source[3] > (int32_t)source->height ||
 		frame->destination_rectangle[0] < 0 || frame->destination_rectangle[1] < 0 ||
@@ -801,14 +862,44 @@ int xgpu_vulkan_fsr4_upscale(int window, const struct xgpu_vulkan_fsr_frame *fra
 	}
 	xgpu_vulkan_pass_owner("FSR");
 	context->frames++;
+	size_changed = (uint32_t)render[0] != context->last_render_width ||
+		(uint32_t)render[1] != context->last_render_height ||
+		(uint32_t)upscale[0] != context->last_upscale_width ||
+		(uint32_t)upscale[1] != context->last_upscale_height;
+	context->last_render_width = (uint32_t)render[0];
+	context->last_render_height = (uint32_t)render[1];
+	context->last_upscale_width = (uint32_t)upscale[0];
+	context->last_upscale_height = (uint32_t)upscale[1];
 	check = fsr4_check_due(context);
+	/* FSR 4's neural network finds temporal disocclusions on its own; feeding ReBLUR's
+	 * heuristic FSR 3.1 antilag reactive mask causes FSR 4 to drop temporal history on
+	 * plasma flashes, lit walls/cliffs, and moving characters. */
+	(void)xgpu_vulkan_fsr_take_reactive(frame->source, source->width, source->height);
+	reactive_in = NULL;
 	read[0] = frame->color;
 	read[1] = frame->depth;
 	read[2] = frame->motion;
+	read_count = 3;
 	written[0] = frame->destination;
 	written[1] = check;
-	commands = xgpu_vulkan_outside_begin(read, 3, written, check ? 2 : 1);
-	ok = fsr4_inputs(commands, context, frame, &color, &depth, &motion);
+	commands = xgpu_vulkan_outside_begin(read, read_count, written, check ? 2 : 1);
+	ok = fsr4_inputs(commands, context, frame, reactive_in, &color, &depth, &motion, &reactive);
+	if (ok)
+	{
+		VkFormat dst_fmt = xgpu_vulkan_image_format(frame->destination);
+		direct_out = !fsr4.no_dispatch && frame->destination != color &&
+			xgpu_vulkan_image_storage(frame->destination) &&
+			frame->destination_rectangle[0] == 0 && frame->destination_rectangle[1] == 0 &&
+			frame->destination_rectangle[2] == (int32_t)destination->width &&
+			frame->destination_rectangle[3] == (int32_t)destination->height &&
+			(dst_fmt == VK_FORMAT_R16G16B16A16_SFLOAT || dst_fmt == VK_FORMAT_R8G8B8A8_UNORM ||
+			 dst_fmt == VK_FORMAT_B10G11R11_UFLOAT_PACK32);
+		if (!direct_out && !context->output)
+			context->output = fsr4_image(XGPU_VULKAN_FORMAT_RGBA16F, context->destination_width,
+				context->destination_height, 1);
+		if (!direct_out && !context->output)
+			ok = 0;
+	}
 	if (ok)
 	{
 		memset(&dispatch, 0, sizeof(dispatch));
@@ -821,7 +912,9 @@ int xgpu_vulkan_fsr4_upscale(int window, const struct xgpu_vulkan_fsr_frame *fra
 			(xgpu_vulkan_image_format(depth) == VK_FORMAT_D24_UNORM_S8_UINT ||
 			xgpu_vulkan_image_format(depth) == VK_FORMAT_D32_SFLOAT_S8_UINT ? FFX_API_RESOURCE_USAGE_STENCILTARGET : 0));
 		dispatch.motionVectors = fsr4_resource(motion, FFX_API_RESOURCE_USAGE_READ_ONLY);
-		dispatch.output = fsr4_resource(context->output, FFX_API_RESOURCE_USAGE_UAV);
+		if (reactive)
+			dispatch.reactive = fsr4_resource(reactive, FFX_API_RESOURCE_USAGE_READ_ONLY);
+		dispatch.output = fsr4_resource(direct_out ? frame->destination : context->output, FFX_API_RESOURCE_USAGE_UAV);
 		dispatch.jitterOffset.x = frame->jitter[0];
 		dispatch.jitterOffset.y = frame->jitter[1];
 		/* (the motion a fraction of the view: the render's pixels) */
@@ -835,7 +928,7 @@ int xgpu_vulkan_fsr4_upscale(int window, const struct xgpu_vulkan_fsr_frame *fra
 		dispatch.sharpness = frame->sharpness > 1.0f ? 1.0f : frame->sharpness;
 		dispatch.frameTimeDelta = 1000.0f / 60.0f;
 		dispatch.preExposure = 1.0f;
-		dispatch.reset = frame->reset != 0;
+		dispatch.reset = frame->reset != 0 || context->frames == 1 || size_changed;
 		dispatch.cameraNear = frame->near_plane;
 		dispatch.cameraFar = frame->far_plane;
 		dispatch.cameraFovAngleVertical = frame->field_of_view;
@@ -843,8 +936,19 @@ int xgpu_vulkan_fsr4_upscale(int window, const struct xgpu_vulkan_fsr_frame *fra
 		dispatch.flags = hdr ? 0 : FFX_UPSCALE_FLAG_NON_LINEAR_COLOR_SRGB;
 		ok = fsr4.no_dispatch || fsr4.dispatch(&context->context, &dispatch.header) == FFX_API_RETURN_OK;
 	}
-	/* the output into the destination's rectangle (its format's: a blit) */
-	if (ok)
+	/* the output into the destination's rectangle (its format's: a blit; skipped when
+	FSR 4 wrote directly into the full-rect storage-capable destination image) */
+	if (ok && direct_out && check)
+	{
+		/* Direct-output black-picture check: frame->destination != color is guaranteed by
+		 * direct_out, so both input (frame->color) and output (frame->destination) are intact
+		 * without ever allocating context->output. */
+		fsr4_memory_barrier(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+		fsr4_check_blit(commands, frame->color, frame->source, 0);
+		fsr4_check_blit(commands, frame->destination, frame->destination_rectangle, 1);
+		fsr4_check_blit(commands, frame->destination, frame->destination_rectangle, 2);
+	}
+	else if (ok && !direct_out)
 	{
 		int32_t output_rectangle[4] = { 0, 0, 0, 0 };
 

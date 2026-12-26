@@ -45,16 +45,16 @@ def shader(request):
             vec3 f0, f90;
         #ifdef MODEL
             pt_material_guide(guide_index, specular, grazing);
-            lt2_pt_reflectance(reflectance, specular, grazing, vec3(-1.0), f0, f90);
+            lt2_pt_reflectance(reflectance, specular, grazing, vec3(-1.0), coverage.r, f0, f90);
         #else
             pt_material_guide(guide_index, specular, coverage);
-            lt2_pt_reflectance(reflectance, specular, lt2_pt_default_grazing(specular), coverage, f0, f90);
+            lt2_pt_reflectance(reflectance, specular, any(greaterThan(specular, vec3(0))) ? coverage : vec3(0), coverage, -1.0, f0, f90);
         #endif
             outputs[0] = vec4(f0, 0);
             outputs[1] = vec4(f90, 0);
             vec3 stored = vec3(unpackHalf2x16(packHalf2x16(specular.rg)),
                                unpackHalf2x16(packHalf2x16(specular.bb)).x);
-            lt2_pt_guide_reflectance(0u, guides, stored, f0, f90);
+            lt2_pt_guide_reflectance(0u, guides, vec4(stored, coverage.r), f0, f90);
             outputs[2] = vec4(f0, 0);
             outputs[3] = vec4(f90, 0);
         }
@@ -70,8 +70,7 @@ def shader(request):
             kernel['guide_index'].value = guide_index
             if kind == 'model':
                 kernel['grazing'].value = MODEL_GRAZING
-            else:
-                kernel['coverage'].value = coverage
+            kernel['coverage'].value = coverage
             kernel.run()
             context.memory_barrier()
             values = unpack("=16f", result.read())
@@ -88,10 +87,13 @@ def test_reflectance_endpoints(shader, reflectance, mask):
     kind, evaluate = shader
     if reflectance < 0:
         f0 = SPECULAR
-        f90 = MODEL_GRAZING if kind == 'model' else (1., 1., 1.)
+        f90 = MODEL_GRAZING if kind == 'model' else mask
     elif kind == 'environment' and reflectance >= 0.2:
         f0 = tuple(reflectance * x for x in mask)
         f90 = mask
+    elif reflectance >= 0.2:
+        f0 = (0.04 + (reflectance - 0.04) * mask[0],) * 3
+        f90 = (1.,) * 3
     else:
         f0 = (reflectance,) * 3
         f90 = (float(reflectance > 0),) * 3

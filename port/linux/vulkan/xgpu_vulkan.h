@@ -70,6 +70,11 @@ work recorded so far and returns its number, xgpu_vulkan_wait waits for it.
 /* depth kept reversed (above) */
 #define XGPU_VULKAN_REVERSED_DEPTH 1
 
+/* Explicit pipeline cache schema version mixed into pipeline_cache_schema_hash().
+Bump whenever pipeline/descriptor layout semantics change in a way not already
+reflected by the per-binding layout metadata hashed in layouts_make(). */
+#define XGPU_VULKAN_PIPELINE_CACHE_SCHEMA_VERSION 1u
+
 /* ---------- the core's life */
 
 struct xgpu_hdr_frame;
@@ -190,6 +195,10 @@ swapchain takes where the surface has it (0: the swap interval's choice) */
 	int (*loading_prepare)(void);
 	struct xgpu_vulkan_image *(*encode)(struct xgpu_vulkan_image *image, const struct xgpu_hdr_frame *frame,
 		uint8_t format, const struct xgpu_vulkan_output *output);
+	/* optional: same as encode, drawing directly into target when non-NULL
+	(eliminates the 4K intermediate image + vkCmdBlitImage to the swapchain) */
+	struct xgpu_vulkan_image *(*encode_into)(struct xgpu_vulkan_image *image, const struct xgpu_hdr_frame *frame,
+		uint8_t format, const struct xgpu_vulkan_output *output, struct xgpu_vulkan_image *target);
 	/* a frame smaller than the window (display.render_scale on a computer,
 	"original" resolution scaling) scaled up sharply: nearest by whole
 	multiples, then linear for the rest (present_sharp). 0: linear alone
@@ -275,6 +284,12 @@ struct xgpu_vulkan_capabilities
 	acceleration structures (VK_KHR_ray_query, VK_KHR_acceleration_structure:
 	xgpu_vulkan_rt.c), unless HALO_VULKAN_NO_RAY_QUERIES */
 	int ray_queries;
+	/* NVIDIA Hardware Shader Execution Reordering (VK_KHR_ray_tracing_pipeline +
+	VK_NV_ray_tracing_invocation_reorder), opt-in via HALO_PT_SER=1 */
+	int ray_tracing_ser;
+	/* VK_KHR_ray_tracing_position_fetch: fetch hit triangle vertex positions directly
+	from BVH leaves in rayQueryEXT (eliminates scattered SSBO vertex loads in trace.comp) */
+	int ray_tracing_position_fetch;
 	/* a shader adds floats to a storage buffer atomically
 	(VK_EXT_shader_atomic_float's shaderBufferFloat32AtomicAdd: the radiance
 	cache's update, the old light pass), unless
@@ -292,10 +307,9 @@ struct xgpu_vulkan_capabilities
 	int deep_sdr;
 	/* material pass G-buffer compression: A2B10G10R10_UNORM and RGBA8_UNORM
 	usable as sampled, storage (write-without-format), color attachment, and blended */
-	int rgb10a2_material, rgba8_material;
-	/* display.temporal_aa "fsr": AMD FSR 3.1's upscaler's compute passes
-	(xgpu_vulkan_fsr.c): its storage images' formats, and storage images
-	written and read without a format */
+	int rgb10a2_material, rgba8_material, r11g11b10f_material;
+	/* display.temporal_aa "fsr": AMD FSR 4 (xgpu_vulkan_fsr4.c: AMD's DLLs
+	beside the game, an eligible AMD GPU) */
 	int temporal_fsr;
 	/* display.temporal_aa "dlss": NVIDIA DLSS Super Resolution through NGX
 	(xgpu_vulkan_dlss.c: its module beside the game, an NVIDIA GPU) */
@@ -365,6 +379,8 @@ enum
 	XGPU_VULKAN_FORMAT_ASTC,
 	/* a signed byte (display.ambient_occlusion "world"'s distance field) */
 	XGPU_VULKAN_FORMAT_R8_SNORM,
+	/* 8-bit unsigned integer storage/sampled image (1 B/px history length) */
+	XGPU_VULKAN_FORMAT_R8_UINT,
 	/* (display.ambient_occlusion "world" found once a pixel: the tiles'
 	masks, two 32-bit unsigned integers; the occlusion and what the surfaces
 	upsample it by, four floats) */
@@ -372,6 +388,8 @@ enum
 	XGPU_VULKAN_FORMAT_RGBA32F,
 	/* two signed bytes (its distance-field scene's cascades) */
 	XGPU_VULKAN_FORMAT_RG8_SNORM,
+	/* two unsigned normalized bytes (SMAA edges) */
+	XGPU_VULKAN_FORMAT_RG8,
 	/* four 16-bit unsigned normalized channels (display.output_depth's SDR
 	back buffer: clamped and blended as BGRA8, 65535 levels) */
 	XGPU_VULKAN_FORMAT_RGBA16,
@@ -380,6 +398,14 @@ enum
 	XGPU_VULKAN_FORMAT_S8,
 	/* Primary specular ray distance for DLSS Ray Reconstruction, in world units. */
 	XGPU_VULKAN_FORMAT_R16F,
+	/* Two half floats (2D screen-space motion vectors for DLSS / FSR / FrameGen). */
+	XGPU_VULKAN_FORMAT_RG16F,
+	/* Linear view-space depth for DLSS Ray Reconstruction, in world units. */
+	XGPU_VULKAN_FORMAT_R32F,
+	/* 32-bit unsigned HDR float (VK_FORMAT_B10G11R11_UFLOAT_PACK32): PT emission MRT */
+	XGPU_VULKAN_FORMAT_R11G11B10F,
+	/* 4x4 block-compressed BC7 UNORM (16 bytes/block; 8 bpp RGBA) */
+	XGPU_VULKAN_FORMAT_BC7,
 	XGPU_VULKAN_FORMAT_COUNT
 };
 
@@ -417,11 +443,27 @@ struct xgpu_vulkan_image_description
 };
 
 struct xgpu_vulkan_image;
+struct xgpu_vulkan_alias_heap;
 
 /* NULL if it cannot be made (logged) */
 struct xgpu_vulkan_image *xgpu_vulkan_image_create(const struct xgpu_vulkan_image_description *description);
 /* (after the work recorded so far that uses it) */
 void xgpu_vulkan_image_destroy(struct xgpu_vulkan_image *image);
+
+/* Physical memory-aliasing backing for non-overlapping transient images
+(VK_IMAGE_CREATE_ALIAS_BIT). Probe, heap allocation, and aliased creation fail
+cleanly (return 0 / NULL without calling xgpu_vulkan_fail) so callers can fall
+back to individual allocations. */
+int xgpu_vulkan_image_query_alias_reqs(const struct xgpu_vulkan_image_description *description,
+	uint64_t *size_out, uint64_t *align_out, uint32_t *type_bits_out, int *requires_dedicated_out);
+struct xgpu_vulkan_alias_heap *xgpu_vulkan_alias_heap_create(uint64_t bytes, uint32_t memory_type_bits);
+void xgpu_vulkan_alias_heap_destroy(struct xgpu_vulkan_alias_heap *heap);
+struct xgpu_vulkan_image *xgpu_vulkan_image_create_aliased(const struct xgpu_vulkan_image_description *description,
+	struct xgpu_vulkan_alias_heap *heap, uint64_t offset);
+int xgpu_vulkan_image_is_aliased(const struct xgpu_vulkan_image *image);
+void xgpu_vulkan_image_alias_acquire(VkCommandBuffer cmd, struct xgpu_vulkan_image *image);
+void xgpu_vulkan_image_alias_acquire_batch(VkCommandBuffer cmd,
+	struct xgpu_vulkan_image *const *images, uint32_t count);
 const struct xgpu_vulkan_image_description *xgpu_vulkan_image_description(const struct xgpu_vulkan_image *image);
 /* its texels' stamp: a number no other image or write of this one has had,
 made new as it is made and as its texels are written outside the passes
@@ -600,6 +642,18 @@ enum
 	XGPU_VULKAN_CLASS_POINTS, XGPU_VULKAN_CLASS_LINES, XGPU_VULKAN_CLASS_TRIANGLES,
 };
 
+/* Which VkPipelineLayout a graphics pipeline uses.
+XGPU_VULKAN_LAYOUT_GAME is the Xbox D3D8 graphics layout (draw, textures,
+input/empty, occlusion, optional rt_hit). XGPU_VULKAN_LAYOUT_HOST_PASS is the
+dedicated lightweight layout for host-owned G-buffer passes (terrain_clutter,
+future GPU-indirect/surface_sim passes) so adding host-pass bindings never
+invalidates game pipelines. */
+enum xgpu_vulkan_pipeline_layout_kind
+{
+	XGPU_VULKAN_LAYOUT_GAME = 0,
+	XGPU_VULKAN_LAYOUT_HOST_PASS = 1
+};
+
 /* What a pipeline bakes in: the shaders, the vertex layout and the
 pipeline key's fixed-function fields (xgpu_backend.h's XGPU_* values,
 named as struct xgpu_pipeline_key names them), and the targets' formats
@@ -641,6 +695,9 @@ struct xgpu_vulkan_pipeline_description
 	/* (each bit an extra target past the second its draws leave as it is:
 	bit 0 the third attachment's) */
 	uint8_t extra_unwritten;
+	/* Track 2 layered sky capture: track exact background transmittance T_bg in
+	alpha (cleared to 1.0) across opaque, alpha-blended, and additive sky draws */
+	uint8_t sky_layer_alpha;
 	/* the attachments past the first blended too (a decal drawn into the
 	material pass's targets, xgpu_vulkan_stream.c's decal_draw): the second
 	(motion_blended) and each extra target of extra_blended's bits (bit 0
@@ -648,6 +705,8 @@ struct xgpu_vulkan_pipeline_description
 	masks; each of extra_added's bits added to (source and destination
 	factors one, the operation add) */
 	uint8_t motion_blended, extra_blended, extra_added;
+	/* enum xgpu_vulkan_pipeline_layout_kind (default 0: XGPU_VULKAN_LAYOUT_GAME) */
+	uint8_t layout_kind;
 };
 
 /* the pipeline of a description, made the first time; VK_NULL_HANDLE if it
@@ -662,6 +721,8 @@ debug.frame_time (the replay's: what a frame draws never depends on when its
 pipelines' compilers finished, so a replay played from its start again after
 a reload, its pipelines all made, draws what its first play drew) */
 void xgpu_vulkan_pipelines_waited(int waited);
+/* Replays and fixed-step captures require the same readiness for compute. */
+int xgpu_vulkan_pipelines_must_wait(void);
 /* the stream in play (a map prepared; a preparation begun,
 xgpu_vulkan_preparation_service's, ends it): a pipeline asked for ahead
 (xgpu_vulkan_pipeline_prepare) is made on the compilers, and one
@@ -685,6 +746,14 @@ asked for (host_render_stream.h's preparation_progress); 0 otherwise */
 int xgpu_vulkan_preparation_progress(void *context, uint32_t *done, uint32_t *total);
 /* pipelines made in the pipeline cache besides the compilers' (lt2's kernels): the next save writes them */
 void xgpu_vulkan_pipeline_cache_grew(unsigned made);
+void xgpu_vulkan_pipeline_cache_rdlock(void);
+void xgpu_vulkan_pipeline_cache_rdunlock(void);
+VkPipelineCache xgpu_vulkan_worker_cache_make(void);
+void xgpu_vulkan_worker_cache_destroy(VkPipelineCache cache);
+void xgpu_vulkan_worker_caches_merge(const VkPipelineCache *caches, uint32_t count);
+int xgpu_vulkan_pipeline_cache_probe_ok(void);
+int xgpu_vulkan_pipeline_stats_on(void);
+void xgpu_vulkan_pipeline_stats_log(VkPipeline pipeline, const char *name);
 
 /* ---------- data the GPU reads */
 
@@ -717,6 +786,26 @@ struct xgpu_vulkan_buffer *xgpu_vulkan_buffer_create_mirror(uint32_t size);
 /* a small dynamic buffer in ReBAR (HOST_VISIBLE | DEVICE_LOCAL | HOST_COHERENT)
 when available, falling back cleanly to BUFFER_HOST on non-ReBAR GPUs */
 struct xgpu_vulkan_buffer *xgpu_vulkan_buffer_create_bar_dynamic(uint32_t size);
+/* first-class zero-copy multi-buffered dynamic buffer (DEVICE_LOCAL | HOST_VISIBLE |
+HOST_COHERENT on integrated UMA >= 256 MiB and discrete ReBAR >= 1 GiB, unless
+HALO_VULKAN_DIRECT_UPLOAD=0): eliminates staging ring copies, vkCmdCopyBuffer,
+and TRANSFER -> COMPUTE barriers; transparently falls back to DEVICE_LOCAL +
+staging on non-ReBAR GPUs with zero caller-side branches.
+IMPORTANT: direct-mapped pointers may be write-combined (WC) ReBAR VRAM —
+callers MUST perform write-only sequential writes and NEVER read back on CPU. */
+#define XGPU_VULKAN_BUFFER_DYNAMIC_DIRECT 1u
+struct xgpu_vulkan_buffer *xgpu_vulkan_buffer_create_dynamic(uint32_t size, VkBufferUsageFlags usage);
+int xgpu_vulkan_buffer_is_direct(const struct xgpu_vulkan_buffer *buffer);
+void *xgpu_vulkan_buffer_map_direct(struct xgpu_vulkan_buffer *buffer, uint32_t size, uint32_t *out_offset);
+int xgpu_vulkan_buffer_dynamic_upload(struct xgpu_vulkan_buffer *buffer, uint32_t offset, const void *data,
+	uint32_t size);
+int xgpu_vulkan_buffer_write_direct_idle(struct xgpu_vulkan_buffer *buffer, uint32_t offset, const void *data,
+	uint32_t size);
+int xgpu_vulkan_buffer_descriptor(struct xgpu_vulkan_buffer *buffer, VkDescriptorBufferInfo *info);
+uint32_t xgpu_vulkan_buffer_offset(const struct xgpu_vulkan_buffer *buffer);
+void xgpu_vulkan_buffer_mark_async(struct xgpu_vulkan_buffer *buffer, uint64_t async_serial);
+int xgpu_vulkan_buffer_pin_offset(struct xgpu_vulkan_buffer *buffer, VkDeviceSize offset, uint32_t *out_slot);
+void xgpu_vulkan_buffer_unpin_slot(struct xgpu_vulkan_buffer *buffer, uint32_t slot, uint64_t serial);
 /* its handle, for a draw recorded now (which then reads it) */
 VkBuffer xgpu_vulkan_buffer_handle(struct xgpu_vulkan_buffer *buffer);
 /* its bytes, as the CPU last wrote them */
@@ -774,6 +863,7 @@ enum
 	XGPU_VULKAN_CLEAR_COLOR = 16, XGPU_VULKAN_CLEAR_DEPTH = 32, XGPU_VULKAN_CLEAR_STENCIL = 64,
 	XGPU_VULKAN_CLEAR_ALONE = 128,
 	XGPU_VULKAN_CLEAR_EXTRAS = 256,
+	XGPU_VULKAN_CLEAR_SKIP_LAST_EXTRA = 512,
 	XGPU_VULKAN_CLEAR_CHANNELS = 15,
 };
 
@@ -861,6 +951,7 @@ struct xgpu_vulkan_draw
 	struct xgpu_vulkan_texture textures[XGPU_VULKAN_TEXTURES];
 	uint32_t count, first_index;
 	int32_t vertex_offset;
+	uint32_t instance_count, first_instance;
 };
 
 #define XGPU_VULKAN_DRAW_GAME 0x80
@@ -885,6 +976,13 @@ the input attachment is binding 0) */
 /* (where the device has ray queries) what their hits read: the hit table
 (a storage buffer) and the textures' slots (xgpu_vulkan_rt.c) */
 #define XGPU_VULKAN_SET_RT_HITS 4
+/* Dedicated lightweight pipeline layout set indices for XGPU_VULKAN_LAYOUT_HOST_PASS:
+set 0 = draw_layout (compatible with XGPU_VULKAN_LAYOUT_GAME set 0),
+set 1 = occlusion_layout, set 2 = host_pass_ext_layout, set 3 = rt_hit_layout (optional) */
+#define XGPU_VULKAN_HOST_SET_DRAW 0
+#define XGPU_VULKAN_HOST_SET_OCCLUSION 1
+#define XGPU_VULKAN_HOST_SET_EXT 2
+#define XGPU_VULKAN_HOST_SET_RT_HITS 3
 #define XGPU_VULKAN_BINDING_RT_HIT_TABLE 0
 #define XGPU_VULKAN_BINDING_RT_HIT_TEXTURES 1
 #define XGPU_VULKAN_BINDING_WORLD_SDF 1
@@ -953,6 +1051,10 @@ lighting's, and the 16x1 RGBA32F reader metadata (lt2_read_meta, binding 24);
 the bounced light's stand-in where none: xgpu_vulkan_lt2_read_set) */
 #define XGPU_VULKAN_BINDING_LT2_READ 16
 #define XGPU_VULKAN_LT2_READS 9
+/* PT model cubemap blur/tint table (2 * XGPU_WORLD_RT_TEXTURES uints = 8 KB, written by lt2_reflect_cube_mean.comp)
+ * bound in XGPU_VULKAN_SET_OCCLUSION for direct PT-native model G-buffer emission in material_draw_model_pt.frag */
+#define XGPU_VULKAN_BINDING_PT_CUBES 25
+void xgpu_vulkan_pt_cubes_set(struct xgpu_vulkan_buffer *buffer);
 /* the bounced light the occlusion's sets name from now on (NULL: the
 stand-in), and whether they name this one */
 void xgpu_vulkan_rt_bounce_set(struct xgpu_vulkan_image *image);
@@ -1052,6 +1154,10 @@ void xgpu_vulkan_rt_mesh(uint32_t id, uint32_t count, const float *triangles);
 /* ... one mesh let go of alone (its structure once the GPU is past the work
 recorded so far) */
 void xgpu_vulkan_rt_mesh_release(uint32_t id);
+/* Replay hot mesh swap: reset CPU recipe caches before releasing/re-uploading
+selected mesh IDs in place, and flush multi-node pending upgrades afterwards. */
+void xgpu_vulkan_rt_mesh_swap_begin(void);
+void xgpu_vulkan_rt_mesh_swap_end(void);
 /* ... an indexed mesh, with what a ray's hit reads of it (xgpu_stream.h's
 struct xgpu_world_rt_mesh: size bytes at data, checked whole), and the
 textures' slots its materials name */
@@ -1119,6 +1225,10 @@ LT2_MOVERS_MASK); every other ray takes them by their OBJECT bit */
 /* how many of the frame's instances are traced glass (xgpu_stream.h's
 XGPU_WORLD_AO_INSTANCE_GLASS: their mask's bit 16 too) */
 uint32_t xgpu_vulkan_rt_glass_count(void);
+uint32_t xgpu_vulkan_rt_glass_screen_bounds(const float camera[4][4], const int32_t corners[4],
+	const int32_t clamp_rect[4], int32_t out_rect[4]);
+uint32_t xgpu_vulkan_rt_glass_screen_rects(const float camera[4][4], const int32_t corners[4],
+	const int32_t clamp_rect[4], int32_t (*out_rects)[4], uint32_t max_rects, uint32_t *out_rect_count);
 /* the level's emitters' list (lt/emitters.comp's form) in the hit table,
 made again where the structure's instances or the materials' evaluations
 changed: its word and its count; its generation (a new list a new one; 0
@@ -1178,6 +1288,17 @@ xgpu_spirv_ray_query_proceed_first: the capabilities' ray_query_proceed_first,
 as the device is made */
 void xgpu_vulkan_spirv_ray_query_proceed_first(int first);
 VkDescriptorSet xgpu_vulkan_rt_hit_set(void);
+/* Posed refined skinned mesh lookup for canonical Active Camouflage rendering
+(returns 1 only when the object has a live GPU-skinned host-refined mesh). */
+struct xgpu_vulkan_rt_camo_mesh
+{
+	uint32_t corners_at;
+	uint32_t skinned_at;
+	uint32_t triangle_count;
+	uint32_t mesh_id;
+	float root_transform[3][4];
+};
+int xgpu_vulkan_rt_camo_mesh(uint32_t key, struct xgpu_vulkan_rt_camo_mesh *out);
 /* the lights' gels the light pass projects (the hit set's binding 4, an
 array of cube maps: the old light pass's gels): each entry's texture slot (the
 scene's, xgpu_stream.h's xgpu_world_rt_texture; 0 none, a white cube), set
@@ -1185,14 +1306,14 @@ each frame before the pass; and whether a slot's cube map has been found */
 /* the hit set's gel cubes (set 1 binding 4): one a scene texture slot, its
 cube (a stand-in where it has none), so every gel a frame names has its
 entry (lt/lt2_lights.glsl's lt2_gel_cubes) */
-#define XGPU_VULKAN_RT_GELS 512u
+#define XGPU_VULKAN_RT_GELS 1024u
 int xgpu_vulkan_rt_gel_found(uint32_t slot);
 /* the fog screen's layers' maps (the hit set's binding 1 past the scene's
 slots: XGPU_VULKAN_RT_FOG_SCREEN_SLOT, one a layer, which the compose reads,
 lt/compose.frag's fog_screen_noise): each layer's frame of the screen's map
 as the game's screen draw sampled it (its stages; count of them, the rest
 none), set before the pass */
-#define XGPU_VULKAN_RT_FOG_SCREEN_SLOT 512u
+#define XGPU_VULKAN_RT_FOG_SCREEN_SLOT 1024u
 #define XGPU_VULKAN_RT_FOG_SCREEN_LAYERS 4u
 struct xgpu_stream_texture_stage;
 void xgpu_vulkan_rt_fog_screen_maps(const struct xgpu_stream_texture_stage *stages, uint32_t count);
@@ -1263,6 +1384,9 @@ every frame: the device's own memory the CPU writes through the BAR (a
 resizable BAR's, its heap's budget having room), -1 where there is none
 (the host's memory) */
 int xgpu_vulkan_bar_type(VkDeviceSize bytes);
+/* memory type index for zero-copy direct-mapped dynamic buffers (integrated UMA
+>= 256 MiB or discrete ReBAR >= 1 GiB, within VK_EXT_memory_budget), or -1 */
+int xgpu_vulkan_direct_upload_type(VkDeviceSize bytes);
 void xgpu_vulkan_rt_destroy(void);
 /* display.temporal_aa "fsr" (xgpu_vulkan_fsr.c): the device it makes its
 images, pipelines and sets on, and the pipeline cache */
@@ -1272,6 +1396,8 @@ struct xgpu_vulkan_fsr_device
 	PFN_vkGetDeviceProcAddr get_device_proc_addr;
 	VkPhysicalDeviceMemoryProperties memory;
 	VkPipelineCache cache;
+	uint32_t max_storage_buffer_range;
+	uint32_t max_compute_wg_x;
 };
 int xgpu_vulkan_fsr_create(const struct xgpu_vulkan_fsr_device *device);
 void xgpu_vulkan_fsr_destroy(void);
@@ -1390,6 +1516,18 @@ void xgpu_vulkan_set_visibility_output(volatile uint32_t *counts);
 xgpu_backend.h, XGPU_VISIBILITY_COUNT_MOST) */
 #define XGPU_VULKAN_VISIBILITY_MOST 0x7fffffffU
 
+/* ---------- hardware occlusion predication (VK_EXT_conditional_rendering)
+
+Counts fragments passing depth/stencil in a Phase 1 layer pass via a
+non-precise boolean occlusion query and predicates Phase 2 compute /
+ray-tracing passes on the GPU with zero CPU readback. Clean no-ops
+(returning 0) when the device lacks VK_EXT_conditional_rendering. */
+uint32_t xgpu_vulkan_occlusion_predicate_begin(void);
+void xgpu_vulkan_occlusion_predicate_end(uint32_t token);
+void xgpu_vulkan_occlusion_predicate_discard(uint32_t token);
+int xgpu_vulkan_conditional_begin(uint32_t token);
+void xgpu_vulkan_conditional_end(void);
+
 /* ---------- submissions and frames */
 
 /* the number of the submission the work recorded from now on goes in:
@@ -1415,6 +1553,7 @@ reads to, by its tag: the frame's own time, however late it is read
 (host_render_stream_gpu_frame's) */
 void xgpu_vulkan_gpu_time_tag(uint32_t tag, void (*listener)(uint32_t tag, uint64_t nanoseconds));
 int xgpu_vulkan_gpu_time_read_tagged(double *milliseconds, uint32_t *tag);
+void xgpu_vulkan_gpu_time_drain(void);
 /* the frames' GPU time so far (nanoseconds, a running total), and whether
 it is measured (the frames timed: not the VR mode's, which reads them) */
 uint64_t xgpu_vulkan_gpu_nanoseconds(int *measured);
@@ -1453,7 +1592,14 @@ int xgpu_vulkan_update_after_bind(void);
 /* dedicated async compute queue + timeline semaphore (clean no-op fallback
 when unavailable, under OpenXR, or disabled via HALO_VK_ASYNC_COMPUTE=0) */
 int xgpu_vulkan_async_compute_available(void);
+int xgpu_vulkan_async_images_available(void);
+int xgpu_vulkan_prefer_wave32(void);
 void xgpu_vulkan_image_async_hint(int async_shared);
+void xgpu_vulkan_buffer_async_hint(int async_shared);
+void xgpu_vulkan_rt_pipeline_properties(uint32_t *handle_size, uint32_t *base_align, uint32_t *handle_align);
+int xgpu_vulkan_device_addr_buffer_create(uint32_t size, VkBufferUsageFlags usage, int host_visible,
+	VkBuffer *out_buf, VkDeviceMemory *out_mem, VkDeviceAddress *out_addr, void **out_mapped);
+void xgpu_vulkan_device_addr_buffer_destroy(VkBuffer buf, VkDeviceMemory mem);
 VkCommandBuffer xgpu_vulkan_async_compute_begin(void);
 uint64_t xgpu_vulkan_async_compute_submit(VkCommandBuffer cmd, uint64_t wait_graphics_serial);
 void xgpu_vulkan_async_compute_wait_main(uint64_t async_serial, VkPipelineStageFlags dst_stage);

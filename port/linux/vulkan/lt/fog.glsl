@@ -50,9 +50,15 @@ struct Fog
     vec4 planar;
 };
 
-// (rasterizer data's planar fog density bitmap, 16 texels of its first row: its luminance, of 255)
-const float FOG_PLANAR_RAMP[16] = float[16](0.0, 3.0, 11.0, 24.0, 42.0, 64.0, 88.0, 114.0, 141.0, 167.0, 191.0, 213.0,
-    231.0, 244.0, 252.0, 255.0);
+// (rasterizer data's planar fog density bitmap, 16 texels of its first row: its luminance, of 255;
+// packed into 4 scalar uints instead of const float[16] so dynamic indexing never spills to per-fiber pvtmem)
+float fog_planar_ramp_at(int idx)
+{
+    uint w = idx < 8
+        ? (idx < 4 ? 0x180b0300u : 0x7258402au)
+        : (idx < 12 ? 0xd5bfa78du : 0xfffcf4e7u);
+    return float((w >> ((idx & 3) * 8)) & 255u);
+}
 
 // the atmospheric fog density bitmap at u (texel k k / 15, sampled bilinear and clamped as the fog pass does)
 float fog_ramp(float u)
@@ -65,7 +71,7 @@ float fog_planar_ramp(float u)
 {
     float x = clamp(u * 16.0 - 0.5, 0.0, 15.0);
     int i = int(floor(x)), j = min(i + 1, 15);
-    return mix(FOG_PLANAR_RAMP[i], FOG_PLANAR_RAMP[j], x - float(i)) / 255.0;
+    return mix(fog_planar_ramp_at(i), fog_planar_ramp_at(j), x - float(i)) * (1.0 / 255.0);
 }
 
 // a fog's colour (linear: its 8 bits decoded by 2.2)
@@ -86,7 +92,24 @@ bool fog_present(Fog fog)
 vec2 fog_coverage(Fog fog, vec3 eye, vec3 p, float z)
 {
     float range = max(fog.atmospheric.y - fog.atmospheric.x, 1.0e-6), depth = max(fog.atmospheric.w, 1.0e-6);
-    float atmospheric = fog.atmospheric.z * fog_ramp((z - fog.atmospheric.x) / range);
+    // Halo's sky tags author atmospheric fog coverage for Xbox gamma-space compositing
+    // (mix(c_srgb, F_srgb, f)). Applying raw gamma coverage directly in linear light
+    // amplifies perceived haze ~1.6x over dark canyon cliffs (e.g. Blood Gulch).
+    // Map gamma-authored atmospheric coverage to perceptually matched linear opacity while
+    // preserving exact 0 and 1 endpoints (opaque z_far unchanged).
+    float atm_gamma = clamp(fog.atmospheric.z * fog_ramp((z - fog.atmospheric.x) / range), 0.0, 1.0);
+    float atmospheric = atm_gamma > 0.0 ? pow(atm_gamma, 1.45) : 0.0;
+    // Physical boundary-layer scale height for upward sky-bound rays: dense horizon mist thins
+    // smoothly with altitude so aircraft flying high against clear sky / Threshold (e.g. b30
+    // Pelican) retain contrast instead of washing out to flat milky grey, while keeping ground,
+    // ocean, and canyon walls untouched.
+    if (atmospheric > 0.0 && p.z > eye.z + 3.0)
+    {
+        float climb = p.z - eye.z;
+        float dist = max(length(p - eye), 1.0e-3);
+        float elev = smoothstep(0.035, 0.14, climb / dist);
+        atmospheric *= mix(1.0, max(exp(-(climb - 3.0) * 0.085), 0.22), elev);
+    }
     float e = clamp((fog.plane.w - dot(fog.plane.xyz, eye)) / depth, 0.0, 1.0);
     float h = (fog.plane.w - dot(fog.plane.xyz, p)) / depth;
     float planar = fog.planar.y * fog_planar_ramp(z / max(fog.planar.x, 1.0e-6)) * (e + (1.0 - e) * fog_planar_ramp(h));

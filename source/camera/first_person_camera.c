@@ -177,58 +177,62 @@ static void first_person_camera_for_unit_and_vector(
 	{
 		struct unit_datum *unit;
 
-		unit = unit_get(unit_index);
-		unit_get_camera_position(unit_index, &result->position);
-		object_get_velocities(unit_index, &result->velocity, NULL);
-		if (unit->object.parent_object_index != NONE)
+		/* port: guard against stale/deleted unit handles during demo/Theater playback. */
+		unit = (struct unit_datum *)object_try_and_get_and_verify_type(unit_index, _object_mask_unit);
+		if (unit != NULL)
 		{
-			struct unit_datum *vehicle;
-
-			vehicle = vehicle_try_and_get(unit->object.parent_object_index);
-			if (vehicle)
+			unit_get_camera_position(unit_index, &result->position);
+			object_get_velocities(unit_index, &result->velocity, NULL);
+			if (unit->object.parent_object_index != NONE)
 			{
-				struct unit_definition *definition;
-				struct unit_seat *seat;
+				struct unit_datum *vehicle;
 
-				definition = vehicle_definition_get(vehicle->definition_index);
-				seat = TAG_BLOCK_GET_ELEMENT(
-					&definition->unit.seats,
-					unit->unit.parent_seat_index,
-					struct unit_seat);
-
-				if (TEST_FLAG(seat->flags, _unit_seat_first_person_camera_bit))
+				vehicle = vehicle_try_and_get(unit->object.parent_object_index);
+				if (vehicle)
 				{
-					struct object_marker marker;
+					struct unit_definition *definition;
+					struct unit_seat *seat;
 
-					if (object_get_marker_by_name(
-						unit->object.parent_object_index,
-						"primary trigger",
-						&marker,
-						1))
+					definition = vehicle_definition_get(vehicle->definition_index);
+					seat = TAG_BLOCK_GET_ELEMENT(
+						&definition->unit.seats,
+						unit->unit.parent_seat_index,
+						struct unit_seat);
+
+					if (TEST_FLAG(seat->flags, _unit_seat_first_person_camera_bit))
 					{
-						result->position = marker.matrix.position;
-						result->forward = marker.matrix.forward;
-						result->up = marker.matrix.up;
+						struct object_marker marker;
+
+						if (object_get_marker_by_name(
+							unit->object.parent_object_index,
+							"primary trigger",
+							&marker,
+							1))
+						{
+							result->position = marker.matrix.position;
+							result->forward = marker.matrix.forward;
+							result->up = marker.matrix.up;
+						}
+					}
+					else
+					{
+						real_matrix4x3 matrix;
+
+						matrix4x3_from_point_and_vectors(
+							&matrix,
+							&vehicle->object.position,
+							&vehicle->object.forward,
+							&vehicle->object.up);
+						matrix4x3_inverse_transform_normal(&matrix, &result->forward, &result->forward);
+						observer_up_from_forward(&result->forward, &result->up);
+						matrix4x3_transform_normal(&matrix, &result->forward, &result->forward);
+						matrix4x3_transform_normal(&matrix, &result->up, &result->up);
 					}
 				}
-				else
-				{
-					real_matrix4x3 matrix;
-
-					matrix4x3_from_point_and_vectors(
-						&matrix,
-						&vehicle->object.position,
-						&vehicle->object.forward,
-						&vehicle->object.up);
-					matrix4x3_inverse_transform_normal(&matrix, &result->forward, &result->forward);
-					observer_up_from_forward(&result->forward, &result->up);
-					matrix4x3_transform_normal(&matrix, &result->forward, &result->forward);
-					matrix4x3_transform_normal(&matrix, &result->up, &result->up);
-				}
 			}
-		}
 
-		result->flags = FLAG(0);
+			result->flags = FLAG(0);
+		}
 	}
 
 	match_vassert(

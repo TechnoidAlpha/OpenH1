@@ -167,8 +167,8 @@ static void xgpu_backend_consume(void) {
 ''' + functions + r'''
 int main(void) {
     halo_loading_begin();
-    /* (a map load's sweep follows real progress (#1673); the chant plays under it) */
-    assert(follows == 1 && chanting);
+    /* (a map load keeps the continuous ring sweep alive; the chant plays under it) */
+    assert(follows == 0 && chanting);
     storage = borrowed = 1;
     halo_loading_begin();
     /* the menu's scene read once, before the presenter takes the screen */
@@ -182,7 +182,7 @@ int main(void) {
     assert(fades == 1 && !chanting);
     /* (the port's own waits are not shown over a map load's) */
     halo_loading_screen_begin(1);
-    assert(epochs == 1 && follows == 1);
+    assert(epochs == 1 && !follows);
     halo_loading_end();
     /* a wait of the port's own: the sweep following its progress, the
     chant, a caption set once for each change, and a map load's end does
@@ -416,15 +416,16 @@ int main(void)
 
 
 def test_pipeline_worker_presents_during_compile_and_joins(tmp_path):
-    text = (ROOT / "port/linux/vulkan/xgpu_vulkan.c").read_text()
+    text = (ROOT / "port/linux/vulkan/xgpu_vulkan_pipeline.c").read_text()
+    internal = (ROOT / "port/linux/vulkan/xgpu_vulkan_internal.h").read_text()
     # (up to the end of pipeline_compiler_stop: what follows it, before
     # pipeline_build, is the pipelines' own, which the probe does not use)
     code = text[text.index("/* Preparation queues owned native descriptions."):
-                text.index("\n}\n", text.index("static void pipeline_compiler_stop(")) + 3]
+                text.index("\n}\n", text.index("void pipeline_compiler_stop(")) + 3]
     # (less the pipelines' statistics, HALO_VK_PIPELINE_STATS's diagnostic: the driver's, none here)
     stats = code.index("/* HALO_VK_PIPELINE_STATS=1")
     code = code[:stats] + code[code.index("\n}\n", code.index("static void pipeline_stats_log(")) + 3:]
-    entries = text[text.index("struct pipeline_entry\n"):text.index("struct shader_entry\n")]
+    entries = internal[internal.index("struct pipeline_entry\n"):internal.index("struct shader_entry\n")]
     accessors = text[text.index("static struct pipeline_entry *pipeline_find_apart("):
                      text.index("uint64_t xgpu_vulkan_pipeline_count(")]
     source = r'''
@@ -436,6 +437,7 @@ def test_pipeline_worker_presents_during_compile_and_joins(tmp_path):
 #include <string.h>
 #include <stdlib.h>
 #include <unistd.h>
+#define XGPU_VK_HIDDEN static
 typedef uintptr_t VkPipeline;
 typedef uintptr_t VkPipelineCache;
 typedef uintptr_t VkDevice;
@@ -495,6 +497,7 @@ static void host_logf(int level, const char *format, ...)
     (void)level; (void)format;
 }
 static void pipeline_compiler_thread_lower(void) {}
+void xgpu_vulkan_lt2_prepare_progress(uint32_t *done, uint32_t *total) { if (done) *done = 0; if (total) *total = 0; }
 static double seconds_now(void)
 {
     struct timespec now;

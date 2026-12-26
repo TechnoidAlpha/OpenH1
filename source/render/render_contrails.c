@@ -477,6 +477,9 @@ static void render_contrails(
 				if (((1 << definition->render_type) & render_mode_flags) &&
 					contrail->contrail_point_counts[instance_index] >= 2)
 				{
+					/* port: skip classic 2D ribbon draw when rendered in GPU 3D vol effects */
+					if (!render.camera.mirrored && halo_world_rt_vol_contrail_replaced(contrail_index, instance_index))
+						continue;
 					render_contrail(contrail, definition, instance_index);
 				}
 			}

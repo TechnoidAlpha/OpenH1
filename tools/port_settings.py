@@ -1163,18 +1163,18 @@ PAGES = {
              "How much of the screen the menus and the HUD keep inside. Lower it if they are cut off at your "
              "TV's edges. 100% suits a monitor, about 90% a TV.", None),
             (SECTION, "GRAPHICS"),
-            # (Classic or Enhanced, CUSTOM while any setting it chooses is
-            # another value: menu_functions.c's graphics_preset_show; choosing
-            # either sets them all again, as config_write does)
-            ("QUALITY", "display.graphics", [("ENHANCED", "enhanced"), ("CLASSIC", "classic"), ("CUSTOM", "custom")],
-             "Enhanced: smoother edges, sharper textures and shadows, smoother lighting. Classic looks as the "
-             "Xbox did.|Changing one shows CUSTOM.", None),
-            # (display.ray_traced_lighting: Pure Wavefront Path Tracing, where
-            # the graphics card has ray queries: SETTINGS_ROW_WHEN)
-            ("PATH TRACING", "display.ray_traced_lighting", ON_OFF,
-             "Full real-time path-traced lighting, shadows, and reflections. Automatically pairs with NVIDIA DLSS "
-             "Ray Reconstruction or AMD FSR.",
+            # (display.ray_traced_lighting: Classic vs Path Tracing, where the
+            # graphics card has ray queries: SETTINGS_ROW_WHEN)
+            ("GRAPHICS", "display.ray_traced_lighting", [("PATH TRACING (BETA)", "true"), ("CLASSIC", "false")],
+             "Path Tracing (Beta): full real-time path-traced lighting, shadows, and reflections with DLSS/FSR "
+             "(currently in beta). Classic: original 2001 Xbox look and lighting.",
              "desktop android"),
+            ("TIME OF DAY", "display.time_of_day",
+             [("MAP DEFAULT", "default"), ("DAWN", "dawn"), ("MORNING", "morning"), ("HIGH NOON", "noon"),
+              ("GOLDEN HOUR", "golden_hour"), ("SUNSET", "sunset"), ("TWILIGHT", "twilight"),
+              ("DAY CYCLE", "cycle")],
+             "Overrides outdoor sun direction, golden-hour warmth and physical sky lighting in Path Tracing mode. "
+             "Online: the host's choice in Host Controls (unless set to Players' Own).", "desktop android"),
             # (display.battery_saver: port/linux/src/battery_saver.c)
             # (from Interface: port/linux/game/spartan_link.c's row took its place)
             ("HIGH-RES TEXT", "display.high_res_text", ON_OFF,
@@ -1858,34 +1858,34 @@ PAGES = {
              "The performance overlay, the benchmark, and timings and logs of where each frame's time goes, for "
              "finding what slows the game down.", None),
             # (display.temporal_aa: shown where the renderer has a technique,
-            # Vulkan's AMD FSR, and NVIDIA DLSS where its module and an NVIDIA
+            # Vulkan's AMD FSR 4, NVIDIA DLSS 4.5 where its module and an NVIDIA
             # GPU are, and Metal's MetalFX (a row of its own each in the same
             # place: SETTINGS_ROW_WHEN). Advanced Graphics, beside Render
             # Resolution, has no room)
             (SECTION, "UPSCALING"),
-            ("UPSCALER", "display.temporal_aa", [("OFF", "off"), ("AMD FSR", "fsr")],
-             "AMD FSR builds each frame from the frames before it: smooth edges, and a sharp picture at a Render "
-             "Resolution below 100% for more frames. While it is on, it replaces Anti-Aliasing.", "desktop android"),
-            ("UPSCALER", "display.temporal_aa", [("OFF", "off"), ("AMD FSR", "fsr"), ("NVIDIA DLSS", "dlss")],
-             "AMD FSR and NVIDIA DLSS build each frame from the frames before it: smooth edges, and a sharp picture "
-             "at a Render Resolution below 100% for more frames (DLSS at 100% is DLAA). While one is on, it replaces "
+            ("UPSCALER", "display.temporal_aa", [("OFF", "off"), ("FSR 4", "fsr")],
+             "AMD FSR 4 builds each frame from the frames before it: smooth edges, and a sharp picture at a Render "
+             "Resolution below 100% for more frames. While it is on, it replaces Anti-Aliasing.", "desktop"),
+            ("UPSCALER", "display.temporal_aa", [("OFF", "off"), ("DLSS 4.5", "dlss")],
+             "NVIDIA DLSS 4.5 builds each frame from the frames before it: smooth edges, and a sharp picture at a "
+             "Render Resolution below 100% for more frames (DLSS at 100% is DLAA). While it is on, it replaces "
              "Anti-Aliasing.", "desktop", "temporal_aa_dlss"),
             ("UPSCALER", "display.temporal_aa", [("OFF", "off"), ("APPLE METALFX", "metalfx")],
              "Apple MetalFX builds each frame from the frames before it: smooth edges, and a sharp picture at a "
              "Render Resolution below 100% for more frames. While it is on, it replaces Anti-Aliasing.", "desktop",
              "temporal_aa_metalfx"),
-            # (display.temporal_aa_sharpness: FSR's RCAS, after FSR's and
+            # (display.temporal_aa_sharpness: FSR 4's RCAS, after FSR 4's and
             # MetalFX's upscale; where either is, as the Upscaler rows:
             # SETTINGS_ROW_WHEN; DLSS sharpens its own)
             ("SHARPNESS", "display.temporal_aa_sharpness", UPSCALER_SHARPNESS,
-             "How much AMD FSR or Apple MetalFX sharpens its picture, which offsets the softness of a Render "
+             "How much AMD FSR 4 or Apple MetalFX sharpens its picture, which offsets the softness of a Render "
              "Resolution below 100%. Higher is crisper; too high outlines edges. Off adds no sharpening.",
-             "desktop android"),
+             "desktop"),
             # (display.frame_generation: where NVIDIA DLSS Frame Generation can
             # run, an RTX 40 or later with the DLSS add-on: SETTINGS_ROW_WHEN,
             # settings_condition_term's frame_generation_dlss)
-            ("FRAME GENERATION", "display.frame_generation", [("OFF", "off"), ("NVIDIA DLSS", "dlss")],
-             "NVIDIA DLSS Frame Generation draws a frame between each two the game draws, for up to twice the "
+            ("FRAME GENERATION", "display.frame_generation", [("OFF", "off"), ("DLSS 4.5", "dlss")],
+             "NVIDIA DLSS 4.5 Frame Generation draws a frame between each two the game draws, for up to twice the "
              "frames on screen. Input stays at the game's own frame rate, plus about half a frame. Needs an "
              "Upscaler on; best at 60 frames a second or more.", "desktop"),
             # (display.dynamic_resolution: d3d8_device.c's
@@ -2799,7 +2799,7 @@ SETTINGS_SEARCH_WORDS = {
     "intro": ["movies"],
     "lag": ["low_latency"],
     "monitor": ["monitor", "mode", "resolution", "refresh_rate"],
-    "preset": ["graphics"],
+    "preset": ["ray_traced_lighting"],
 }
 # words that find no row but a place in the game that is not Settings': the
 # words, and what the search says for them under "No settings match"
@@ -3352,9 +3352,9 @@ SETTINGS_ROW_WHEN = {
     # those the mode does not use dimmed: GOAT_ROW_ENABLED)
     "resolution": "!mode=windowed goat_menus", "window_size": "mode=windowed goat_menus",
     # (Render Resolution's AUTO where Metal has MetalFX: settings_condition_term's temporal_metalfx)
-    # (... and AUTO with standard upscaling modes where Vulkan has FSR or DLSS: temporal_upscale)
-    "render_resolution": "!temporal_metalfx+!temporal_upscale", "render_resolution_metalfx": "temporal_metalfx",
-    "render_resolution_dlss": "temporal_upscale+!temporal_metalfx",
+    # (... and AUTO with standard upscaling modes where Vulkan has FSR 4 or DLSS: temporal_upscale / temporal_dlss)
+    "render_resolution": "!temporal_metalfx+!temporal_upscale+!temporal_dlss", "render_resolution_metalfx": "temporal_metalfx",
+    "render_resolution_dlss": "temporal_upscale+!temporal_metalfx temporal_dlss+!temporal_metalfx",
     "refresh_rate": "mode=fullscreen+refresh_rates goat_menus+refresh_rates",
     "hud_button_style": "high_res_hud=true",
     # (with vsync on the display paces the frames)
@@ -3376,11 +3376,13 @@ SETTINGS_ROW_WHEN = {
     # (display.soft_particles: where the renderer draws it, Vulkan's;
     # settings_condition_term's soft_effects)
     "soft_particles": "soft_effects+!vr",
-    # (display.temporal_aa: where the renderer upscales, Vulkan's AMD FSR;
-    # with NVIDIA DLSS too where the renderer has it, its own row:
-    # settings_condition_term's temporal_upscale and temporal_dlss; Metal's
-    # MetalFX, temporal_metalfx; not in the headset)
-    "temporal_aa": "temporal_upscale+!temporal_dlss+!vr", "temporal_aa_dlss": "temporal_dlss+!vr",
+    # (display.temporal_aa: where the renderer upscales, Vulkan's AMD FSR 4
+    # when AMD's DLLs and an eligible AMD GPU are present, or NVIDIA DLSS 4.5
+    # where its module and an NVIDIA GPU are present: settings_condition_term's
+    # temporal_upscale and temporal_dlss; Metal's MetalFX, temporal_metalfx;
+    # not in the headset)
+    "temporal_aa": "temporal_upscale+!temporal_dlss+!vr",
+    "temporal_aa_dlss": "temporal_dlss+!vr",
     "temporal_aa_metalfx": "temporal_metalfx+!vr",
     # (display.anti_aliasing's best choice marked: a computer's SMAA, the
     # phone's (iOS's) and the headset's MSAA 2x; Android's row its own)
@@ -3391,6 +3393,7 @@ SETTINGS_ROW_WHEN = {
     "frame_generation": "frame_generation_dlss+!vr",
     # (the renderer has ray queries: settings_condition_term's ray_queries)
     "ray_traced_lighting": "ray_queries",
+    "time_of_day": "ray_queries",
     # (the renderer draws display.contact_shadows: settings_condition_term's contact_drawn)
     "contact_shadows": "contact_drawn+!vr",
     # (the Mac's display paces its frames already)
@@ -3419,6 +3422,7 @@ SETTINGS_ROW_ENABLED = {
     # kept: settings_condition_term's rt_lighting_on, lt_lights.c's
     # lt_lights_pass_chosen)
     "ambient_occlusion": "!rt_lighting_on",
+    "time_of_day": "rt_lighting_on",
     # (the flick's time while the flick stick is on)
     "flick_stick_time": "flick_stick=true",
     # (the color filter's strength while a filter is chosen)
@@ -10393,8 +10397,7 @@ GOAT_TABS = [
                                  ("video_settings/frame_rate", "max_fps", "FRAME RATE LIMIT"),
                                  ("video_settings/frame_rate", "menu_max_fps", "MENU FRAME LIMIT"),
                                  ("video_settings/frame_rate", "low_latency")])], []),
-    ("GRAPHICS", [("QUALITY", [("video_settings", "graphics", "GRAPHICS PRESET"),
-                               ("video_settings", "ray_traced_lighting"),
+    ("GRAPHICS", [("QUALITY", [("video_settings", "ray_traced_lighting", "GRAPHICS MODE"),
                                ("video_settings/frame_rate", "temporal_aa"),
                                ("video_settings/frame_rate", "temporal_aa_dlss"),
                                ("video_settings/frame_rate", "temporal_aa_metalfx"),
@@ -10419,7 +10422,8 @@ GOAT_TABS = [
                                 ("video_settings/advanced", "per_pixel_lighting", "PER-PIXEL LIGHTING"),
                                 ("video_settings/advanced", "smooth_lightmaps"),
                                 ("video_settings/advanced", "dynamic_lights"),
-                                ("video_settings/advanced", "ambient_occlusion")]),
+                                ("video_settings/advanced", "ambient_occlusion"),
+                                ("video_settings", "time_of_day")]),
                   ("MOTION", [("video_settings/advanced", "interpolation"),
                               ("network_setup/gameplay", "sim_rate", "GAME TICK RATE"),
                               ("network_setup/gameplay", "enhanced_animations", "ENHANCED ANIMATIONS"),

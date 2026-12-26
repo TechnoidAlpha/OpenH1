@@ -3161,10 +3161,78 @@ int render_interpolation_object_rt_keyframes(
 	}
 
 	/* Vehicles with rotating sub-step frames or newest-step prediction blend in
-	the vehicle frame rather than linear world TRS: fall back to CPU poses. */
+	the vehicle frame rather than linear world TRS. Rather than returning 0 and
+	falling back to CPU poses (which go through world_rt_pose_same / rt_skinning_same
+	epsilon gates and lag the hull by several mm on wide vehicles like the Scorpion),
+	upload the exact current-frame blended pose as a SNAP keyframe so the GPU skins
+	the exact rasterized hull with zero TLAS misalignment. */
 	if (!jumped && (render_interpolation_newest_frame(object_index, frames, &frame, &newest_correction) ||
 		render_interpolation_substep_frame(object_index, frames, &frame)))
-		return 0;
+	{
+		real_matrix4x3 const *blended = render_interpolation_object_between(object_index);
+		struct interpolation_rotation blended_rotations[MAXIMUM_INTERPOLATED_NODES];
+		real zero_offset[3];
+
+		if (!blended)
+			return 0;
+		for (node_index = 0; node_index < expected_nodes; node_index++)
+		{
+			rotation_from_matrix(&blended[node_index], &blended_rotations[node_index]);
+			if (!blended_rotations[node_index].is_rotation)
+				return 0;
+		}
+		zero_offset[0] = zero_offset[1] = zero_offset[2] = 0.0f;
+		*out_tick = 0xFFFFFFFFUL;
+		*out_flags = 2u;
+		*out_t_frac = 1.0f;
+		out_pos_offset[0] = 0.0f;
+		out_pos_offset[1] = 0.0f;
+		out_pos_offset[2] = 0.0f;
+		render_interpolation_trs_mat3x4(&blended[0], &blended[0],
+			&blended_rotations[0].quaternion, &blended_rotations[0].quaternion,
+			1.0f, TRUE, zero_offset, out_root_transform);
+		for (extra_index = 0; extra_index < extra_count; extra_index++)
+		{
+			unsigned char node = extra_nodes[extra_index];
+
+			if ((short)node < expected_nodes)
+			{
+				render_interpolation_trs_mat3x4(&blended[node], &blended[node],
+					&blended_rotations[node].quaternion, &blended_rotations[node].quaternion,
+					1.0f, TRUE, zero_offset, extra_out[extra_index]);
+			}
+			else
+			{
+				memcpy(extra_out[extra_index], out_root_transform, sizeof(extra_out[extra_index]));
+			}
+		}
+		if (out_prev_trs && out_curr_trs)
+		{
+			for (node_index = 0; node_index < expected_nodes; node_index++)
+			{
+				out_prev_trs[node_index][0] = (float)blended_rotations[node_index].quaternion.i;
+				out_prev_trs[node_index][1] = (float)blended_rotations[node_index].quaternion.j;
+				out_prev_trs[node_index][2] = (float)blended_rotations[node_index].quaternion.k;
+				out_prev_trs[node_index][3] = (float)blended_rotations[node_index].quaternion.w;
+				out_prev_trs[node_index][4] = (float)blended[node_index].position.x;
+				out_prev_trs[node_index][5] = (float)blended[node_index].position.y;
+				out_prev_trs[node_index][6] = (float)blended[node_index].position.z;
+				out_prev_trs[node_index][7] = (float)blended[node_index].scale;
+
+				out_curr_trs[node_index][0] = out_prev_trs[node_index][0];
+				out_curr_trs[node_index][1] = out_prev_trs[node_index][1];
+				out_curr_trs[node_index][2] = out_prev_trs[node_index][2];
+				out_curr_trs[node_index][3] = out_prev_trs[node_index][3];
+				out_curr_trs[node_index][4] = out_prev_trs[node_index][4];
+				out_curr_trs[node_index][5] = out_prev_trs[node_index][5];
+				out_curr_trs[node_index][6] = out_prev_trs[node_index][6];
+				out_curr_trs[node_index][7] = out_prev_trs[node_index][7];
+			}
+			if (out_uploaded)
+				*out_uploaded = 1;
+		}
+		return 1;
+	}
 
 	/* Lazily cache snapshot quaternions once per tick (same as render_interpolation_object_between). */
 	for (snapshot = 0; snapshot < 2; snapshot++)
@@ -3289,7 +3357,12 @@ real render_interpolation_unit_camouflage(long unit_index, real *super_amount)
 		*super_amount = record->camouflage[2][1];
 		return record->camouflage[2][0];
 	}
-	unit = unit_get(unit_index);
+	unit = unit_try_and_get(unit_index);
+	if (!unit)
+	{
+		*super_amount = 0.0f;
+		return 0.0f;
+	}
 	*super_amount = unit->unit.active_camouflage_super_amount;
 	return unit->unit.active_camouflage;
 }
@@ -3783,8 +3856,9 @@ static short render_interpolation_direct(
 	}
 	perspective = director_get_perspective(local_player_index);
 	/* (off in a game whose host says so, a 2V2 Classic game's, whatever the
-	setting: network_standard_direct_camera_allowed) */
-	if (!enabled || !network_standard_direct_camera_allowed() ||
+	setting: network_standard_direct_camera_allowed; also off during Theater
+	demo playback so recorded 30 Hz facing blends smoothly between ticks) */
+	if (!enabled || demo_playing() || !network_standard_direct_camera_allowed() ||
 		(perspective != _director_perspective_first_person && perspective != _director_perspective_third_person) ||
 		director_inhibited_facing(local_player_index) ||
 		cinematic_in_progress())

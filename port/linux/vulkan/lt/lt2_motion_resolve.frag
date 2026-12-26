@@ -40,35 +40,64 @@ const float GUIDES_MOTION_RANGE = 0.25;
 
 void main()
 {
+    // Wave 73B: bounds.y > 0.5 indicates drawn_written == 0 (no D3D8 motion objects drawn),
+    // skipping textureSize + texelFetch(objects_texture) and early-exiting on cut frames
+    // before touching depth_texture.
+    bool no_objects = bounds.y > 0.5;
+    if (no_objects && motion.w == 0.0)
+    {
+        result = vec4(0.0);
+        return;
+    }
     ivec2 texel = ivec2(gl_FragCoord.xy);
-    ivec2 obj_size = textureSize(objects_texture, 0);
-    vec4 object = (obj_size.x > 1 || obj_size.y > 1) ? texelFetch(objects_texture, texel, 0) : vec4(0.0);
     float depth = texelFetch(depth_texture, texel, 0).r;
     float tol = max(1.5e-7, depth * 1.0e-6);
-    if (object.w > 0.5 && abs(object.z - depth) <= tol)
+    if (!no_objects)
     {
-        result = vec4(object.xy, 0.0, 1.0);
-        return;
+        ivec2 obj_size = textureSize(objects_texture, 0);
+        if (obj_size.x > 1 || obj_size.y > 1)
+        {
+            vec4 object = texelFetch(objects_texture, texel, 0);
+            if (object.w > 0.5 && abs(object.z - depth) <= tol)
+            {
+                result = vec4(object.xy, 0.0, 1.0);
+                return;
+            }
+        }
     }
     if (motion.w == 0.0)
     {
         result = vec4(0.0);
         return;
     }
-    float pdepth = texelFetch(prepass_depth, texel, 0).r;
-    if (abs(pdepth - depth) <= tol)
+    // Exact far-plane sky pixels always have prepass_inputs.z == 0 (no dynamic models/FP);
+    // skip the 16 B/px prepass_inputs fetch and reproject directly at far-plane depth.
+    // bounds.x > 0.5 indicates prepass_depth aliases depth_texture (skip duplicate fetch).
+    float sky_depth = motion.z != 0.0 ? 0.0 : 1.0;
+    if (depth != sky_depth)
     {
-        uvec4 inp = texelFetch(prepass_inputs, texel, 0);
-        if ((inp.y & (INPUT_PRESENT | INPUT_LIGHTMAP)) == INPUT_PRESENT)
+        bool depth_matches = (bounds.x > 0.5) || (abs(texelFetch(prepass_depth, texel, 0).r - depth) <= tol);
+        if (depth_matches)
         {
-            uint word = texelFetch(prepass_guides, texel, 0).w;
-            if (word != 0u)
+            uvec4 inp = texelFetch(prepass_inputs, texel, 0);
+            if (inp.z != 0u && inp.w != 0u)
             {
-                // guides.w packs (now - before) * vec2(0.5, -0.5) / GUIDES_MOTION_RANGE;
-                // motion_resolve outputs (before - now) * vec2(0.5, -0.5).
-                vec2 moved = -unpackSnorm2x16(word ^ GUIDES_MOTION_FLIP) * GUIDES_MOTION_RANGE;
-                result = vec4(moved, 0.0, 1.0);
-                return;
+                uint word = texelFetch(prepass_guides, texel, 0).w;
+                if (word != 0u)
+                {
+                    // guides.w packs (now - before) * vec2(0.5, -0.5) / GUIDES_MOTION_RANGE;
+                    // motion_resolve outputs (before - now) * vec2(0.5, -0.5).
+                    vec2 moved = -unpackSnorm2x16(word ^ GUIDES_MOTION_FLIP) * GUIDES_MOTION_RANGE;
+                    result = vec4(moved, 0.0, 1.0);
+                    return;
+                }
+                // First-person weapon pixels use FP depth range [0.9..1.0] (reversed-Z) and FP FOV:
+                // never fall through to world-camera reproject0..3, which produces wild bogus MVs.
+                if ((inp.w & 0xFFFFu) == 65535u)
+                {
+                    result = vec4(0.0, 0.0, 0.0, 1.0);
+                    return;
+                }
             }
         }
     }

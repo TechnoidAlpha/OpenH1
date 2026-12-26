@@ -434,6 +434,7 @@ static boolean host_ctrl_game_row_is_spinner(short game_row)
 	case _host_game_spartan_link:
 	case _host_game_lobby_text_chat:
 	case _host_game_lobby_voice_chat:
+	case _host_game_time_of_day:
 		return TRUE;
 	default:
 		return FALSE;

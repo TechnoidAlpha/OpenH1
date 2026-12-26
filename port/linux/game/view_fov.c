@@ -404,6 +404,32 @@ real render_fov_authored_vertical(short local_player_index)
 	return authored_vertical[local_player_index];
 }
 
+/* port: when seated in a first-person vehicle seat (e.g. Pelican passenger bay,
+Warthog passenger, Shade turret), the 2001 Xbox near-clip plane (0.0625 wu ->
+28 cm corner reach at 16:9) slices straight through cramped vehicle bulkheads.
+Pull corner reach in to 0.02 wu (~6 cm), matching first_person_legs on foot at
+zero depth-precision cost on Vulkan/Metal reversed 32-bit float depth. */
+real render_seated_first_person_near_reach(short local_player_index)
+{
+	long unit_index;
+	struct unit_datum *unit;
+
+	if (local_player_index < 0 || local_player_index >= MAXIMUM_LOCAL_PLAYERS)
+		return 0.0f;
+	if (director_get_perspective(local_player_index) != _director_perspective_first_person)
+		return 0.0f;
+	unit_index = player_control_get_unit_index(local_player_index);
+	if (unit_index == NONE)
+		return 0.0f;
+	unit = unit_try_and_get(unit_index);
+	if (!unit || TEST_FLAG(unit->object.damage_flags, _object_dead_bit) ||
+		unit->object.parent_object_index == NONE)
+	{
+		return 0.0f;
+	}
+	return 0.02f;
+}
+
 real render_fov_reticle_scale(short local_player_index)
 {
 	if (local_player_index < 0 || local_player_index >= MAXIMUM_LOCAL_PLAYERS ||

@@ -12,7 +12,7 @@
 //   mesh      4 words at RT_HIT_MESH + mesh * 4: corners' first word, attributes', triangles' materials (16-bit, two
 //             a word, first low), opaque triangles' count (lt/material.glsl's mesh record)
 //   material  16 words at HIT_MATERIALS + m * 16 (the approximate path, indirect.glsl)
-//   eval      32 words at HIT_EVALS + m * 32 (class and bits, six texture slots into the one 512-slot array, scales,
+//   eval      32 words at HIT_EVALS + m * 32 (class and bits, six texture slots into the one 1024-slot array, scales,
 //             colours: xgpu_stream.h's struct xgpu_world_rt_material_eval); its frame 8 words at HIT_EVAL_FRAMES
 //   colours   per built instance: first and count, then (material, self-illumination, change colour) entries
 // New here, after the glows (RT_HIT_GLOWS' copies) and before the meshes' data (RT_HIT_DATA): below.
@@ -32,11 +32,11 @@
 //   SCENE_MESH      per mesh id (one copy, written as the mesh is made)
 //   SCENE_INSTANCE  per built instance of each scene's copy, the copies one after another
 
-// the most instances a scene holds (xgpu_stream.h's XGPU_STREAM_WORLD_AO_INSTANCES_MAXIMUM), texture slots
-// (XGPU_WORLD_RT_TEXTURES) and meshes (XGPU_STREAM_WORLD_AO_MESHES): the stream's formats', asserted by
-// xgpu_vulkan_rt.c
-#define SCENE_INSTANCES_MOST 4096u
-#define SCENE_TEXTURE_SLOTS 512u
+// the most built instances a scene holds (game given instances <= XGPU_STREAM_WORLD_AO_INSTANCES_MAXIMUM plus
+// instanced Layer 3 terrain clutter prototypes), texture slots (XGPU_WORLD_RT_TEXTURES) and meshes
+// (XGPU_STREAM_WORLD_AO_MESHES): asserted by xgpu_vulkan_rt.c
+#define SCENE_INSTANCES_MOST 8192u
+#define SCENE_TEXTURE_SLOTS 1024u
 #define SCENE_MESHES 4096u
 
 // ---------- SCENE_TEXTURE: one a texture slot, 2 words at SCENE_TEXTURE_OFFSET + slot * SCENE_TEXTURE_WORDS
@@ -99,9 +99,11 @@
 #define SCENE_INSTANCE_PREV_TRANSFORM 0u
 // word 12: previous-frame skinned output word offset plus 1 in hit_skinned_prev (set 1, binding 3), or 0 if rigid
 #define SCENE_INSTANCE_PREV_SKINNED 12u
-// word 13: previous-frame flags (SCENE_INSTANCE_PREV_*_BIT)
+// word 13: previous-frame flags (bit 0: SCENE_INSTANCE_PREV_VALID_BIT; bits 16..31: rock_index + 1u when
+// SCENE_INSTANCE_ROCK_BIT is set, 0 = none)
 #define SCENE_INSTANCE_PREV_FLAGS 13u
-// word 14: mesh id | (kind << 16), where kind is 0=structure, 1=model, 2=first_person, 3=glow/non-primary
+// word 14: mesh id | (kind << 16), where kind is 0=structure, 1=model, 2=first_person, 3=glow/non-primary,
+// 4=player_1p_legs
 #define SCENE_INSTANCE_PREV_MESH_KIND 14u
 // word 15: owner custom index, matching inputs.w
 #define SCENE_INSTANCE_PREV_OWNER 15u
@@ -109,6 +111,8 @@
 #define SCENE_INSTANCE_PREV_RESERVED1 SCENE_INSTANCE_PREV_OWNER
 // bit 0: instance matched a previous-frame entry by SCENE_INSTANCE_OBJECT (0 on first frame, where prev == curr)
 #define SCENE_INSTANCE_PREV_VALID_BIT 1u
+// bits 16..31 of SCENE_INSTANCE_PREV_FLAGS: rock_index + 1u when SCENE_INSTANCE_ROCK_BIT is set (0 = none)
+#define SCENE_INSTANCE_PREV_ROCK_SHIFT 16u
 
 // its flags:
 // (engine-still) its nodes can never move, from the tags: structure; scenery, sound scenery or a light fixture with
@@ -127,6 +131,16 @@
 // Bits 4-15 of a GLOW mesh hold its original submitted instance index, the key to its current draw records.
 #define SCENE_INSTANCE_GLOW_INDEX_SHIFT 4u
 #define SCENE_INSTANCE_GLOW_INDEX_MASK 0xfffu
+// (engine-still, bit 16) non-skinned rigid object safe for world-space SHaRC caching this frame
+// (stationary since previous frame, or large non-rotating architectural machine translating slowly)
+#define SCENE_INSTANCE_SHARC_BIT (1u << 16)
+// (gpu-feed, bits 20-22) per-instance culling & rock-collar metadata:
+// bit 20: mesh has at least one two-sided material
+#define SCENE_INSTANCE_TWO_SIDED_BIT (1u << 20)
+// bit 21: 3x3 object-to-world transform has negative determinant (mirrored winding)
+#define SCENE_INSTANCE_NEG_DET_BIT   (1u << 21)
+// bit 22: grounded rock scenery instance; upper 16 bits of SCENE_INSTANCE_PREV_FLAGS carry (rock_index + 1u)
+#define SCENE_INSTANCE_ROCK_BIT      (1u << 22)
 // (16-31 reserved for the owners above in this order: engine-still 16-19, gpu-feed 20-23,
 // bindless 24-27)
 
@@ -153,7 +167,8 @@
 #define SCENE_LIGHT_POWER 2u      // its power or colour differs
 #define SCENE_LIGHT_PLACE 4u      // its position, frame, cone or range differs
 #define SCENE_LIGHT_STILL 8u      // STILL_FLAG given and never seen to change this map
-#define SCENE_LIGHT_DEMOTED 16u   // STILL_FLAG given but seen to change: sticky for the map
+#define SCENE_LIGHT_DEMOTED 16u       // STILL_FLAG given but seen to change: sticky for the map
+#define SCENE_LIGHT_DEMOTED_PLACE 32u // STILL_FLAG given and its place, kind or gel changed: sticky for the map
 
 #if !defined(GL_SPIRV) && !defined(VULKAN)
 // ---------- C alone

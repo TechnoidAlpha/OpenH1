@@ -19,19 +19,21 @@ client's own objects take the upper half of the object array).
 
 The Xbox game state is 0x345000 bytes at 0x80061000 and ends where the tag
 cache begins (0x803A6000). Cache files are linked to that tag cache address,
-so the game state cannot grow in place. The native builds put a 16 MB game
+so the game state cannot grow in place. The native builds put a 22 MB game
 state above the tag cache (which ends at 0x819A6000), inside the Xbox memory
 window (0x80000000-0xA0000000: port/linux/src/platform.h) and below
 everything the window hands out top-down (texture and sound caches,
 Direct3D resources).
 
-The CPU part holds about 17.2 MB of pools at the sizes below (the Xbox pools
-fill 3,165,260 of its 0x305000 bytes); the GPU part holds only the decal
-vertices, as on the Xbox. A change to a pool's size changes the game state's
-layout: saved games of builds before it no longer load. */
+The CPU part holds about 18.7 MB of pools at the sizes below plus ~1.2 MB of
+unused tail reserved by MCC maps for extended script stacks, object names, and
+campaign/grenade checkpoint slots (mcc_checkpoint.c, mcc_script_threads.inl;
+the Xbox pools fill 3,165,260 of its 0x305000 bytes). The GPU part holds only
+the decal vertices, as on the Xbox. A change to a pool's size changes the game
+state's layout: saved games of builds before it no longer load. */
 
 #define HALO_PORT_GAME_STATE_BASE_ADDRESS 0x81A00000 /* (0x80061000) */
-#define HALO_PORT_GAME_STATE_CPU_SIZE 0x13C0000 /* (0x305000) */
+#define HALO_PORT_GAME_STATE_CPU_SIZE 0x1540000 /* (0x305000) */
 #define HALO_PORT_GAME_STATE_GPU_SIZE 0xC0000 /* (0x40000) */
 #define HALO_PORT_GAME_STATE_SIZE (HALO_PORT_GAME_STATE_CPU_SIZE+HALO_PORT_GAME_STATE_GPU_SIZE)
 

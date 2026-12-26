@@ -34,8 +34,11 @@ openh1_dlss.c is, which includes it (the DLSS add-on: tools/dlss_addon.py).
 /* ---------- the module's calls (its one export, openh1_dlss) */
 
 /* 2: Ray Reconstruction's calls after the first ones (a module of ABI 1
-still gives Super Resolution); 3: Frame Generation's after those */
-#define OPENH1_DLSS_ABI 3
+still gives Super Resolution); 3: Frame Generation's after those;
+4: bias_current_color_mask appended to openh1_dlss_rr_frame;
+5: linear_depth appended to openh1_dlss_rr_create;
+6: jitter_x, jitter_y appended to openh1_dlss_fg_frame */
+#define OPENH1_DLSS_ABI 6
 
 /* an image the feature reads or writes (in the GENERAL layout): its view (a
 depth image's depth alone), size and format */
@@ -76,6 +79,8 @@ struct openh1_dlss_rr_create
 {
 	uint32_t render[2], output[2];
 	int preset;
+	/* (ABI 5) non-zero: depth input is positive linear view-space depth (R32F) */
+	int linear_depth;
 };
 
 /* (ABI 2) a Ray Reconstruction frame: the noisy colour (the lit picture,
@@ -94,6 +99,8 @@ struct openh1_dlss_rr_frame
 	float jitter[2], motion_scale[2];
 	float world_to_view[16], view_to_clip[16];
 	int reset;
+	/* (ABI 4) reactive bias mask for forward transparents/particles/emissives (no view: none) */
+	struct openh1_dlss_image bias_current_color_mask;
 };
 
 /* (ABI 3) a Frame Generation feature: the size of the frames it reads and
@@ -122,6 +129,8 @@ struct openh1_dlss_fg_frame
 	float view_to_clip[16], clip_to_view[16], clip_to_previous[16], previous_to_clip[16];
 	float near_plane, far_plane, field_of_view, aspect;
 	int reset, hdr;
+	/* (ABI 6) active frame's Halton sub-pixel jitter in render pixels ([-0.5, 0.5], 0 when unjittered) */
+	float jitter_x, jitter_y;
 };
 
 struct openh1_dlss
@@ -190,6 +199,9 @@ struct xgpu_vulkan_dlss_device
 	PFN_vkGetDeviceProcAddr get_device_proc_addr;
 	VkPhysicalDeviceMemoryProperties memory;
 	const char *data_folder;
+	/* Non-zero on Turing (RTX 20-series): skip Transformer DLSS Ray Reconstruction by default
+	 * and pair fast DLSS Super Resolution with ReBLUR (HALO_PT_RR=1 overrides). */
+	int skip_rr;
 };
 int xgpu_vulkan_dlss_create(const struct xgpu_vulkan_dlss_device *device);
 /* (the device idle) */
@@ -202,13 +214,24 @@ int xgpu_vulkan_dlss_upscale(int window, const struct xgpu_vulkan_fsr_frame *fra
    whose DLSS upscale has been observed. They live until that view's upscale. */
 struct xgpu_vulkan_dlss_pt_frame
 {
-	struct xgpu_vulkan_image *normal_roughness, *diffuse_albedo, *specular_albedo, *hit_distance;
+	struct xgpu_vulkan_image *normal_roughness, *diffuse_albedo, *specular_albedo, *hit_distance, *pre_transp, *denoised,
+		*linear_depth;
 	float camera[4][4];
 	int32_t rectangle[4];
 	int reset;
+	int linear_output;
 };
 int xgpu_vulkan_dlss_pt_enabled(const int32_t rectangle[4], uint32_t width, uint32_t height);
+int xgpu_vulkan_dlss_rr_available(void);
+int xgpu_vulkan_dlss_rr_prepare(void);
 void xgpu_vulkan_dlss_pt_frame(const struct xgpu_vulkan_dlss_pt_frame *frame);
+void xgpu_vulkan_dlss_rr_output_size(uint32_t *width, uint32_t *height);
+/* When RR wrote linear HDR into its read-only denoised image (skipping 4K rr_transfer encode),
+ * post-process (weather/blasts/bloom/sun_flare) reads linear_source and writes final gamma-2.2 into target. */
+int xgpu_vulkan_dlss_rr_take_linear(struct xgpu_vulkan_image *target, struct xgpu_vulkan_image **out_source,
+	struct xgpu_vulkan_image **out_albedo);
+int xgpu_vulkan_dlss_rr_linear_pending(void);
+void xgpu_vulkan_dlss_rr_flush_linear(struct xgpu_vulkan_image *target);
 
 /* ---------- Frame Generation (display.frame_generation "dlss":
 xgpu_vulkan_framegen.h's generator) */

@@ -1,0 +1,122 @@
+// LT2_PT_PRIMARY_SHADE_ACTORS.COMP
+//
+// Wave 17B+: Lean Relief / Rubber-Metal Primary Compute Shade (Bucket 5: Relief/Rubber-Metal).
+//
+// Dispatched via vkCmdDispatchIndirect (shade_indirect.buckets[5].cmd) strictly over 8x8 tiles
+// queued by lt2_visbuf_classify.comp with a precomputed 64-bit pixel mask.
+// Compiles ONLY material_relief.glsl on PBR_DOMAIN_SOSO / PBR_DOMAIN_SENV_ON_MODEL (zero
+// fp_weapon_finish, zero actor_human/jackal/chief, zero PBR_DOMAIN_SENV, zero terrain/arch).
+
+#version 460
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_EXT_samplerless_texture_functions : require
+#extension GL_GOOGLE_include_directive : require
+
+#define HIT_TEXTURES 1024u
+#define MATERIAL_NO_HITS
+#define MATERIAL_PT ((primary_u.counts.z & 1u) != 0u)
+#define PBR_EVAL_MODEL_ONLY
+#define PBR_EVAL_NO_CLUTTER
+#define PBR_EVAL_NO_SCENERY
+#define PBR_EVAL_NO_TERRAIN
+#define PBR_EVAL_NO_ARCH
+#define PBR_EVAL_NO_CHIEF
+#define PBR_EVAL_NO_TRACK4
+#define SHADE_BUCKET_INDEX 5u
+#define SHADE_BUCKET_COUNT 16u
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(push_constant) uniform ShadePush
+{
+    uint tile_cap;
+    uint pad0;
+    uint pad1;
+    uint pad2;
+} shade_pc;
+
+layout(set = 0, binding = 0, std140) uniform PrimaryUniforms
+{
+    vec4 camera[4];
+    ivec4 corners;
+    ivec4 rectangle;
+    uvec4 scene_at;
+    vec4 world_to_clip[4];
+    vec4 prev_world_to_clip[4];
+    vec4 frustum[6];
+    vec4 depth_motion;
+    uvec4 counts;
+    vec4 fp_camera[4];
+    vec4 fp_world_to_clip[4];
+    vec4 fp_prev_world_to_clip[4];
+    vec4 fp_depth_range;
+} primary_u;
+
+layout(set = 0, binding = 2, rgba32ui) uniform writeonly uimage2D out_inputs;
+layout(set = 0, binding = 3, rgba32ui) uniform writeonly uimage2D out_guides;
+layout(set = 0, binding = 4) uniform writeonly image2D out_diffuse;
+layout(set = 0, binding = 6) uniform writeonly image2D out_emission;
+layout(set = 0, binding = 9) uniform utexture2D in_visbuf;
+layout(set = 0, binding = 10, std430) readonly buffer ShadeTileQueue
+{
+    uint words[];
+} shade_tiles;
+
+struct BucketIndirect
+{
+    uvec4 cmd;
+    uvec4 pad[3];
+};
+
+layout(set = 0, binding = 13, std430) readonly buffer ShadeDispatchIndirect
+{
+    BucketIndirect buckets[SHADE_BUCKET_COUNT];
+} shade_indirect;
+layout(set = 0, binding = 14, std430) readonly buffer PbrMaterials
+{
+    uint words[];
+} pbr_mat_buf;
+
+layout(set = 1, binding = 0, std430) readonly buffer HitTable
+{
+    uint words[];
+} table;
+layout(set = 1, binding = 1) uniform sampler2D hit_textures[HIT_TEXTURES];
+layout(set = 1, binding = 2, std430) readonly buffer HitSkinned
+{
+    uint words[];
+} hit_skinned;
+layout(set = 1, binding = 3, std430) readonly buffer HitSkinnedPrev
+{
+    uint words[];
+} hit_skinned_prev;
+
+#define PBR_MAT_WORD(mat_id, w) (pbr_mat_buf.words[((mat_id) << 5u) + (w)])
+
+#include "camera.glsl"
+#include "material.glsl"
+#include "pt_eval_surface.glsl"
+
+void main()
+{
+    uint tile_idx = gl_WorkGroupID.y * 65535u + gl_WorkGroupID.x;
+    uvec4 ind = shade_indirect.buckets[SHADE_BUCKET_INDEX].cmd;
+    uint tile_count = min((ind.y > 1u) ? ind.w : ind.x, shade_pc.tile_cap);
+    if (tile_idx >= tile_count)
+        return;
+
+    uint base = (SHADE_BUCKET_INDEX * shade_pc.tile_cap + tile_idx) * 3u;
+    uint lid = gl_LocalInvocationIndex;
+    uint mask = (lid < 32u) ? shade_tiles.words[base + 1u] : shade_tiles.words[base + 2u];
+    if ((mask & (1u << (lid & 31u))) == 0u)
+        return;
+
+    uint packed = shade_tiles.words[base + 0u];
+    uvec2 wg = uvec2(packed & 0xFFFFu, packed >> 16u);
+    ivec2 pixel = ivec2(wg * 8u + gl_LocalInvocationID.xy) + primary_u.rectangle.xy;
+
+    uvec2 vis = texelFetch(in_visbuf, pixel, 0).xy;
+    bool is_fp = (vis.x & 0x80000000u) != 0u;
+    uint built_id = (vis.x & 0x7FFFFFFFu) - 1u;
+    pt_eval_surface(pixel, built_id, vis.y, is_fp);
+}

@@ -574,8 +574,13 @@ static void *rr_create(VkCommandBuffer commands, const struct openh1_dlss_rr_cre
 	NVSDK_NGX_Handle *handle = NULL;
 	NVSDK_NGX_PerfQuality_Value mode;
 	NVSDK_NGX_Result result;
-	int flags = NVSDK_NGX_DLSS_Feature_Flags_MVLowRes | NVSDK_NGX_DLSS_Feature_Flags_DepthInverted |
-		NVSDK_NGX_DLSS_Feature_Flags_IsHDR;
+	const char *ae_env = getenv("HALO_PT_RR_AUTO_EXPOSURE");
+	int auto_exp = !(ae_env && strcmp(ae_env, "0") == 0);
+	int linear_depth = create->linear_depth != 0;
+	int flags = NVSDK_NGX_DLSS_Feature_Flags_MVLowRes |
+		(linear_depth ? 0 : NVSDK_NGX_DLSS_Feature_Flags_DepthInverted) |
+		NVSDK_NGX_DLSS_Feature_Flags_IsHDR |
+		(auto_exp ? NVSDK_NGX_DLSS_Feature_Flags_AutoExposure : 0);
 	size_t index;
 
 	if (!module.ready || !module.rr_ready || !create->render[0] || !create->render[1] || !create->output[0] ||
@@ -597,7 +602,8 @@ static void *rr_create(VkCommandBuffer commands, const struct openh1_dlss_rr_cre
 		NVSDK_NGX_DLSS_Denoise_Mode_DLUnified);
 	NVSDK_NGX_Parameter_SetUI(module.parameters, NVSDK_NGX_Parameter_DLSS_Roughness_Mode,
 		NVSDK_NGX_DLSS_Roughness_Mode_Packed);
-	NVSDK_NGX_Parameter_SetUI(module.parameters, NVSDK_NGX_Parameter_Use_HW_Depth, NVSDK_NGX_DLSS_Depth_Type_HW);
+	NVSDK_NGX_Parameter_SetUI(module.parameters, NVSDK_NGX_Parameter_Use_HW_Depth,
+		linear_depth ? NVSDK_NGX_DLSS_Depth_Type_Linear : NVSDK_NGX_DLSS_Depth_Type_HW);
 	result = NVSDK_NGX_VULKAN_CreateFeature1(module.device, commands, NVSDK_NGX_Feature_RayReconstruction,
 		module.parameters, &handle);
 	/* (the denoise mode off again for Super Resolution's next feature: the
@@ -619,7 +625,7 @@ static void *rr_create(VkCommandBuffer commands, const struct openh1_dlss_rr_cre
 static int rr_evaluate(VkCommandBuffer commands, void *feature, const struct openh1_dlss_rr_frame *frame)
 {
 	NVSDK_NGX_Parameter *parameters = module.parameters;
-	NVSDK_NGX_Resource_VK color, diffuse_albedo, specular_albedo, normals, depth, motion, hit_distance, output;
+	NVSDK_NGX_Resource_VK color, diffuse_albedo, specular_albedo, normals, depth, motion, hit_distance, bias_mask, output;
 	NVSDK_NGX_Result result;
 	const uint32_t *corner = frame->corner;
 
@@ -632,6 +638,7 @@ static int rr_evaluate(VkCommandBuffer commands, void *feature, const struct ope
 	depth = resource(&frame->depth, 0);
 	motion = resource(&frame->motion, 0);
 	hit_distance = resource(&frame->specular_hit_distance, 0);
+	bias_mask = resource(&frame->bias_current_color_mask, 0);
 	output = resource(&frame->output, 1);
 	NVSDK_NGX_Parameter_SetVoidPointer(parameters, NVSDK_NGX_Parameter_Color, &color);
 	NVSDK_NGX_Parameter_SetVoidPointer(parameters, NVSDK_NGX_Parameter_Output, &output);
@@ -645,7 +652,8 @@ static int rr_evaluate(VkCommandBuffer commands, void *feature, const struct ope
 		frame->specular_hit_distance.view ? &hit_distance : NULL);
 	NVSDK_NGX_Parameter_SetVoidPointer(parameters, NVSDK_NGX_Parameter_TransparencyMask, NULL);
 	NVSDK_NGX_Parameter_SetVoidPointer(parameters, NVSDK_NGX_Parameter_ExposureTexture, NULL);
-	NVSDK_NGX_Parameter_SetVoidPointer(parameters, NVSDK_NGX_Parameter_DLSS_Input_Bias_Current_Color_Mask, NULL);
+	NVSDK_NGX_Parameter_SetVoidPointer(parameters, NVSDK_NGX_Parameter_DLSS_Input_Bias_Current_Color_Mask,
+		frame->bias_current_color_mask.view ? &bias_mask : NULL);
 	NVSDK_NGX_Parameter_SetVoidPointer(parameters, NVSDK_NGX_Parameter_DLSS_WORLD_TO_VIEW_MATRIX,
 		(void *)frame->world_to_view);
 	NVSDK_NGX_Parameter_SetVoidPointer(parameters, NVSDK_NGX_Parameter_DLSS_VIEW_TO_CLIP_MATRIX,
@@ -669,6 +677,8 @@ static int rr_evaluate(VkCommandBuffer commands, void *feature, const struct ope
 	NVSDK_NGX_Parameter_SetUI(parameters, NVSDK_NGX_Parameter_DLSS_Input_Normals_Subrect_Base_Y, corner[1]);
 	NVSDK_NGX_Parameter_SetUI(parameters, NVSDK_NGX_Parameter_DLSSD_SpecularHitDistance_Subrect_Base_X, corner[0]);
 	NVSDK_NGX_Parameter_SetUI(parameters, NVSDK_NGX_Parameter_DLSSD_SpecularHitDistance_Subrect_Base_Y, corner[1]);
+	NVSDK_NGX_Parameter_SetUI(parameters, NVSDK_NGX_Parameter_DLSS_Input_Bias_Current_Color_SubrectBase_X, corner[0]);
+	NVSDK_NGX_Parameter_SetUI(parameters, NVSDK_NGX_Parameter_DLSS_Input_Bias_Current_Color_SubrectBase_Y, corner[1]);
 	NVSDK_NGX_Parameter_SetUI(parameters, NVSDK_NGX_Parameter_DLSS_Output_Subrect_Base_X, 0);
 	NVSDK_NGX_Parameter_SetUI(parameters, NVSDK_NGX_Parameter_DLSS_Output_Subrect_Base_Y, 0);
 	NVSDK_NGX_Parameter_SetUI(parameters, NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, frame->render[0]);
@@ -684,6 +694,7 @@ static int rr_evaluate(VkCommandBuffer commands, void *feature, const struct ope
 	NVSDK_NGX_Parameter_SetVoidPointer(parameters, NVSDK_NGX_Parameter_SpecularAlbedo, NULL);
 	NVSDK_NGX_Parameter_SetVoidPointer(parameters, NVSDK_NGX_Parameter_GBuffer_Normals, NULL);
 	NVSDK_NGX_Parameter_SetVoidPointer(parameters, NVSDK_NGX_Parameter_DLSSD_SpecularHitDistance, NULL);
+	NVSDK_NGX_Parameter_SetVoidPointer(parameters, NVSDK_NGX_Parameter_DLSS_Input_Bias_Current_Color_Mask, NULL);
 	NVSDK_NGX_Parameter_SetVoidPointer(parameters, NVSDK_NGX_Parameter_DLSS_WORLD_TO_VIEW_MATRIX, NULL);
 	NVSDK_NGX_Parameter_SetVoidPointer(parameters, NVSDK_NGX_Parameter_DLSS_VIEW_TO_CLIP_MATRIX, NULL);
 	if (NVSDK_NGX_FAILED(result))
@@ -782,10 +793,10 @@ static int fg_evaluate(VkCommandBuffer commands, void *feature, const struct ope
 		(void *)frame->clip_to_previous);
 	NVSDK_NGX_Parameter_SetVoidPointer(parameters, NVSDK_NGX_DLSSG_Parameter_PrevClipToClip,
 		(void *)frame->previous_to_clip);
-	/* (the motion and the matrices hold no jitter: the motion's is left
-	out, docs/temporal-aa.md) */
-	NVSDK_NGX_Parameter_SetF(parameters, NVSDK_NGX_DLSSG_Parameter_JitterOffsetX, 0.0f);
-	NVSDK_NGX_Parameter_SetF(parameters, NVSDK_NGX_DLSSG_Parameter_JitterOffsetY, 0.0f);
+	/* (active frame's Halton sub-pixel jitter in render pixels [-0.5, 0.5],
+	same sign/units as DLSS SR/RR Jitter_Offset_X/Y; 0 when unjittered) */
+	NVSDK_NGX_Parameter_SetF(parameters, NVSDK_NGX_DLSSG_Parameter_JitterOffsetX, frame->jitter_x);
+	NVSDK_NGX_Parameter_SetF(parameters, NVSDK_NGX_DLSSG_Parameter_JitterOffsetY, frame->jitter_y);
 	NVSDK_NGX_Parameter_SetF(parameters, NVSDK_NGX_DLSSG_Parameter_MvecScaleX, frame->motion_scale[0]);
 	NVSDK_NGX_Parameter_SetF(parameters, NVSDK_NGX_DLSSG_Parameter_MvecScaleY, frame->motion_scale[1]);
 	NVSDK_NGX_Parameter_SetF(parameters, NVSDK_NGX_DLSSG_Parameter_CameraPinholeOffsetX, 0.0f);

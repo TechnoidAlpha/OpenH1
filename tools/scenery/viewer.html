@@ -1,0 +1,232 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>GOAT H1 · Scenery lab</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#111514;color:#ecf0e7;font:14px/1.5 system-ui,sans-serif;--accent:#d5e9a6;--sub:#b0bab7}
+main{width:min(95%,1680px);margin:20px auto}header,.bar,nav,footer,label{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.bar,header,footer{justify-content:space-between}h1{margin:0;font-size:27px;letter-spacing:-.04em;line-height:1.2}
+small,#stats,.tag{font:600 11px/1.5 ui-monospace,monospace;letter-spacing:.08em;text-transform:uppercase;color:var(--accent)}
+select,button{cursor:pointer;color:inherit;font:inherit;padding:7px 12px;border-radius:6px;border:1px solid #454c49;background:#1e2421;max-width:100%}
+button[aria-pressed=true]{color:#162014;background:var(--accent);border-color:var(--accent)}button:hover{border-color:var(--accent)}
+label,footer,p{font-size:13px;color:var(--sub)}input{accent-color:var(--accent);margin:0;width:126px}
+#stage{position:relative;border-radius:9px;overflow:hidden;background:radial-gradient(ellipse at 48% 40%,#565b57 0%,#252c2b 80%);margin:14px auto;touch-action:none;cursor:grab;height:clamp(300px,calc(100vh - 282px),980px)}
+canvas{width:100%;height:100%;display:block}.tag{position:absolute;top:14px;padding:6px 12px;background:#0b1010dc;border-radius:5px;pointer-events:none}#left{left:14px;color:white}#right{right:14px}
+#divide{position:absolute;top:0;bottom:0;background:#fff;width:2px;pointer-events:none}#divide:after{position:absolute;top:50%;transform:translate(-50%,-50%);content:'↔';padding:5px 10px;background:#fff;color:black;font-size:18px;border-radius:50%}
+#err{position:absolute;top:20%;left:10%;right:10%;white-space:pre-wrap;color:white}
+footer{margin:13px 0 5px;border-top:1px solid #303736;padding-top:11px}p{margin:4px 0}nav{gap:5px}#stats{letter-spacing:.04em}
+@media(max-width:800px){#stage{height:47vh}input{width:92px}select{font-size:12px}header{align-items:flex-start}button{font-size:12px;padding:6px}nav{max-width:100%}main{margin-top:12px}}
+</style>
+<main>
+<header><div><small>GOAT H1 &nbsp; / &nbsp; Scenery lab</small><h1 id="title">Surface studies</h1></div>
+<nav><select id="sample" aria-label="Surface"></select><button id="prev" aria-label="Previous">←</button><button id="next" aria-label="Next">→</button></nav></header>
+<div id="stage"><canvas id="view"></canvas><span class="tag" id="left">Source</span><span class="tag" id="right">Enhanced</span><div id="divide"></div><pre id="err"></pre></div>
+<div class="bar"><nav id="compare"><button>Source</button><button>Wipe</button><button>Enhanced</button></nav>
+<label>Sun angle <input id="sun" type="range" min="-180" max="180" value="-54"></label>
+<label>Elevation <input id="alt" type="range" min="0" max="90" value="32"></label>
+<nav><select id="tier" aria-label="Quality"><option value="2">Near</option><option value="1">Mid</option><option value="0">Far</option></select><button id="reset">Reset</button></nav>
+</div>
+<footer><span id="stats"></span><span><span id="hint">Drag the divider</span> · Scroll to zoom · Hold Space for source · ← → browse</span></footer>
+<p id="path"></p>
+<p>Isolated WebGL material preview with Xbox base textures and original cliff detail layers. The comparison keeps the camera and lighting fixed. Game lighting, bump maps, animation and shadows are omitted.</p>
+</main>
+<script id="vertex" type="text/plain">#version 300 es
+precision highp float;
+layout(location=0) in vec3 position;
+layout(location=1) in vec3 normal;
+layout(location=2) in vec2 uv;
+uniform vec3 Eye,Right,Up,Fwd;
+uniform float Aspect,Near;
+out vec3 pos,N;
+out vec2 tex;
+void main(){
+    vec3 d=position-Eye;
+    float depth=dot(Fwd,d);
+    gl_Position=vec4(dot(Right,d)*2.55/Aspect,dot(Up,d)*2.55,depth-2.*Near,depth);
+    pos=position;N=normal;tex=uv;
+}
+</script>
+<script id="fragment" type="text/plain">#version 300 es
+precision highp float;
+precision highp int;
+/*SHADER*/
+uniform vec3 Eye,Sun,Glow;
+uniform float Translucency;
+uniform sampler2D Base,Primary,Secondary,Micro;
+uniform ivec3 Modes;
+uniform vec2 Scale[3];
+vec3 applyDetail(vec3 a,vec3 d,int mode){
+    return clamp(mode==0?2.*a*d:mode==1?a*d:a+2.*d-1.,-1.,1.);
+}
+uniform int Material,Profile,Tier,Original,Cutout,Species;
+in vec3 pos,N;
+in vec2 tex;
+out vec4 color;
+void main(){
+    vec4 pixel=texture(Base,tex);
+    float px=max(.00002,sqrt(length(cross(dFdx(pos),dFdy(pos)))));
+    if(Cutout==1 && pixel.a<.5)discard;
+    vec3 v=normalize(Eye-pos),n=normalize(N);
+    if(dot(n,v)<0.)n=-n;
+    if(Material==SC_CLIFF||Material==SC_ICE){
+        vec4 detail=texture(Primary,tex*Scale[0]);
+        vec4 second=texture(Secondary,tex*Scale[1]);
+        vec3 micro=texture(Micro,tex*Scale[2]).rgb;
+        if(Original==0 && Tier>0){
+            vec2 d=tex*Scale[0],m=tex*Scale[2];
+            detail=sceneryDetail(Primary,d,dFdx(d),dFdy(d));
+            micro=sceneryDetail(Micro,m,dFdx(m),dFdy(m)).rgb;
+        }
+        vec3 layer=mix(second.rgb,detail.rgb,Modes.x==0?second.a:pixel.a);
+        pixel.rgb=clamp(applyDetail(applyDetail(pixel.rgb,layer,Modes.y),micro,Modes.z),0.,1.);
+    }
+    if(Original==0 && Species>=0 && Material==SC_LEAF && Tier==2){
+        vec2 stepUV=1./vec2(textureSize(Base,0));
+        vec2 x=vec2(stepUV.x,0.),y=vec2(0.,stepUV.y);
+        pixel.rgb=foliagePigment(pixel,texture(Base,tex+x),texture(Base,tex-x),
+                                texture(Base,tex+y),texture(Base,tex-y));
+    }
+    vec3 base=pow(pixel.rgb,vec3(2.2));
+    SceneryFinish s=SceneryFinish(base,n,vec3(.035),vec3(.7),.79,0.);
+    if(Original==0){
+        if(Species>=0)s=foliageSurface(Material,Profile,Tier,pos,n,Eye,base,px,tex,Species);
+        else s=scenerySurface(Material,Profile,Tier,pos,n,Eye,base,px,1e4);
+    }
+    vec3 h=normalize(v+Sun);
+    float nl=dot(s.normal,Sun), nv=max(.015,dot(s.normal,v)), nh=max(0.,dot(s.normal,h));
+    float a=s.roughness*s.roughness,k=.125*(s.roughness+1.)*(s.roughness+1.);
+    float den=1.+nh*nh*(a*a-1.);
+    float spec=a*a/max(.0001,4.*den*den*mix(nv,1.,k)*mix(max(0.,nl),1.,k));
+    vec3 F=mix(s.f0,s.f90,pow(clamp(1.-dot(v,h),0.,1.),5.));
+    vec3 ambient=mix(vec3(.31,.26,.22),vec3(.56,.69,.83),s.normal.z*.5+.5);
+    vec3 sun=vec3(1.72,1.55,1.35);
+    if(Species==7)s.transmission+=.24*Translucency;
+    vec3 radiance=s.color*(ambient+Glow)+sun*(max(nl,0.)*(s.color*(1.-F)+F*spec)+s.transmission*max(-nl,0.)*s.color);
+    color=vec4(pow(radiance/(.98+.59*radiance),vec3(1./2.2)),1.);
+}
+</script>
+<script>
+const $=id=>document.getElementById(id)
+window.onerror=(message,path,line)=>{$('err').textContent=message+' at '+line}
+const packs=[/*DATA*/]
+const names={bloodgulch:'Blood Gulch',b30:'Silent Cartographer',b40:'Assault on the Control Room',sidewinder:'Sidewinder',a30:'Halo',a50:'Truth and Reconciliation',c10:'343 Guilty Spark',c40:'Two Betrayals',d20:'Keyes',ratrace:'Rat Race',beavercreek:'Battle Creek'}
+const cases=packs.flatMap(p=>p.samples.map(s=>({...s,textures:p.textures})))
+const key=s=>s.map+':'+s.tag
+const order=['bloodgulch:1766','b30:3256','b40:3487','sidewinder:1732','sidewinder:60','b40:1119','bloodgulch:61','b30:50','bloodgulch:86']
+cases.sort((a,b)=>(order.indexOf(key(a))+1||100)-(order.indexOf(key(b))+1||100))
+const studyNames={'bloodgulch:1766':'Canyon wall','b30:3256':'Coastal cliffs','b40:3487':'Mountain face','sidewinder:1732':'Ice cliffs','sidewinder:60':'Snow pine','b40:1119':'Snow bush','bloodgulch:61':'Fern','b30:50':'Sapling','bloodgulch:86':'Red sandstone'}
+const label=s=>(names[s.map]||s.map)+' · '+(studyNames[key(s)]||s.path.split('/').at(-1).replaceAll('_',' '))
+cases.forEach((s,i)=>$('sample').add(new Option(label(s),i)))
+const canvas=$('view'),gl=canvas.getContext('webgl2',{alpha:true,antialias:true,preserveDrawingBuffer:true})
+if(!gl)throw Error('WebGL 2 is unavailable in this browser.')
+const program=gl.createProgram()
+for(const id of ['vertex','fragment']){
+ const shader=gl.createShader(id==='vertex'?gl.VERTEX_SHADER:gl.FRAGMENT_SHADER)
+ gl.shaderSource(shader,$(id).textContent);gl.compileShader(shader)
+ if(!gl.getShaderParameter(shader,gl.COMPILE_STATUS))throw Error(gl.getShaderInfoLog(shader))
+ gl.attachShader(program,shader)
+}
+gl.linkProgram(program)
+if(!gl.getProgramParameter(program,gl.LINK_STATUS))throw Error(gl.getProgramInfoLog(program))
+gl.useProgram(program);gl.enable(gl.DEPTH_TEST);gl.enable(gl.SCISSOR_TEST)
+const loc=name=>gl.getUniformLocation(program,name)
+const bytes=s=>Uint8Array.from(atob(s),ch=>ch.charCodeAt(0))
+let resources=[],draws=[],s,index,angle,pitch,distance,mode=1,wipe=.45,hold=false,drag=null,pending=false
+function mesh(data){
+ const vao=gl.createVertexArray();gl.bindVertexArray(vao)
+ resources.push(()=>gl.deleteVertexArray(vao))
+ function buffer(target,b64){
+  const b=gl.createBuffer();gl.bindBuffer(target,b);const raw=bytes(b64)
+  gl.bufferData(target,raw,gl.STATIC_DRAW);resources.push(()=>gl.deleteBuffer(b));return raw.length
+ }
+ buffer(gl.ARRAY_BUFFER,data.v)
+ for(let i=0;i<3;i++){gl.enableVertexAttribArray(i);gl.vertexAttribPointer(i,i===2?2:3,gl.FLOAT,false,32,i*12)}
+ return {vao,count:buffer(gl.ELEMENT_ARRAY_BUFFER,data.i)/4}
+}
+function texture(t){
+ gl.activeTexture(gl.TEXTURE0);const obj=gl.createTexture();gl.bindTexture(gl.TEXTURE_2D,obj)
+ gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,t.w,t.h,0,gl.RGBA,gl.UNSIGNED_BYTE,bytes(t.rgba))
+ gl.generateMipmap(gl.TEXTURE_2D);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR_MIPMAP_LINEAR)
+ resources.push(()=>gl.deleteTexture(obj));return obj
+}
+function reset(){
+ angle=s.angle;pitch=s.pitch;distance=s.radius*(s.family==='cliff'?Math.min(1.65,2.38*canvas.clientHeight/canvas.clientWidth):Math.max(2.81,2.7*canvas.clientHeight/canvas.clientWidth))
+ $('sun').value=-54;$('alt').value=32;$('tier').value=2;wipe=.45;request()
+}
+function select(i){
+ index=(i+cases.length)%cases.length;s=cases[index];$('sample').value=index
+ location.hash=key(s);$('title').textContent=label(s)
+ $('path').textContent=s.path+' · '+key(s)+(s.bsp!=null?' · BSP '+s.bsp+' · first triangle '+s.first:' · bind pose')
+ resources.forEach(f=>f());resources=[]
+ const tex=new Map()
+ function cached(i){
+  if(!tex.has(i))tex.set(i,texture(i==null?{w:1,h:1,rgba:'gICA/w=='}:s.textures[i]))
+  return tex.get(i)
+ }
+ draws=s.draws.map(d=>({...d,source:mesh(d.source),near:d.near&&mesh(d.near),mid:d.mid&&mesh(d.mid),tex:[d.texture,...(d.layers||[null,null,null])].map(cached)}))
+ reset()
+}
+function vec(a,b){return [Math.cos(a)*Math.cos(b),Math.sin(a)*Math.cos(b),Math.sin(b)]}
+function render(){
+ pending=false
+ const ratio=Math.min(1.6,devicePixelRatio,1920/canvas.clientWidth)
+ const w=Math.round(canvas.clientWidth*ratio),h=Math.round(canvas.clientHeight*ratio)
+ if(canvas.width!==w||canvas.height!==h){canvas.width=w;canvas.height=h}
+ gl.viewport(0,0,w,h)
+ const dir=vec(angle,pitch),eye=dir.map((f,i)=>s.center[i]+distance*f)
+ gl.uniform3fv(loc('Eye'),eye);gl.uniform3fv(loc('Right'),vec(angle+Math.PI/2,0));gl.uniform3fv(loc('Up'),vec(angle,pitch+Math.PI/2))
+ gl.uniform3fv(loc('Fwd'),dir.map(x=>-x))
+ gl.uniform3fv(loc('Sun'),vec(angle+Math.PI*$('sun').value/180,Math.PI*$('alt').value/180))
+ gl.uniform1f(loc('Near'),distance*.007);gl.uniform1f(loc('Aspect'),w/h)
+ const tier=Number($('tier').value)
+ gl.uniform1i(loc('Tier'),tier);gl.uniform1i(loc('Profile'),s.profile)
+ gl.uniform1i(loc('Species'),s.species)
+ const t=hold||mode===0?1:mode===2?0:wipe,cut=Math.round(t*w)
+ $('hint').textContent=mode===1?'Drag to compare':'Drag to orbit';canvas.style.cursor=mode===1?'ew-resize':'grab'
+ $('left').hidden=t<.2;$('right').hidden=t>.8;$('divide').hidden=t===0||t===1;$('divide').style.left=(t*100)+'%'
+ const geom=d=>[d.source,d.mid,d.near][tier]||d.source
+ for(const [original,x,width] of [[1,0,cut],[0,cut,w-cut]]){
+  if(!width)continue
+  gl.scissor(x,0,width,h);gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT)
+  gl.uniform1i(loc('Original'),original)
+  for(const d of draws){
+   const g=original?d.source:geom(d)
+   gl.uniform3fv(loc('Glow'),d.glow||[0,0,0]);gl.uniform1f(loc('Translucency'),d.translucency||0);
+   gl.uniform1i(loc('Material'),d.material);gl.uniform1i(loc('Cutout'),s.family!=='cliff'&&!(d.flags&12)?1:0)
+   gl.bindVertexArray(g.vao)
+   for(let j=0;j<4;j++){
+    gl.activeTexture(gl.TEXTURE0+j)
+    gl.bindTexture(gl.TEXTURE_2D,d.tex[j])
+    gl.uniform1i(loc(['Base','Primary','Secondary','Micro'][j]),j)
+   }
+   if(d.layers){gl.uniform3iv(loc('Modes'),d.modes);gl.uniform2fv(loc('Scale[0]'),d.scales)}
+   gl.drawElements(gl.TRIANGLES,g.count,gl.UNSIGNED_INT,0)
+  }
+ }
+ const tris=draws.reduce((n,d)=>n+geom(d).count/3,0)
+ $('stats').textContent=s.family+' · '+tris.toLocaleString()+' enhanced triangles · '+w+' × '+h
+ Array.from($('compare').children).forEach((e,i)=>e.setAttribute('aria-pressed',mode===i))
+}
+function request(){if(!pending){pending=true;requestAnimationFrame(render)}}
+$('sample').onchange=e=>select(+e.target.value)
+$('prev').onclick=()=>select(index-1);$('next').onclick=()=>select(index+1);$('reset').onclick=reset
+for(const k of ['tier','sun','alt'])$(k).oninput=request
+Array.from($('compare').children).forEach((e,i)=>e.onclick=()=>{mode=i;request()})
+canvas.onpointerdown=e=>{canvas.setPointerCapture(e.pointerId);drag=[e.clientX,e.clientY]}
+canvas.onpointermove=e=>{
+ if(!canvas.hasPointerCapture(e.pointerId)||!drag)return
+ if(mode===1)wipe=Math.max(.01,Math.min(.99,e.offsetX/canvas.clientWidth))
+ else {angle-=(e.clientX-drag[0])*.008;pitch=Math.max(-1.48,Math.min(1.48,pitch+(e.clientY-drag[1])*.007))}
+ drag=[e.clientX,e.clientY];request()
+}
+canvas.onwheel=e=>{e.preventDefault();distance=Math.max(s.radius*.19,Math.min(s.radius*7,distance*Math.exp(e.deltaY*.001)));request()}
+canvas.ondblclick=reset
+window.onkeydown=e=>{
+ if(e.target.matches('select,input'))return
+ if(e.code==='Space'){e.preventDefault();hold=true;request()}
+ if(e.key==='ArrowLeft'||e.key==='ArrowRight')select(index+(e.key==='ArrowLeft'?-1:1))
+}
+window.onkeyup=e=>{if(e.code==='Space'){hold=false;request()}}
+window.onblur=()=>{hold=false;request()}
+window.onresize=request
+select(Math.max(0,cases.findIndex(c=>key(c)===location.hash.slice(1))))
+</script></html>

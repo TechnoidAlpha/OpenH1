@@ -1,0 +1,1039 @@
+// LT2_PBR_BLOOD.COMP
+//
+// Track 3 v2 — Halo-Authentic World-Space Path-Traced PBR Fluid Blood System:
+// 8x8 tile-culled 3D world-space projector running at the G-buffer layer BEFORE Path Tracing.
+// Designed specifically for Halo: CE's clean sci-fi aesthetic (graphic, organic alien combat
+// splatters & restrained directional smears — NOT horror-movie gore):
+//   - Asymmetric painterly splatter lobes, delicate organic mist/droplets, and clean tapered smears
+//   - Subtle, physically restrained isotropic vertical wall sag/beading (never stretched on smears)
+//   - Underlying surface micro-relief & Forerunner panel-seam crevice pooling via bump normal coupling
+//   - Two-layer liquid optics: soft outer porous capillary soak/stain halo + crisp raised glossy
+//     meniscus dome with analytical tangent-space curvature normals and age-based drying
+//   - Iconic Halo: CE species readability on BOTH dark Forerunner metal and bright snow/sand
+//     (Human crimson, Elite royal sapphire-violet, Grunt glowing sci-fi cyan, Hunter molten
+//     orange/olive, Flood viscous olive-ochre, Jackal plum-magenta)
+//   - Writes directly into PT-native G-buffer (ALBEDO, EMISSION, DI_SURF, PT_MAT) AND non-PT-native
+//     Photo Mode / multi-bounce GUIDES so reflections, DI, GI, ReBLUR, and DLSS-RR shade it cleanly.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_vote : require
+#define LT2_OWN ivec4 rect; ivec4 corners; uvec4 flags;
+#include "lt2_common.glsl"
+#include "pt_slots.h"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+#define BLOOD_MAX              512u
+#define BLOOD_TILE_MAX         BLOOD_MAX
+#define BLOOD_FLAG_SMEAR       256u
+#define BLOOD_FLAG_BOOTPRINT   512u
+#define BLOOD_FLAG_BOOT_RIGHT  1024u
+#define BLOOD_FLAG_TIRE        2048u
+
+// Wave 63A: Direct canonical guide patch flags (match pt_eval_surface.glsl PRIMARY_FLAG_*):
+#define BLOOD_OWN_FLAG_WRITE_REBLUR_GUIDE 32u
+#define BLOOD_OWN_FLAG_WRITE_RR_GUIDES    64u
+#define BLOOD_OWN_FLAG_RR_CLEAN_GUIDES    128u
+#define BLOOD_OWN_FLAG_RR_RESTIR_SPEC     256u
+#define BLOOD_OWN_FLAG_RR_ALIAS_DIFFUSE   512u
+
+shared uint s_tile_count;
+shared uint s_tile_ids[BLOOD_TILE_MAX];
+shared vec3 s_tile_dir;
+shared float s_tile_sin;
+shared uint s_tile_min_d;
+shared uint s_tile_max_d;
+shared uint s_cone_min_d;
+shared uint s_cone_max_d;
+
+struct BloodDecal
+{
+    vec3 pos;
+    float radius;
+    vec3 normal;
+    float age_sec;
+    vec3 tangent;
+    float aspect;
+    uint species_flags;
+    uint seed;
+    float intensity;
+    float slab_depth;
+};
+
+BloodDecal blood_load(uint idx)
+{
+    uint b = 4u + idx * 16u;
+    BloodDecal d;
+    d.pos = vec3(
+        uintBitsToFloat(lt2_buffers[LT2_BUFFER_BLOOD_DECALS].words[b + 0u]),
+        uintBitsToFloat(lt2_buffers[LT2_BUFFER_BLOOD_DECALS].words[b + 1u]),
+        uintBitsToFloat(lt2_buffers[LT2_BUFFER_BLOOD_DECALS].words[b + 2u]));
+    d.radius = uintBitsToFloat(lt2_buffers[LT2_BUFFER_BLOOD_DECALS].words[b + 3u]);
+    d.normal = vec3(
+        uintBitsToFloat(lt2_buffers[LT2_BUFFER_BLOOD_DECALS].words[b + 4u]),
+        uintBitsToFloat(lt2_buffers[LT2_BUFFER_BLOOD_DECALS].words[b + 5u]),
+        uintBitsToFloat(lt2_buffers[LT2_BUFFER_BLOOD_DECALS].words[b + 6u]));
+    d.age_sec = uintBitsToFloat(lt2_buffers[LT2_BUFFER_BLOOD_DECALS].words[b + 7u]);
+    d.tangent = vec3(
+        uintBitsToFloat(lt2_buffers[LT2_BUFFER_BLOOD_DECALS].words[b + 8u]),
+        uintBitsToFloat(lt2_buffers[LT2_BUFFER_BLOOD_DECALS].words[b + 9u]),
+        uintBitsToFloat(lt2_buffers[LT2_BUFFER_BLOOD_DECALS].words[b + 10u]));
+    d.aspect = uintBitsToFloat(lt2_buffers[LT2_BUFFER_BLOOD_DECALS].words[b + 11u]);
+    d.species_flags = lt2_buffers[LT2_BUFFER_BLOOD_DECALS].words[b + 12u];
+    d.seed = lt2_buffers[LT2_BUFFER_BLOOD_DECALS].words[b + 13u];
+    d.intensity = uintBitsToFloat(lt2_buffers[LT2_BUFFER_BLOOD_DECALS].words[b + 14u]);
+    d.slab_depth = uintBitsToFloat(lt2_buffers[LT2_BUFFER_BLOOD_DECALS].words[b + 15u]);
+    return d;
+}
+
+float blood_hash21(vec2 p)
+{
+    vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z);
+}
+
+vec2 blood_hash22(vec2 p)
+{
+    vec3 p3 = fract(vec3(p.xyx) * vec3(0.1031, 0.1030, 0.0973));
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.xx + p3.yz) * p3.zy);
+}
+
+float blood_vnoise(vec2 p)
+{
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    vec2 u = f * f * (3.0 - 2.0 * f);
+    float a = blood_hash21(i + vec2(0.0, 0.0));
+    float b = blood_hash21(i + vec2(1.0, 0.0));
+    float c = blood_hash21(i + vec2(0.0, 1.0));
+    float d = blood_hash21(i + vec2(1.0, 1.0));
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
+float blood_fbm3(vec2 p)
+{
+    float v = 0.0;
+    float a = 0.5;
+    mat2 rot = mat2(0.8, 0.6, -0.6, 0.8);
+    for (int i = 0; i < 3; ++i)
+    {
+        v += a * blood_vnoise(p);
+        p = rot * p * 2.05 + vec2(13.7, 29.3);
+        a *= 0.5;
+    }
+    return v;
+}
+
+vec2 blood_oct_encode(vec3 n)
+{
+    vec3 a = abs(n);
+    vec2 f = n.xy / max(a.x + a.y + a.z, 1.0e-24);
+    vec2 fl = (vec2(1.0) - abs(f.yx)) * mix(vec2(-1.0), vec2(1.0), greaterThanEqual(f, vec2(0.0)));
+    return n.z < 0.0 ? fl : f;
+}
+
+uint blood_pack_u10_rgb(vec3 c)
+{
+    uvec3 q = uvec3(clamp(round(sqrt(clamp(c, 0.0, 1.0)) * 1023.0), 0.0, 1023.0));
+    return q.r | (q.g << 10u) | (q.b << 20u);
+}
+
+vec3 blood_unpack_u10_rgb(uint p)
+{
+    vec3 s = vec3(uvec3(p, p >> 10u, p >> 20u) & 1023u) * (1.0 / 1023.0);
+    return s * s;
+}
+
+// Halo-authentic organic splatter + directional smear heightfield in local coordinates.
+// q: aspect-scaled decal space (for smears, x is elongated along impact axis)
+// q_iso: isotropic world-tangent space (used for gravity wall sag & circular droplets so
+//        smears never distort drips or droplets into stretched ovals)
+// crevice: underlying surface bump-groove bias in [-0.12, +0.18] so liquid settles into
+//          Forerunner panel seams, grates, and rock cracks.
+float blood_eval_field(vec2 q, vec2 q_iso, vec2 grav_iso, float wall_factor, float age_sec,
+    bool is_smear, float seed_f, float crevice, float radius_wu)
+{
+    float r = length(q);
+    if (r > 1.32)
+        return -1.0;
+
+    float small_w = 1.0 - smoothstep(0.08, 0.22, radius_wu);
+    vec2 off = vec2(sin(seed_f * 13.7), cos(seed_f * 9.3)) * 6.5;
+
+    // Asymmetric multi-lobe organic silhouette (Halo CE's clean graphic ink-splatter feel)
+    vec2 warp = vec2(
+        blood_fbm3(q * 2.2 + off + vec2(1.7, 4.3)),
+        blood_fbm3(q * 2.2 + off + vec2(7.9, 2.1))
+    ) - 0.5;
+
+    vec2 q_dir = r > 1.0e-5 ? (q / r) : vec2(1.0, 0.0);
+    float c1 = q_dir.x, s1 = q_dir.y;
+    float c2 = c1 * c1 - s1 * s1, s2 = 2.0 * c1 * s1;
+    // 2-octave angular lobe harmonics give organic non-circular splatter arms without gore clutter
+    float ang_lobe = 0.58 * blood_fbm3(vec2(c1 * 2.6 + seed_f * 1.9, s1 * 2.6 - seed_f * 1.3) + warp * 0.75)
+                   + 0.42 * blood_fbm3(vec2(c2 * 1.8 - seed_f, s2 * 1.8 + seed_f));
+    float ang_fade = smoothstep(0.0, 0.12, r);
+    float fine_n = blood_fbm3(q_iso * 6.2 + warp * 1.35 + off);
+
+    float field;
+    if (is_smear)
+    {
+        // Tapered directional Halo impact smear: wider wet splash head at x < 0, tapering
+        // cleanly into organic parallel brush-like spray streaks along +x.
+        float head_w = mix(0.60, 0.24, smoothstep(-0.55, 0.75, q.x));
+        float streak_band = blood_fbm3(vec2(q.x * 1.6 + off.x, q.y * 6.5 + warp.y * 2.0 + off.y));
+        float tail_env = smoothstep(1.05, 0.25, q.x) * smoothstep(-0.92, -0.30, q.x);
+        float d_smear = abs(q.y + warp.y * 0.22) - head_w * (0.55 + 0.70 * streak_band);
+        field = (-d_smear) * tail_env + (fine_n - 0.5) * 0.14 - max(r - 0.88, 0.0) * 0.9;
+    }
+    else
+    {
+        // Painterly organic splatter: offset secondary lobe breaks circular symmetry cleanly;
+        // small impacts (radius < 0.16 wu) stay coherent glossy liquid puddles instead of crumbling
+        vec2 lobe_off = vec2(cos(seed_f * 2.1), sin(seed_f * 2.1)) * mix(0.26, 0.16, small_w);
+        float r1 = length(q + warp * mix(0.26, 0.18, small_w)) - (ang_lobe - 0.48) * mix(0.36, 0.24, small_w) * ang_fade;
+        float r2 = length((q - lobe_off) * vec2(1.25, 0.95) + warp * 0.20) - (fine_n - 0.48) * 0.18;
+        float base_r = min(r1, r2 + 0.14);
+        field = (mix(0.54, 0.64, small_w) - base_r) + (fine_n - 0.5) * mix(0.15, 0.08, small_w);
+    }
+
+    // Subtle surface crevice pooling (collects in Forerunner panel seams & rock cracks)
+    field += crevice * smoothstep(1.05, 0.20, r);
+
+    // Restrained, realistic vertical wall gravity bead/sag in isotropic world space
+    // (short natural downward sag of fresh liquid, never over-the-top horror wall curtains)
+    if (wall_factor > 0.20)
+    {
+        float sag_growth = clamp(0.30 + age_sec * 0.12, 0.30, 1.0);
+        float g_along = dot(q_iso, grav_iso);
+        float g_perp = dot(q_iso, vec2(-grav_iso.y, grav_iso.x));
+        if (g_along > -0.08 && g_along < 0.72 * sag_growth && abs(g_perp) < 0.58)
+        {
+            float lane = g_perp * 7.5 + sin(g_along * 4.0 + seed_f * 2.7) * 0.18;
+            float cell = floor(lane);
+            float frac_l = fract(lane) - 0.5;
+            float h = blood_hash21(vec2(cell, seed_f * 7.3));
+            if (h > 0.62)
+            {
+                float max_len = mix(0.18, 0.52, fract(h * 17.3)) * sag_growth;
+                float width = mix(0.038, 0.075, fract(h * 31.7));
+                float tip_dist = length(vec2(frac_l * 0.14, g_along - max_len));
+                float stem = (width - abs(frac_l) * 0.18) * smoothstep(max_len + 0.03, max_len - 0.06, g_along) *
+                             smoothstep(-0.10, 0.10, g_along);
+                float bead = (width * 1.15 - tip_dist) * smoothstep(0.10, 0.20, max_len);
+                field = max(field, max(stem, bead) * wall_factor * 1.35);
+            }
+        }
+    }
+
+    // Delicate organic satellite droplets & fine spray flecks in isotropic space (never stretched!)
+    // Suppressed on small-radius splatters (radius < 0.16 wu) so tiny impacts don't dissolve into pebbles.
+    float sat_scale = smoothstep(0.09, 0.24, radius_wu);
+    if (sat_scale > 0.05 && r > 0.26 && r < 1.15)
+    {
+        float zone = smoothstep(1.15, 0.45, r) * sat_scale;
+        // Coarse splash droplets (sparse, natural size variation — not uniform polka dots)
+        vec2 cell_uv = q_iso * 5.6 + off * 0.3;
+        vec2 ci = floor(cell_uv);
+        vec2 cf = fract(cell_uv) - 0.5;
+        vec2 rad_dir = q_iso / max(length(q_iso), 1.0e-4);
+        vec2 rad_perp = vec2(-rad_dir.y, rad_dir.x);
+        for (int dy = -1; dy <= 1; ++dy)
+        {
+            for (int dx = -1; dx <= 1; ++dx)
+            {
+                vec2 g = ci + vec2(float(dx), float(dy));
+                vec2 rnd = blood_hash22(g + vec2(seed_f * 3.1, seed_f * 5.7));
+                if (rnd.x > 0.68)
+                {
+                    vec2 d_pos = vec2(float(dx), float(dy)) + (rnd - 0.5) * 0.72 - cf;
+                    // Slightly teardrop-elongated radially outward from impact center
+                    float along_r = dot(d_pos, rad_dir);
+                    float perp_r = dot(d_pos, rad_perp);
+                    float dist_d = length(vec2(along_r * 0.78, perp_r * 1.18));
+                    float rad_d = mix(0.035, 0.155, rnd.x * rnd.y * rnd.y) * zone;
+                    field = max(field, (rad_d - dist_d) * 1.30);
+                }
+            }
+        }
+    }
+
+    return field;
+}
+
+// High-craft procedural Mjolnir / Marine tactical combat bootprint SDF in isotropic local space:
+// q_iso.x along travel direction (+x = toe, -x = heel), q_iso.y lateral (mirrored for right foot).
+// Sculpted rounded-tapered forefoot, curved medial instep arch cutout, separate blocky heel,
+// chunky angled Vibram traction cleats + heel perimeter lugs, and wetness-driven pressure breakup.
+float blood_eval_bootprint(vec2 q_iso, bool is_right, float seed_f, float intensity, float soil_absorb)
+{
+    float x = q_iso.x;
+    float y = is_right ? -q_iso.y : q_iso.y;
+    if (abs(x) > 1.05 || abs(y) > 0.56)
+        return -1.0;
+
+    // Subtle anatomical toe-box asymmetry: medial big-toe curve (-y), lateral pinky taper (+y)
+    float toe_t = clamp((x - 0.05) / 0.83, 0.0, 1.0);
+    float y_center = -0.036 * toe_t * toe_t;
+    float lat_taper = (y > y_center) ? (0.062 * smoothstep(0.32, 0.88, x)) : 0.0;
+    float yf = y - y_center;
+
+    // Forefoot / ball-to-toe silhouette
+    float half_w_fore = mix(0.30, 0.365, smoothstep(-0.04, 0.28, x))
+                      * mix(1.0, 0.74, smoothstep(0.46, 0.88, x)) - lat_taper;
+    float dx_f = max(abs(x - 0.39) - 0.29, 0.0) / 0.22;
+    float dy_f = abs(yf) / max(half_w_fore, 0.08);
+    float d_fore = (1.0 - length(vec2(dx_f, dy_f))) * 0.42;
+    // Curved instep arch cutout (cuts deeper on medial y < 0 side)
+    float arch_cut = (x + 0.05 + 0.14 * y);
+    d_fore = min(d_fore, arch_cut * 0.95);
+
+    // Separate blocky tactical heel (x in [-0.88, -0.22])
+    float half_w_heel = mix(0.295, 0.255, smoothstep(-0.52, -0.86, x));
+    float dx_h = max(abs(x + 0.55) - 0.14, 0.0) / 0.19;
+    float dy_h = abs(y - 0.01) / max(half_w_heel, 0.08);
+    float d_heel = (1.0 - length(vec2(dx_h, dy_h))) * 0.42;
+    // Slightly concave combat-boot heel breast facing the arch
+    float breast = (-0.23 - x) - 0.045 * (1.0 - clamp(abs(y) / 0.28, 0.0, 1.0));
+    d_heel = min(d_heel, breast * 1.05);
+
+    float sole = max(d_fore, d_heel);
+    if (sole < -0.10)
+        return sole;
+
+    // Deep rubber lug tread carving:
+    // Forefoot: rounded toe bumper lug + bold angled chevron traction cleats + central flex channel
+    float chevron_x = x * 5.8 - abs(yf) * 1.40;
+    float fore_bar = smoothstep(0.24, 0.42, abs(fract(chevron_x) - 0.5) * 2.0);
+    float mid_channel = smoothstep(0.025, 0.055, abs(yf)) * smoothstep(0.72, 0.54, x);
+    float toe_cap = smoothstep(0.62, 0.72, x);
+    float fore_rim_notch = smoothstep(0.20, 0.38, abs(fract(x * 7.0) - 0.5) * 2.0);
+    float fore_rim = (1.0 - smoothstep(0.03, 0.10, d_fore)) * mix(0.45, 1.0, fore_rim_notch);
+    float fore_lug = max(max(fore_rim, toe_cap), fore_bar * mix(0.20, 1.0, mid_channel));
+
+    // Heel: bold horseshoe perimeter lugs + twin recessed center traction bars
+    float heel_ring = 1.0 - smoothstep(0.075, 0.145, d_heel);
+    float heel_notch = smoothstep(0.18, 0.36, abs(fract(x * 6.2 + abs(y) * 2.0) - 0.5) * 2.0);
+    float heel_core = smoothstep(0.14, 0.20, d_heel) *
+                      smoothstep(0.26, 0.46, abs(fract(x * 5.8) - 0.5) * 2.0);
+    float heel_lug = max(heel_ring * mix(0.48, 1.0, heel_notch), heel_core * 0.92);
+
+    float lug_mask = (x > -0.18) ? fore_lug : heel_lug;
+
+    // Wetness-driven pressure fade + porous sand-grain breakup: early steps leave soft damp
+    // heel/ball impressions absorbed into sand grains; later steps break up into subtle smudges
+    // instead of repeating crisp cookie-cutter rubber stamps.
+    float wet_fill = smoothstep(0.12, 0.72, intensity);
+    float plateau = min(sole, 0.14);
+    float groove_depth = mix(0.26, 0.16, wet_fill);
+    float micro_n = blood_fbm3(q_iso * 9.5 + vec2(seed_f * 3.7, seed_f * 7.1));
+    float sand_grain = blood_vnoise(q_iso * 26.0 + vec2(seed_f * 11.3, seed_f * 5.9));
+    // Soften crisp lug stamping on loose porous sand while keeping heel/ball weight contact natural
+    float lug_soft = mix(lug_mask, mix(lug_mask, 0.55 + 0.45 * micro_n, 0.42), soil_absorb);
+    float breakup = (micro_n - 0.50) * mix(0.055, 0.115, soil_absorb)
+                  + (sand_grain - 0.50) * (0.085 * soil_absorb);
+    float field = plateau - (1.0 - lug_soft) * groove_depth + breakup;
+    field -= (1.0 - wet_fill) * mix(0.022, 0.055, soil_absorb);
+    return min(field, sole + 0.015);
+}
+
+// High-craft procedural Warthog / Scorpion heavy off-road chevron tire tread SDF:
+// q.x in [-1, 1] along segment, q.y in [-1, 1] across tire width; tire_phase + q_iso.x is the
+// continuous world-space rolling coordinate (in units of radius) so overlapping consecutive
+// segments lock phase seamlessly into one unbroken curving track.
+float blood_eval_tire_track(vec2 q, vec2 q_iso, float tire_phase, float wheel_seed, float intensity)
+{
+    if (abs(q.x) > 1.05 || abs(q.y) > 1.06)
+        return -1.0;
+
+    float u = tire_phase + q_iso.x;
+    float ay = abs(q.y);
+    float tire_env = (0.94 - ay) * 0.45;
+    if (tire_env < -0.10)
+        return tire_env;
+
+    // Left/right half-pitch stagger for authentic mud-terrain off-road chevron tread (period = 0.80 r)
+    float side_shift = (q.y >= 0.0) ? 0.0 : 0.5;
+
+    // Twin staggered V-chevron center blocks flanking a clean longitudinal center groove
+    float v_u = u * 1.25 - ay * 0.72 + side_shift;
+    float chev_bar = smoothstep(0.18, 0.34, abs(fract(v_u) - 0.5) * 2.0);
+    float chev_band = smoothstep(0.07, 0.13, ay) * smoothstep(0.61, 0.53, ay);
+
+    // Rugged outer mud-biter shoulder lugs
+    float sh_bar = smoothstep(0.22, 0.38, abs(fract(u * 1.25 + 0.24 + side_shift) - 0.5) * 2.0);
+    float sh_band = smoothstep(0.55, 0.63, ay) * smoothstep(0.96, 0.87, ay);
+
+    float lug = max(chev_bar * chev_band, sh_bar * sh_band);
+
+    // Continuous world-phased micro-wear noise (never jumps across overlapping stamps)
+    float wear_n = blood_fbm3(vec2(u * 3.0 + wheel_seed * 5.3, q.y * 4.5 + wheel_seed * 2.1));
+    float wet_fill = smoothstep(0.14, 0.85, intensity);
+    float plateau = min(tire_env, 0.16);
+    float groove_depth = mix(0.24, 0.17, wet_fill);
+    float field = plateau - (1.0 - lug) * groove_depth + (wear_n - 0.50) * 0.042;
+    field -= (1.0 - wet_fill) * 0.032;
+    return min(field, tire_env + 0.015);
+}
+
+float blood_eval_decal(vec2 q, vec2 q_iso, vec2 grav_iso, float wall_factor, float age_sec,
+    uint species_flags, uint seed_u, float seed_f, float crevice, float radius_wu, float intensity, float soil_absorb)
+{
+    if ((species_flags & BLOOD_FLAG_BOOTPRINT) != 0u)
+    {
+        bool is_right = (species_flags & BLOOD_FLAG_BOOT_RIGHT) != 0u;
+        return blood_eval_bootprint(q_iso, is_right, seed_f, intensity, soil_absorb);
+    }
+    if ((species_flags & BLOOD_FLAG_TIRE) != 0u)
+    {
+        float tire_phase = float(seed_u & 65535u) * (1.0 / 1024.0);
+        float wheel_seed = float((seed_u >> 16u) & 255u) * 0.371 + 1.0;
+        return blood_eval_tire_track(q, q_iso, tire_phase, wheel_seed, intensity);
+    }
+    bool is_smear = (species_flags & BLOOD_FLAG_SMEAR) != 0u;
+    return blood_eval_field(q, q_iso, grav_iso, wall_factor, age_sec, is_smear, seed_f, crevice, radius_wu);
+}
+
+// Halo: CE iconic species PBR optical palette (physically deep Beer-Lambert liquid cores so
+// path-traced dielectric Fresnel reflections of corpses, weapons, sky, and gunfire read crisply
+// over dark viscous blood pools while thin edges retain iconic Halo species readability).
+void blood_species_pbr(uint species, float age_sec,
+    out vec3 edge_alb, out vec3 core_alb, out vec3 emit_col, out float base_rough, out vec3 f0_col)
+{
+    float dry = clamp(age_sec * (1.0 / 180.0), 0.0, 1.0);
+    emit_col = vec3(0.0);
+    // Viscous biological fluid dielectric IOR ~1.44-1.50 -> F0 ~0.033-0.042, F90 = 1.0.
+    // Smooth capillary liquid meniscus starts near-mirror (0.048) and dries gradually with age.
+    f0_col = vec3(0.036);
+    base_rough = mix(0.048, 0.145, dry);
+
+    if (species == 1u)
+    {
+        // ELITE (Sangheili): deep obsidian-indigo core with translucent royal violet rim
+        edge_alb = vec3(0.095, 0.024, 0.235);
+        core_alb = vec3(0.024, 0.007, 0.088);
+        f0_col = vec3(0.038, 0.034, 0.046);
+    }
+    else if (species == 2u)
+    {
+        // GRUNT (Unggoy): deep sci-fi turquoise-cyan with subtle wet bioluminescence
+        edge_alb = vec3(0.018, 0.165, 0.240);
+        core_alb = vec3(0.007, 0.062, 0.108);
+        emit_col = vec3(0.004, 0.032, 0.048) * mix(1.0, 0.35, dry);
+        f0_col = vec3(0.034, 0.042, 0.046);
+    }
+    else if (species == 3u)
+    {
+        // HUNTER (Mgalekgolo): rich dark amber-gold viscous ichor
+        edge_alb = vec3(0.245, 0.125, 0.018);
+        core_alb = vec3(0.088, 0.038, 0.005);
+        emit_col = vec3(0.025, 0.011, 0.0015) * mix(1.0, 0.35, dry);
+        f0_col = vec3(0.042, 0.038, 0.032);
+    }
+    else if (species == 4u)
+    {
+        // HUNTER_GLOW / glowingdrip: warm molten bioluminescent orange
+        edge_alb = vec3(0.265, 0.085, 0.010);
+        core_alb = vec3(0.115, 0.030, 0.003);
+        emit_col = vec3(0.140, 0.044, 0.005) * mix(1.0, 0.35, dry);
+        f0_col = vec3(0.044, 0.038, 0.032);
+    }
+    else if (species == 5u)
+    {
+        // FLOOD: dark viscous olive-chartreuse bio-ichor
+        edge_alb = vec3(0.145, 0.170, 0.024);
+        core_alb = vec3(0.052, 0.064, 0.009);
+        emit_col = vec3(0.024, 0.030, 0.004) * mix(1.0, 0.35, dry);
+        base_rough = mix(0.058, 0.165, dry);
+        f0_col = vec3(0.038, 0.042, 0.034);
+    }
+    else if (species == 6u)
+    {
+        // JACKAL / ENGINEER: deep Covenant plum-magenta
+        edge_alb = vec3(0.155, 0.018, 0.098);
+        core_alb = vec3(0.044, 0.005, 0.030);
+        f0_col = vec3(0.040, 0.034, 0.040);
+    }
+    else
+    {
+        // HUMAN (Marines / Cyborg): deep viscous arterial crimson tapering to dark venous core
+        edge_alb = vec3(0.175, 0.009, 0.008);
+        core_alb = vec3(0.042, 0.0025, 0.0025);
+        f0_col = vec3(0.036);
+    }
+}
+
+void main()
+{
+    uint total_count = min(lt2_buffers[LT2_BUFFER_BLOOD_DECALS].words[0], BLOOD_MAX);
+    if (total_count == 0u)
+        return;
+
+    ivec2 vp_origin = own.corners.xy;
+    vec2 vp_size = vec2(max(own.corners.zw - own.corners.xy, ivec2(1)));
+    ivec2 group_origin = own.rect.xy + ivec2(gl_WorkGroupID.xy) * 8;
+    uint tid = gl_LocalInvocationIndex;
+    vec3 cam_pos = pass.camera[0].xyz;
+
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy) + own.rect.xy;
+    bool px_valid = all(lessThan(pixel, own.rect.zw));
+
+    // =========================================================================
+    // STAGE 0A: Depth-Bounded 8x8 Tile Frustum Cone Cull in Shared Memory
+    // =========================================================================
+    // Fetch FULL_INPUTS once per pixel (reused in Stage 1 -> 0 redundant fetches) and
+    // reduce [tile_min_d, tile_max_d] across the 8x8 tile:
+    //   1. Pure-sky / 1P-weapon tiles return immediately with 0 decal buffer reads.
+    //   2. Behind-wall and depth-disjoint decals are rejected in Stage 0A before ever
+    //      entering s_tile_ids[], eliminating ~95% of Stage 1 decal loops in 4K combat.
+    uvec4 words = px_valid ? lt2_fetch_uint(LT2_IMAGE_FULL_INPUTS, pixel) : uvec4(0u);
+    float depth = (px_valid && words.z != 0u && !lt2_first_person(words.w)) ? uintBitsToFloat(words.z) : 0.0;
+    bool px_has_depth = depth > 0.0 && !isnan(depth) && !isinf(depth);
+
+    if (tid == 0u)
+    {
+        s_tile_count = 0u;
+        s_tile_min_d = 0x7F7FFFFFu;
+        s_tile_max_d = 0u;
+        s_cone_min_d = 0x7F7FFFFFu;
+        s_cone_max_d = 0u;
+        vec2 uv00 = (vec2(group_origin - vp_origin) - 1.0) / vp_size;
+        vec2 uv10 = (vec2(group_origin - vp_origin) + vec2(9.0, -1.0)) / vp_size;
+        vec2 uv01 = (vec2(group_origin - vp_origin) + vec2(-1.0, 9.0)) / vp_size;
+        vec2 uv11 = (vec2(group_origin - vp_origin) + vec2(9.0, 9.0)) / vp_size;
+
+        vec3 r00 = normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, uv00 * 2.0 - 1.0, 1.0));
+        vec3 r10 = normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, uv10 * 2.0 - 1.0, 1.0));
+        vec3 r01 = normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, uv01 * 2.0 - 1.0, 1.0));
+        vec3 r11 = normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, uv11 * 2.0 - 1.0, 1.0));
+
+        vec3 tdir = normalize(r00 + r10 + r01 + r11);
+        float cos_t = max(min(min(dot(tdir, r00), dot(tdir, r10)),
+                              min(dot(tdir, r01), dot(tdir, r11))), 0.05);
+        s_tile_dir = tdir;
+        s_tile_sin = sqrt(max(1.0 - cos_t * cos_t, 0.0)) / cos_t + 0.015;
+    }
+    barrier();
+
+    float sg_min_d = subgroupMin(px_has_depth ? depth : 1.0e30);
+    float sg_max_d = subgroupMax(px_has_depth ? depth : 0.0);
+    if (subgroupElect() && sg_max_d > 0.0)
+    {
+        atomicMin(s_tile_min_d, floatBitsToUint(sg_min_d));
+        atomicMax(s_tile_max_d, floatBitsToUint(sg_max_d));
+    }
+    barrier();
+
+    float tile_max_d = uintBitsToFloat(s_tile_max_d);
+    if (!(tile_max_d > 0.0))
+        return;
+    float tile_min_d = uintBitsToFloat(s_tile_min_d);
+
+    vec3 tile_dir = s_tile_dir;
+    float tile_tan = s_tile_sin;
+
+    for (uint idx = tid; idx < total_count; idx += 64u)
+    {
+        uint b = 4u + idx * 16u;
+        float rad = uintBitsToFloat(lt2_buffers[LT2_BUFFER_BLOOD_DECALS].words[b + 3u]);
+        float slab = uintBitsToFloat(lt2_buffers[LT2_BUFFER_BLOOD_DECALS].words[b + 15u]);
+        if (!(rad > 1.0e-4) || !(slab > 1.0e-4))
+            continue;
+        vec3 pos = vec3(
+            uintBitsToFloat(lt2_buffers[LT2_BUFFER_BLOOD_DECALS].words[b + 0u]),
+            uintBitsToFloat(lt2_buffers[LT2_BUFFER_BLOOD_DECALS].words[b + 1u]),
+            uintBitsToFloat(lt2_buffers[LT2_BUFFER_BLOOD_DECALS].words[b + 2u]));
+        float raw_asp = uintBitsToFloat(lt2_buffers[LT2_BUFFER_BLOOD_DECALS].words[b + 11u]);
+        float aspect = (raw_asp > 1.0) ? raw_asp : 1.0;
+        float r_bound = rad * aspect * 1.35 + slab + 0.05;
+
+        vec3 to_c = pos - cam_pos;
+        float dist2 = dot(to_c, to_c);
+        float dist = sqrt(dist2);
+        if (dist + r_bound < tile_min_d || dist - r_bound > tile_max_d)
+            continue;
+        float proj = dot(to_c, tile_dir);
+        bool hit = dist2 <= r_bound * r_bound;
+        if (!hit && proj + r_bound > 0.0)
+        {
+            float perp2 = max(dist2 - proj * proj, 0.0);
+            float max_r = max(proj, 0.0) * tile_tan + r_bound * 1.15;
+            hit = perp2 <= max_r * max_r;
+        }
+        if (hit)
+        {
+            atomicMin(s_cone_min_d, floatBitsToUint(max(dist - r_bound, 0.0)));
+            atomicMax(s_cone_max_d, floatBitsToUint(dist + r_bound));
+            uint slot = atomicAdd(s_tile_count, 1u);
+            if (slot < BLOOD_TILE_MAX)
+                s_tile_ids[slot] = idx;
+        }
+    }
+    barrier();
+
+    uint tile_n = min(s_tile_count, BLOOD_TILE_MAX);
+    if (tile_n == 0u)
+        return;
+
+    // =========================================================================
+    // STAGE 0B: Per-Pixel Depth-Shell Reject Before ALBEDO / PT_MAT Fetches
+    // =========================================================================
+    if (!px_has_depth)
+        return;
+    float cone_min_d = uintBitsToFloat(s_cone_min_d);
+    float cone_max_d = uintBitsToFloat(s_cone_max_d);
+    if (depth < cone_min_d || depth > cone_max_d)
+        return;
+
+    vec2 low = vec2(own.corners.xy);
+    vec2 size = max(vec2(own.corners.zw - own.corners.xy), vec2(1.0));
+    vec2 screen = (vec2(pixel) + 0.5 - low) * 2.0 / size - 1.0;
+    vec3 ray = normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, screen, 1.0));
+    vec3 p = cam_pos + ray * depth;
+    vec3 n_geom = lt2_unfold(unpackSnorm2x16(words.x));
+    if (dot(n_geom, -ray) < 0.0)
+        n_geom = -n_geom;
+
+    // Lazily fetch FULL_DIFFUSE_ALBEDO & FULL_GUIDES (20 B/px) ONLY on pixels that actually
+    // fall inside at least one decal's 3D sphere + normal-dot + slab volume.
+    bool loaded_mat = false;
+    vec4 alb = vec4(0.0);
+    bool had_mat = false;
+    uvec4 mat = uvec4(0u);
+    vec3 n_sh = n_geom;
+    float cur_rough = 0.0;
+    float seam_groove = 0.0;
+    bool is_foliage = false;
+    float soil_absorb = 0.0;
+    float porosity = 0.0;
+
+    float px_world = max(depth * 2.2 / max(size.y, 1.0), 0.0015);
+
+    // =========================================================================
+    // STAGE 1: Accumulate Tile-Culled World-Space PBR Blood Decals
+    // =========================================================================
+    float total_cov = 0.0;
+    float puddle_cov = 0.0;
+    float total_soak = 0.0;
+    float total_thick = 0.0;
+    float puddle_thick = 0.0;
+    float weight_sum = 0.0;
+    float track_wsum = 0.0;
+    float soak_wsum = 0.0;
+    vec3 accum_alb = vec3(0.0);
+    vec3 accum_soak_col = vec3(0.0);
+    vec3 accum_em = vec3(0.0);
+    vec3 accum_f0 = vec3(0.0);
+    vec3 accum_n_delta = vec3(0.0);
+    float accum_rough = 0.0;
+
+    for (uint ti = 0u; ti < tile_n; ++ti)
+    {
+        BloodDecal d = blood_load(s_tile_ids[ti]);
+        if (d.radius <= 1.0e-4 || d.slab_depth <= 1.0e-4)
+            continue;
+        float aspect = max(d.aspect, 1.0);
+        float r_max = d.radius * aspect * 1.35;
+        vec3 delta = p - d.pos;
+        if (dot(delta, delta) > r_max * r_max + d.slab_depth * d.slab_depth)
+            continue;
+
+        vec3 n_d = d.normal;
+        float nd_dot = dot(n_d, n_geom);
+        if (nd_dot < 0.0)
+        {
+            n_d = -n_d;
+            nd_dot = -nd_dot;
+        }
+        if (nd_dot < 0.45)
+            continue;
+
+        float h_dist = abs(dot(delta, n_d));
+        if (h_dist > d.slab_depth)
+            continue;
+        float slab_fade = smoothstep(d.slab_depth, d.slab_depth * 0.35, h_dist) * smoothstep(0.45, 0.72, nd_dot);
+
+        vec3 t_d = d.tangent - n_d * dot(d.tangent, n_d);
+        float t_len = length(t_d);
+        if (t_len > 1.0e-4)
+            t_d /= t_len;
+        else
+            t_d = normalize(cross(n_d, abs(n_d.z) < 0.9 ? vec3(0.0, 0.0, 1.0) : vec3(0.0, 1.0, 0.0)));
+        vec3 b_d = cross(n_d, t_d);
+
+        float inv_r = 1.0 / max(d.radius, 0.025);
+        vec2 q_iso = vec2(dot(delta, t_d) * inv_r, dot(delta, b_d) * inv_r);
+        vec2 q = vec2(q_iso.x / aspect, q_iso.y);
+
+        bool is_boot = (d.species_flags & BLOOD_FLAG_BOOTPRINT) != 0u;
+        bool is_tire = (d.species_flags & BLOOD_FLAG_TIRE) != 0u;
+        bool is_track = is_boot || is_tire;
+        if (is_boot && (abs(q_iso.x) > 1.08 || abs(q_iso.y) > 0.60))
+            continue;
+        if (is_tire && (abs(q.x) > 1.08 || abs(q.y) > 1.08))
+            continue;
+        if (!loaded_mat)
+        {
+            alb = lt2_fetch(LT2_IMAGE_FULL_DIFFUSE_ALBEDO, pixel);
+            if (alb.a < 0.5)
+                return;
+            had_mat = (words.y & 0x20u) != 0u;
+            mat = had_mat ? lt2_fetch_uint(LT2_IMAGE_FULL_GUIDES, pixel) : uvec4(0u);
+            n_sh = had_mat
+                ? lt2_unfold(unpackSnorm2x16(mat.x))
+                : lt2_unfold(unpackSnorm4x8(words.y >> 16u).xy);
+            if (dot(n_sh, n_sh) < 0.5 || dot(n_sh, n_geom) < 0.0)
+                n_sh = n_geom;
+            cur_rough = float((words.y >> 7u) & 0xFFu) * (1.0 / 255.0);
+            float bump_dev = clamp(1.0 - dot(n_sh, n_geom), 0.0, 0.35);
+            float alb_luma = dot(max(alb.rgb, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722));
+            seam_groove = smoothstep(0.012, 0.10, bump_dev) * 0.14 - smoothstep(0.55, 0.90, alb_luma) * 0.03;
+            is_foliage = (had_mat && ((mat.y & (1u << 30u)) != 0u)) || ((words.y & 0x8000u) != 0u);
+            soil_absorb = !is_foliage ? smoothstep(0.68, 0.88, cur_rough) : 0.0;
+            porosity = smoothstep(0.25, 0.78, cur_rough);
+            loaded_mat = true;
+        }
+        float track_fade = is_tire ? smoothstep(1.0, 0.42, abs(q.x)) : 1.0;
+        float foliage_fade = 1.0;
+        if (is_foliage)
+        {
+            // Grass blades only pick up damp spatter/staining near the soil root (upper tips stay clean green!)
+            float h_root = exp(-h_dist * (is_track ? 48.0 : 32.0));
+            if (h_root < 0.03)
+                continue;
+            float spatter = smoothstep(0.26, 0.76, blood_vnoise(p.xy * 38.0 + vec2(p.z * 24.0, float(d.seed & 255u))));
+            foliage_fade = h_root * (is_track ? (0.18 + 0.30 * spatter) : (0.32 + 0.55 * spatter));
+        }
+        float eff_intensity = slab_fade * d.intensity * track_fade * foliage_fade;
+        if (eff_intensity <= 0.005)
+            continue;
+
+        // Isotropic gravity projection onto wall plane (never distorted by smear elongation)
+        float wall_factor = is_track ? 0.0 : smoothstep(0.58, 0.22, abs(n_geom.z));
+        vec2 grav_iso = vec2(0.0, 1.0);
+        if (wall_factor > 0.20)
+        {
+            vec3 g_proj = vec3(0.0, 0.0, -1.0) - n_d * (-n_d.z);
+            float gl = length(g_proj);
+            if (gl > 1.0e-4)
+            {
+                g_proj /= gl;
+                vec2 gv = vec2(dot(g_proj, t_d), dot(g_proj, b_d));
+                float gvl = length(gv);
+                if (gvl > 1.0e-4)
+                    grav_iso = gv / gvl;
+            }
+        }
+
+        float seed_f = float(d.seed & 1023u) * 0.137 + 1.0;
+
+        float f0 = blood_eval_decal(q, q_iso, grav_iso, wall_factor, d.age_sec,
+            d.species_flags, d.seed, seed_f, seam_groove, d.radius, d.intensity, soil_absorb);
+        float px_w_d = is_track ? max(depth * 2.2 / max(size.y, 1.0), 0.0007) : px_world;
+        float aa = is_boot
+            ? clamp(px_w_d * inv_r * mix(1.6, 2.8, soil_absorb), 0.012, 0.095)
+            : clamp(px_w_d * inv_r * 1.35, 0.006, 0.060);
+        float soak_band = is_track ? mix(0.015, 0.045, porosity) : mix(0.05, 0.18, porosity);
+        if (f0 <= -(aa + soak_band))
+            continue;
+
+        vec3 edge_alb, core_alb, emit_col, f0_col;
+        float base_rough;
+        blood_species_pbr(d.species_flags & 255u, d.age_sec, edge_alb, core_alb, emit_col, base_rough, f0_col);
+
+        // Layer 1: Soft outer capillary soak/stain halo into porous sand/snow/stone/metal
+        float soak_scale = is_boot ? mix(0.18, 0.34, porosity) : mix(0.32, 0.78, porosity);
+        float soak = smoothstep(-(aa + soak_band), aa * 0.6, f0) * eff_intensity * soak_scale;
+        if (soak > 0.005)
+        {
+            accum_soak_col += edge_alb * soak;
+            soak_wsum += soak;
+            total_soak = 1.0 - (1.0 - total_soak) * (1.0 - soak);
+        }
+
+        // Layer 2: Crisp raised wet liquid film + surface-tension meniscus dome
+        float cov = smoothstep(-aa, aa, f0) * eff_intensity;
+        if (cov <= 0.005)
+            continue;
+
+        float h0 = f0 > 0.0 ? pow(min(f0 * 2.7, 1.0), 0.46) : 0.0;
+        float thick = h0 * cov;
+
+        // Forward-difference meniscus normal in isotropic tangent space:
+        // Focused at the raised capillary perimeter rim (h0 ~ 0.05-0.45) while keeping pooled
+        // liquid interiors flat & coherent for sharp path-traced reflections; skipped on
+        // bootprints and distant decals to avoid 3x FBM cost where micro-meniscus is invisible.
+        vec3 n_delta = vec3(0.0);
+        if (!is_boot && cov > 0.06 && depth < 18.0)
+        {
+            float rim_band = smoothstep(0.02, 0.14, h0) * (1.0 - smoothstep(0.42, 0.88, h0));
+            if (rim_band > 0.02)
+            {
+                float eps = max(px_w_d * inv_r * 0.9, is_track ? 0.008 : 0.011);
+                float fx = blood_eval_decal(q + vec2(eps / aspect, 0.0), q_iso + vec2(eps, 0.0), grav_iso, wall_factor, d.age_sec,
+                    d.species_flags, d.seed, seed_f, seam_groove, d.radius, d.intensity, soil_absorb);
+                float fy = blood_eval_decal(q + vec2(0.0, eps), q_iso + vec2(0.0, eps), grav_iso, wall_factor, d.age_sec,
+                    d.species_flags, d.seed, seed_f, seam_groove, d.radius, d.intensity, soil_absorb);
+                float hx = fx > 0.0 ? pow(min(fx * 2.7, 1.0), 0.46) : 0.0;
+                float hy = fy > 0.0 ? pow(min(fy * 2.7, 1.0), 0.46) : 0.0;
+                vec2 grad = vec2(hx - h0, hy - h0) / eps;
+                float grad_mag = length(grad);
+                if (grad_mag > 1.15)
+                    grad *= (1.15 / grad_mag);
+                float meniscus_w = (is_track ? 0.12 : 0.18) * rim_band * cov;
+                n_delta = (-t_d * grad.x - b_d * grad.y) * meniscus_w;
+            }
+        }
+
+        vec3 fluid_alb = mix(edge_alb, core_alb, smoothstep(0.12, 0.72, thick));
+        // Physically correct thickness-to-roughness gradient: thick pooled liquid core is smoothest
+        // (floor 0.048 >= 0.045 for PT specular bounce & DLSS-RR specular guides), while thin
+        // damp edges and footprints stay rougher where substrate micro-grains poke through.
+        float rough_d = is_boot
+            ? clamp(mix(0.28, 0.52, soil_absorb) + (1.0 - thick) * 0.18, 0.16, 0.74)
+            : clamp(base_rough * mix(1.65, 0.96, smoothstep(0.14, 0.72, h0)), 0.048, 0.28);
+
+        float w = cov * (0.4 + 0.6 * thick);
+        accum_alb += fluid_alb * w;
+        accum_em += emit_col * (w * (is_boot ? 0.25 : 1.0));
+        accum_f0 += f0_col * w;
+        accum_rough += rough_d * w;
+        accum_n_delta += n_delta;
+        weight_sum += w;
+        if (is_track)
+            track_wsum += w;
+        else
+        {
+            puddle_cov = 1.0 - (1.0 - puddle_cov) * (1.0 - cov);
+            puddle_thick = min(puddle_thick + thick, 1.25);
+        }
+        total_cov = 1.0 - (1.0 - total_cov) * (1.0 - cov);
+        total_thick = min(total_thick + thick, 1.25);
+    }
+
+    if (total_cov <= 0.008 && total_soak <= 0.008)
+        return;
+
+    // =========================================================================
+    // STAGE 2: Write Two-Layer Physically-Based Blood Material into PT G-Buffer
+    // =========================================================================
+    vec3 base_alb = max(alb.rgb, vec3(0.0));
+    vec3 out_alb = base_alb;
+
+    // Apply soft capillary wet-soak darkening halo first (wet porous sand darkens ~0.45x via
+    // internal scattering & picks up a subtle translucent blood tint around the puddle edge).
+    if (total_soak > 0.008 && soak_wsum > 1.0e-5)
+    {
+        vec3 soak_pigment = accum_soak_col / soak_wsum;
+        float soak_amt = is_foliage ? (total_soak * 0.40) : clamp(total_soak, 0.0, 0.92);
+        // Physical wet-substrate darkening (sand/soil darkens strongly when dampened)
+        float wet_dark = mix(0.76, 0.44, soil_absorb);
+        vec3 soak_tint = mix(vec3(1.0), clamp(soak_pigment * 2.4 + vec3(wet_dark * 0.55), vec3(0.14), vec3(0.84)), soak_amt);
+        vec3 darkened = out_alb * mix(1.0, wet_dark, soak_amt) * soak_tint;
+        out_alb = mix(darkened, soak_pigment * 0.62, soak_amt * (is_foliage ? 0.10 : mix(0.24, 0.16, soil_absorb)));
+    }
+
+    float cov = clamp(total_cov, 0.0, is_foliage ? 0.46 : 0.98);
+    float pool = clamp(smoothstep(0.08, 0.58, puddle_thick), 0.0, 0.96);
+    float liquid_w = is_foliage ? 0.0 : clamp(puddle_cov * smoothstep(0.06, 0.48, puddle_thick), 0.0, 1.0);
+    float track_frac = weight_sum > 1.0e-5 ? clamp(track_wsum / weight_sum, 0.0, 1.0) : 0.0;
+    vec3 fluid_alb = weight_sum > 1.0e-5 ? (accum_alb / weight_sum) : out_alb;
+    vec3 fluid_f0 = weight_sum > 1.0e-5 ? (accum_f0 / weight_sum) : vec3(0.036);
+    float fluid_rough = weight_sum > 1.0e-5 ? (accum_rough / weight_sum) : cur_rough;
+
+    if (cov > 0.008)
+    {
+        if (is_foliage)
+        {
+            // Multiplicative wet stain on grass blade bases (deep dark burgundy-green, never opaque red paint!)
+            vec3 blade_dark = out_alb * mix(vec3(1.0), vec3(0.28, 0.18, 0.16), cov);
+            out_alb = mix(blade_dark, fluid_alb * 0.72, cov * 0.48);
+        }
+        else if (track_frac > 0.5 && liquid_w < 0.15)
+        {
+            // Bootprints & tire tracks: crisp wet print on hard floors/snow, organic absorbed
+            // stain on porous sand (never opaque bright-red paint stamps).
+            float stain_max = mix(0.84, 0.62, soil_absorb);
+            float stain_w = clamp(cov * stain_max, 0.0, stain_max);
+            vec3 absorbed = out_alb * mix(vec3(0.55), vec3(0.36, 0.28, 0.28), soil_absorb) + fluid_alb * mix(0.55, 0.28, soil_absorb);
+            vec3 target_track = mix(fluid_alb * 0.88, absorbed, soil_absorb * 0.85);
+            out_alb = mix(out_alb, target_track, stain_w);
+        }
+        else if (soil_absorb > 0.01)
+        {
+            // Ground blood pools on porous sand/soil: dark damp stained edge tapering smoothly
+            // into a cohesive, optically deep glossy liquid pool core.
+            vec3 damp_edge = out_alb * 0.46 + fluid_alb * 0.42;
+            vec3 pool_col = mix(damp_edge, fluid_alb * 0.92, pool);
+            float cover_w = cov * mix(0.52, 0.96, pool);
+            out_alb = mix(out_alb, pool_col, cover_w);
+        }
+        else
+        {
+            // Hard concrete / Forerunner metal: translucent stained edge -> deep glossy liquid pool
+            out_alb = mix(out_alb, fluid_alb, cov * mix(0.55, 0.96, pool));
+        }
+    }
+
+    bool have_em = (own.flags.x & 16u) != 0u;
+    bool write_reblur_guide = (own.flags.x & BLOOD_OWN_FLAG_WRITE_REBLUR_GUIDE) != 0u;
+    bool write_rr_guides = (own.flags.x & BLOOD_OWN_FLAG_WRITE_RR_GUIDES) != 0u;
+    bool rr_clean_g = (own.flags.x & BLOOD_OWN_FLAG_RR_CLEAN_GUIDES) != 0u;
+    // Normalize bioluminescent blood emission by coverage weight (never unbounded additive stacking
+    // across overlapping combat splatters, which turned dark corridors into neon lamps).
+    vec3 blood_em = (weight_sum > 1.0e-5) ? ((accum_em / weight_sum) * cov * mix(0.45, 1.0, pool)) : vec3(0.0);
+    bool wrote_em = have_em && any(greaterThan(blood_em, vec3(1.0e-4)));
+    imageStore(lt2_float_out[LT2_IMAGE_FULL_DIFFUSE_ALBEDO], pixel, vec4(out_alb, wrote_em ? 1.0 : alb.a));
+
+    vec3 em_final = vec3(0.0);
+    bool has_em_final = wrote_em || (alb.a > 0.875);
+    if (wrote_em)
+    {
+        vec4 cur_em = (alb.a > 0.875) ? lt2_fetch(LT2_IMAGE_FULL_EMISSION, pixel) : vec4(0.0);
+        em_final = max(cur_em.rgb, vec3(0.0)) + min(blood_em, vec3(0.25));
+        imageStore(lt2_float_out[LT2_IMAGE_FULL_EMISSION], pixel, vec4(em_final, max(cur_em.a, cov)));
+    }
+
+    vec3 em_rr = vec3(0.0);
+    if (write_rr_guides)
+    {
+        if (!rr_clean_g && has_em_final)
+        {
+            if (!wrote_em)
+                em_final = max(lt2_fetch(LT2_IMAGE_FULL_EMISSION, pixel).rgb, vec3(0.0));
+            em_rr = em_final;
+        }
+        vec3 alb_c = clamp(out_alb, 0.0, 1.0);
+        vec3 rr_diff = clamp(rr_clean_g ? alb_c : max(alb_c, em_rr / (1.0 + em_rr)), 0.0, 1.0);
+        if ((own.flags.x & BLOOD_OWN_FLAG_RR_ALIAS_DIFFUSE) == 0u)
+            imageStore(lt2_float_out[LT2_IMAGE_PT_RR_DIFFUSE], pixel, vec4(rr_diff, 1.0));
+    }
+
+    if (cov <= 0.008 && total_soak <= 0.08)
+        return;
+
+    float wet_w = clamp(max(cov, total_soak * 0.35), 0.0, 1.0);
+    // Standing liquid pools level underlying sand/concrete bump via surface tension so path-traced
+    // specular bounce rays form crisp, coherent reflections of corpses, weapons, and sky!
+    // Thin damp edges and bootprints keep full underlying sand/ground relief (level_w ~ 0).
+    float level_w = is_foliage ? 0.0 : clamp(liquid_w * mix(0.94, 0.86, soil_absorb), 0.0, 0.94);
+    vec3 n_base = normalize(mix(n_sh, n_geom, level_w));
+    vec3 n_delta_avg = is_foliage ? vec3(0.0) : ((accum_n_delta / max(weight_sum, 1.0)) * mix(1.0, 0.65, soil_absorb));
+    float nd_len = length(n_delta_avg);
+    if (nd_len > 0.36)
+        n_delta_avg *= (0.36 / nd_len);
+    vec3 n_wet = normalize(n_base + n_delta_avg);
+    if (dot(n_wet, n_geom) <= 0.05 || dot(n_wet, -ray) <= 0.01)
+        n_wet = n_geom;
+
+    // Non-linear wet-film roughness transition:
+    // - Standing blood pools (liquid_w -> 1) sit ABOVE saturated sand/stone and achieve authentic
+    //   mirror-wet meniscus roughness (~0.048-0.085 fresh, drying with age) so PT bounce rays
+    //   reflect nearby corpses/sky cleanly instead of blurring out at 0.33 roughness.
+    // - Damp capillary rims & bootprints stay physically matte-damp (~0.32-0.75 on porous sand).
+    float out_rough;
+    if (is_foliage)
+    {
+        out_rough = clamp(mix(cur_rough, max(fluid_rough, 0.24), wet_w * 0.65), 0.0, 1.0);
+    }
+    else
+    {
+        float damp_rough = mix(max(fluid_rough, 0.16), max(fluid_rough, 0.46), soil_absorb);
+        float damp_w = clamp(max(cov * 0.72, total_soak * 0.45), 0.0, 1.0);
+        float base_r = mix(cur_rough, damp_rough, damp_w);
+        float pool_rough = clamp(mix(fluid_rough, max(fluid_rough, 0.068), soil_absorb * 0.35), 0.048, 0.22);
+        float gloss_blend = smoothstep(0.08, 0.62, liquid_w);
+        out_rough = clamp(mix(base_r, pool_rough, gloss_blend), 0.048, 1.0);
+    }
+
+    vec3 cur_f0 = had_mat ? blood_unpack_u10_rgb(mat.y) : vec3(0.0);
+    vec3 cur_f90 = had_mat ? blood_unpack_u10_rgb(mat.z) : vec3(0.0);
+    bool foliage = had_mat && (mat.y & (1u << 30u)) != 0u;
+    bool two_sided = (words.y & 0x8000u) != 0u;
+
+    // Strong dielectric Fresnel in standing liquid pools; restrained damp F0 on tracks/rims
+    float spec_w = is_foliage
+        ? (wet_w * 0.55)
+        : clamp(max(smoothstep(0.06, 0.52, liquid_w), wet_w * mix(0.75, 0.40, soil_absorb)), 0.0, 1.0);
+    vec3 out_f0 = mix(cur_f0, fluid_f0, spec_w);
+    vec3 out_f90 = mix(cur_f90, vec3(1.0), spec_w);
+
+    bool playable = (own.flags.x & 2u) != 0u;
+    bool rough_fold_on = (own.flags.x & 4u) != 0u;
+    uint rough8 = uint(clamp(round(out_rough * 255.0), 0.0, 255.0));
+    float q_rough = float(rough8) * (1.0 / 255.0);
+    bool glossy_s = any(greaterThan(max(out_f0, out_f90), vec3(0.0)));
+    bool mirror_s = glossy_s && all(equal(min(out_f0, out_f90), vec3(1.0)));
+    float f0_peak = max(out_f0.r, max(out_f0.g, out_f0.b));
+    bool rough_fold = glossy_s && !mirror_s && rough_fold_on && playable && q_rough >= 0.65 && f0_peak < 0.25;
+    bool spec_el = glossy_s && !mirror_s && !rough_fold && q_rough >= 0.045;
+    bool has_mat = (words.w != 0u) || glossy_s || foliage;
+
+    uint b16 = packSnorm4x8(vec4(blood_oct_encode(n_wet), 0.0, 0.0)) & 0xFFFFu;
+    words.y = (words.y & 0x801Fu) | (has_mat ? 0x20u : 0u) | (spec_el ? 0x40u : 0u) |
+        (rough8 << 7u) | (b16 << 16u);
+    imageStore(lt2_uint_out[LT2_IMAGE_FULL_INPUTS], pixel, words);
+    uint f0_w = 0u;
+    uint f90_w = 0u;
+    if (has_mat)
+    {
+        f0_w = blood_pack_u10_rgb(out_f0) | (foliage ? (1u << 30u) : 0u) | (1u << 31u);
+        f90_w = blood_pack_u10_rgb(out_f90) | (two_sided ? (1u << 30u) : 0u);
+        uvec4 out_mat = uvec4(
+            packSnorm2x16(blood_oct_encode(n_wet)),
+            f0_w,
+            f90_w,
+            had_mat ? mat.w : 0u);
+        imageStore(lt2_uint_out[LT2_IMAGE_FULL_GUIDES], pixel, out_mat);
+    }
+
+    // Wave 63A: Patch canonical 8 B/px REBLUR_GUIDE in place on blood-covered pixels
+    // (bit-exact with pt_eval_surface.glsl, lt2_clutter_draw.frag & lt2_pt_reblur_temporal.comp).
+    if (write_reblur_guide)
+    {
+        uint owner_tag5 = 0u;
+        if (words.w != 0u)
+        {
+            uint h_own = (words.w ^ (words.w >> 7u) ^ (words.w >> 14u)) * 2654435761u;
+            uint m_own = h_own >> 27u;
+            owner_tag5 = 1u + (m_own >= 30u ? (m_own - 30u) : m_own);
+        }
+        uint rough4 = min((rough8 + 8u) >> 4u, 15u);
+        bool px_has_spec = (words.w == 0u)
+            ? ((words.y & 0x60u) != 0u)
+            : (((f0_w & 0x3FFFFFFFu) != 0u) || ((f90_w & 0x3FFFFFFFu) != 0u));
+        uint guide_key = (packSnorm4x8(vec4(unpackSnorm2x16(words.x), 0.0, 0.0)) & 0xFFFFu) |
+            ((words.y & 0x3Fu) << 16u) |
+            (owner_tag5 << 22u) |
+            (rough4 << 27u) |
+            (px_has_spec ? 0x80000000u : 0u);
+        imageStore(lt2_uint_out[PT_IMG_REBLUR_GUIDE], pixel, uvec4(words.z, guide_key, 0u, 0u));
+    }
+
+    // Wave 63A: Patch canonical DLSS-RR normal/roughness & specular albedo guides in place on
+    // blood-covered pixels (bit-exact with pt_eval_surface.glsl & pt_di_stage1a.glsl; depth/hit_dist unchanged).
+    if (write_rr_guides)
+    {
+        bool restir_spec_on = (own.flags.x & BLOOD_OWN_FLAG_RR_RESTIR_SPEC) != 0u;
+        float em_l = max(em_rr.r, max(em_rr.g, em_rr.b));
+        bool spec_r_floor = restir_spec_on && glossy_s && !mirror_s && q_rough >= 0.045;
+        float eff_r = spec_r_floor ? max(q_rough, 0.10) : q_rough;
+        float base_r = clamp(playable ? eff_r : 1.0, 0.0, 1.0);
+        float nr_w = rr_clean_g ? base_r : mix(base_r, 1.0, smoothstep(0.25, 1.5, em_l));
+        vec3 gs = vec3(0.0);
+        if (glossy_s)
+        {
+            float nv_rr = max(dot(n_wet, -ray), 0.0);
+            vec4 kr = nr_w * vec4(-1.0, -0.0275, -0.572, 0.022) + vec4(1.0, 0.0425, 1.04, -0.04);
+            float ka = min(kr.x * kr.x, exp2(-9.28 * nv_rr)) * kr.x + kr.y;
+            vec2 kab = vec2(-1.04, 1.04) * ka + kr.zw;
+            gs = clamp(out_f0 * kab.x + out_f90 * kab.y, 0.0, 1.0);
+        }
+        imageStore(lt2_float_out[LT2_IMAGE_PT_RR_NORMAL], pixel, vec4(n_wet, nr_w));
+        imageStore(lt2_float_out[LT2_IMAGE_PT_RR_SPECULAR], pixel, vec4(gs, 1.0));
+    }
+}

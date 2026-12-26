@@ -105,7 +105,7 @@ takes it for a newer version and does not join. Raise it with any change to
 what a Standard game's machines send each other, and with every raise of
 HALO_PORT_NETWORK_VERSION: HALO_PORT_STANDARD_BASE_VERSION is the network
 version it was last raised for, and the build fails until they agree. */
-#define HALO_PORT_STANDARD_NETWORK_VERSION 49
+#define HALO_PORT_STANDARD_NETWORK_VERSION 50
 /* (1: the rate agreed; 2: the players' sub-steps sent, network_substeps.c;
 3: OpenCE players in the game, network_standard.c's mixed games; 4: a
 player moved to the other team by the host, network_host_controls.c; 5:
@@ -219,32 +219,33 @@ host's inventory marks the swap's weapons (distributed_inventory's swap_given,
 network_objects.c), which an older client's ally never readies; 43: a
 multiplayer host collects the dead bodies past game.max_bodies (12), the
 oldest no person sees first (garbage_bodies.c); its game state differs from an
-older host's; 44: a Glassed gametype's last options byte is glassed_left_out,
-a flag for its vehicles and one for its Covenant; with the Covenant's clear
-every machine opens the AI's gate and puts each player on team 10 + slot, and
-the host places squads of b30's Covenant at the drop (glassed_ai.c: three,
-four past 8 players, five past 12); an older machine keeps the gate shut
-and the slot teams; 45: a Glassed game's
-Royale state carries, after the map config's hash, each squad's beacon call
-spent and the calls being held: the caller, the beacon and the match tick it
-began (royale.c's royale_beacon_write); an older machine refuses the state;
-46: a Glassed gametype's glassed_left_out gains a flag for its Marines; with
-it clear (and the Covenant's) the host places b30's Marines at the crashed
-Pelican, and a Glassed game's Royale network state carries, after the beacon
-calls, a byte for the Marines' fight and 15 for the players they have turned on
-(glassed_ai.c); an older machine would read the state wrong; 47: with a
-Glassed game's Covenant on, the host places the island file's boss (b30's two
-Hunters) and, when both are dead, one legendary loot item at the body; a
-Glassed game's Royale network state carries, after the Marines' bytes, 22 for
-the boss: its fall, the killer's slot, the prize, and each Hunter and the
-match tick it died (glassed_ai.c), so every machine shows the same feed line;
-an older machine would read the state wrong; 48: a Glassed game's pings are
-played though it has no teams: the host takes a squad player's ping and sends
-it on to the machines of that player's squad (network_markers.c's
+older host's; 44: host-synced Time of Day preset and day cycle
+(network_time_of_day.c, _distributed_message_time_of_day); 45: a Glassed
+gametype's last options byte is glassed_left_out, a flag for its vehicles and
+one for its Covenant; with the Covenant's clear every machine opens the AI's
+gate and puts each player on team 10 + slot, and the host places squads of
+b30's Covenant at the drop (glassed_ai.c: three, four past 8 players, five
+past 12); an older machine keeps the gate shut and the slot teams; 46: a
+Glassed game's Royale state carries, after the map config's hash, each squad's
+beacon call spent and the calls being held: the caller, the beacon and the
+match tick it began (royale.c's royale_beacon_write); an older machine refuses
+the state; 47: a Glassed gametype's glassed_left_out gains a flag for its
+Marines; with it clear (and the Covenant's) the host places b30's Marines at
+the crashed Pelican, and a Glassed game's Royale network state carries, after
+the beacon calls, a byte for the Marines' fight and 15 for the players they
+have turned on (glassed_ai.c); an older machine would read the state wrong;
+48: with a Glassed game's Covenant on, the host places the island file's boss
+(b30's two Hunters) and, when both are dead, one legendary loot item at the
+body; a Glassed game's Royale network state carries, after the Marines' bytes,
+22 for the boss: its fall, the killer's slot, the prize, and each Hunter and
+the match tick it died (glassed_ai.c), so every machine shows the same feed
+line; an older machine would read the state wrong; 49: a Glassed game's pings
+are played though it has no teams: the host takes a squad player's ping and
+sends it on to the machines of that player's squad (network_markers.c's
 markers_available and markers_sees, glassed_screen.c) while both are in the
 fight (in the Pelican, falling, alive or down), never to another squad's nor
 to a gulag fighter's, a spectator's or a player out's, and takes none from a
-player not in the fight; an older machine refuses them; 49: a Duel game's
+player not in the fight; an older machine refuses them; 50: a Duel game's
 state carries its rounds, its line and their clock after Slayer's (duel.c's
 duel_write_network_state), so a client's players read Duel's lines of the HUD;
 an older machine refuses the state.

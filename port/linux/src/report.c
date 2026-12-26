@@ -113,11 +113,12 @@ int pc_menu_crash_question_open(void);
 /* menu_functions.c's: the safe graphics question, as the crash question */
 int pc_menu_safe_question_open(void);
 #ifdef HALO_GUEST
-/* port/android/guest/runtime/guest_host.h: the host's last lines, and its
-record of a crash */
+/* port/android/guest/runtime/guest_host.h: the host's last lines, its
+record of a crash, and its shader/pipeline cache request */
 unsigned int host_log_recent(char *buffer, unsigned int size);
 void host_crash_record(const char *path, const char *log, unsigned int log_size,
 	const unsigned long long *log_written);
+unsigned int host_caches(int what);
 #endif
 /* updater.c's: the build, in a few words */
 void updater_build_text(char *text, size_t size);
@@ -944,20 +945,24 @@ void perf_times_recent(unsigned long most, unsigned long milliseconds, struct pe
 /* What held the frames back, from their times (micros) and the work in
 each (work: the GPU's time on it, REPORT_GPU_UNKNOWN where not measured;
 the renderer's thread's, playing its records; the game's waits for the
-renderer and the display, and of those the display's pacing and
-display.max_fps's). Each part's share of the time: the GPU's, its time
-over the measured frames' time; the game's (its thread on the CPU), a
-frame's time less its waits; the renderer's thread's, its time; the
-pacing's, its waits; each over all the frames' time. A frame the game
-waited for the pacing on (REPORT_PACED_FRAME_PERCENT of its time) was held
-back by it: without it the frame would have been shorter, however busy the
-parts were (with vsync's FIFO the game, the renderer's thread and the GPU
+renderer and the display, and of those the display's pacing,
+display.max_fps's, and low-latency VRR / Reflex sleep:
+host_render_stream.c's paced_microseconds). Each part's share of the time:
+the GPU's, its time over the measured frames' time; the game's (its thread
+on the CPU), a frame's time less its waits; the renderer's thread's, its
+time; the pacing's, its waits; each over all the frames' time. A frame the
+game waited for the pacing on (REPORT_PACED_FRAME_PERCENT of its time) was
+held back by it: without it the frame would have been shorter, however busy
+the parts were (with vsync's FIFO the game, the renderer's thread and the GPU
 take their turns, and none is busy all the frame). The verdict: limited by
 vsync or the frame cap if REPORT_PACED_FRAMES_PERCENT of the frames were so
 held and no part is busy for REPORT_BUSY_PERCENT of the time; else the
 busiest of the GPU, the game and the renderer's thread (GPU-bound,
-CPU-bound: the game, or the renderer's thread). No verdict on fewer than
-REPORT_GPU_FEWEST measured frames. */
+CPU-bound: the game, or the renderer's thread). When a part is already
+saturated (busiest >= REPORT_BUSY_PERCENT) while work->paced is non-zero,
+the pacing sleep is low-latency / VRR pacer sleep rather than waiting on
+vsync or a frame cap. No verdict on fewer than REPORT_GPU_FEWEST measured
+frames. */
 void report_gpu_summary(const uint32_t *micros, const struct report_frame_work *work, unsigned long count,
 	char *text, size_t size)
 {
@@ -1024,7 +1029,10 @@ void report_gpu_summary(const uint32_t *micros, const struct report_frame_work *
 		sorted[(measured - 1) * 99 / 100] / 1000.0);
 	REPORT_PRINT("Busy: the GPU %.0f%%, the game %.0f%%, the renderer's thread %.0f%% of the time\n", gpu_share,
 		game_share, render_share);
-	REPORT_PRINT("Waiting for vsync or the frame cap: %.0f%% of the time, on %.0f%% of the frames\n",
+	REPORT_PRINT("%s: %.0f%% of the time, on %.0f%% of the frames\n",
+		(paced_total > 0 && busiest >= REPORT_BUSY_PERCENT) ?
+			"Low-latency / VRR pacer sleep" :
+			"Waiting for vsync or the frame cap",
 		paced_share, paced_frames_share);
 	REPORT_PRINT("Verdict: %s\n", verdict);
 #undef REPORT_PRINT
@@ -1876,6 +1884,103 @@ void report_where_text(const struct report_where *where, char *text, size_t size
 #undef WHERE_PRINT
 }
 
+/* whether display.temporal_aa is active on this backend and therefore
+takes display.anti_aliasing's place (matching d3d8_device.c's
+temporal_upscaling / anti_aliasing_read) */
+static int report_temporal_aa_active(const char **technique_out)
+{
+	const char *temporal = config_string("display.temporal_aa");
+
+	if (!strcmp(temporal, "fsr") && xgpu_backend_capabilities.temporal_upscale)
+	{
+		if (technique_out)
+			*technique_out = "fsr";
+		return 1;
+	}
+	if (!strcmp(temporal, "dlss") && xgpu_backend_capabilities.temporal_dlss)
+	{
+		if (technique_out)
+			*technique_out = "dlss";
+		return 1;
+	}
+	if (!strcmp(temporal, "metalfx") && xgpu_backend_capabilities.temporal_metalfx)
+	{
+		if (technique_out)
+			*technique_out = "metalfx";
+		return 1;
+	}
+	return 0;
+}
+
+/* the most of the active refined meshes snapshot taken into report.md */
+#define REPORT_ACTIVE_MESHES_MOST (32 * 1024)
+
+/* the host's per-process active refined meshes Markdown snapshot
+(port/linux/vulkan/rt_mesh_report.c: rt_mesh_report_default_snapshot_path),
+read without crossing a new guest/host import; NULL when none was published */
+static char *report_active_refined_meshes_read(void)
+{
+	const char *override_path = getenv("HALO_RT_MESH_REPORT_PATH");
+	char path[1200];
+	unsigned long pid = (unsigned long)getpid();
+	FILE *file;
+	char *data;
+	size_t got;
+
+	path[0] = 0;
+	if (override_path && override_path[0])
+	{
+		if (snprintf(path, sizeof(path), "%s", override_path) >= (int)sizeof(path))
+			return NULL;
+	}
+	else
+	{
+#ifdef HALO_WINDOWS
+		const char *local = getenv("LOCALAPPDATA");
+
+		if (!local || !local[0])
+			return NULL;
+		if (snprintf(path, sizeof(path), "%s\\OpenH1\\rt_active_meshes_%lu.md", local, pid) >= (int)sizeof(path))
+			return NULL;
+#else
+		const char *xdg = getenv("XDG_CACHE_HOME");
+		const char *home = getenv("HOME");
+
+		if (xdg && xdg[0])
+		{
+			if (snprintf(path, sizeof(path), "%s/openh1/rt_active_meshes_%lu.md", xdg, pid) >= (int)sizeof(path))
+				return NULL;
+		}
+		else if (home && home[0])
+		{
+			if (snprintf(path, sizeof(path), "%s/.cache/openh1/rt_active_meshes_%lu.md", home, pid) >= (int)sizeof(path))
+				return NULL;
+		}
+		else
+			return NULL;
+#endif
+	}
+
+	file = fopen(path, "rb");
+	if (!file)
+		return NULL;
+	data = malloc(REPORT_ACTIVE_MESHES_MOST + 1);
+	if (!data)
+	{
+		fclose(file);
+		return NULL;
+	}
+	got = fread(data, 1, REPORT_ACTIVE_MESHES_MOST, file);
+	fclose(file);
+	if (got == 0)
+	{
+		free(data);
+		return NULL;
+	}
+	data[got] = 0;
+	return data;
+}
+
 /* report.md: a GitHub issue's body (report_send pastes it); a crash's has
 the system and settings alone, this run's time, game and frames being of no
 help (report_crash_summary heads it) */
@@ -1883,10 +1988,11 @@ static char *report_text(const char *name, int crash)
 {
 	static const char *const settings[] = {
 		"display.graphics", "display.mode", "display.resolution", "display.window_size", "display.resolution_scaling",
+		"display.render_scale", "display.temporal_aa",
 		"display.vsync", "display.max_fps", "display.low_latency", "display.anti_aliasing", "display.hdr",
 		"display.refresh_rate", "game.sim_rate", "network.online",
 	};
-	size_t size = 64 * 1024, used = 0, index;
+	size_t size = 96 * 1024, used = 0, index;
 	char *text = malloc(size), line[2048], build[160];
 	struct report_where where;
 	uint32_t *micros, *at_ms;
@@ -1962,7 +2068,16 @@ static char *report_text(const char *name, int crash)
 	for (index = 0; index < sizeof(settings) / sizeof(settings[0]); index++)
 	{
 		if (config_text(settings[index], line, sizeof(line)))
-			REPORT_PRINT("%s = %s\n", settings[index], line);
+		{
+			const char *temporal = NULL;
+
+			if (!strcmp(settings[index], "display.anti_aliasing") && strcmp(line, "off") &&
+				report_temporal_aa_active(&temporal))
+				REPORT_PRINT("%s = %s (inactive: display.temporal_aa \"%s\" antialiases)\n",
+					settings[index], line, temporal);
+			else
+				REPORT_PRINT("%s = %s\n", settings[index], line);
+		}
 	}
 	REPORT_PRINT("```\n");
 	if (crash)
@@ -2012,6 +2127,18 @@ static char *report_text(const char *name, int crash)
 	free(at_ms);
 	free(work);
 	REPORT_PRINT("```\n");
+	{
+		char *meshes = report_active_refined_meshes_read();
+
+		if (meshes)
+		{
+			if (!strncmp(meshes, "## Active refined meshes", 24))
+				REPORT_PRINT("\n%s", meshes);
+			else
+				REPORT_PRINT("\n## Active refined meshes\n\n%s", meshes);
+			free(meshes);
+		}
+	}
 #undef REPORT_PRINT
 	return text;
 }
@@ -2303,6 +2430,32 @@ static void report_safe_graphics_start(int crashed, const char *record)
 	report_safe.ask = plan.ask;
 }
 
+/* After a crash inside a GPU driver / shader compiler (e.g. nvgpucomp64.dll,
+amdvlk64.dll, VK_ERROR_DEVICE_LOST), clear the Vulkan pipeline cache before
+the window opens and, if Path Tracing was enabled, fall back to Classic for
+this run so a driver/shader bug can never trap the player in a startup crash
+loop before they can reach Settings. */
+static void report_gpu_crash_recovery(int crashed, const char *record)
+{
+	if (!crashed || !record || !safe_graphics_shader_driver_crash(record))
+		return;
+#ifdef HALO_GUEST
+	host_caches(1);
+#endif
+	if (config_boolean("display.ray_traced_lighting"))
+	{
+		config_set_for_run("display.ray_traced_lighting", "false");
+		platform_log("report: previous run crashed in the GPU driver/shader compiler: "
+			"clearing the shader cache and starting in Classic mode for this run "
+			"(re-enable Path Tracing in Settings)");
+	}
+	else
+	{
+		platform_log("report: previous run crashed in the GPU driver/shader compiler: "
+			"clearing the shader cache before starting");
+	}
+}
+
 void report_safe_graphics_answer(int keep)
 {
 	char path[1200];
@@ -2393,6 +2546,7 @@ void report_session_start(void)
 	the window opens) */
 #if !defined(HALO_ANDROID) && !defined(HALO_IOS)
 	report_safe_graphics_start(fresh, fresh ? report_crash.record : NULL);
+	report_gpu_crash_recovery(fresh, fresh ? report_crash.record : NULL);
 #else
 	(void)fresh;
 #endif
@@ -3285,7 +3439,8 @@ int report_benchmark_write(unsigned long first, unsigned long last, const char *
 {
 	static const char *const settings[] = {
 		"display.graphics", "display.mode", "display.resolution", "display.window_size",
-		"display.resolution_scaling", "display.anti_aliasing", "display.ambient_occlusion", "display.ray_tracing",
+		"display.resolution_scaling", "display.render_scale", "display.temporal_aa",
+		"display.anti_aliasing", "display.ambient_occlusion", "display.ray_tracing",
 		"display.dynamic_lights", "display.vsync", "display.vrr", "display.max_fps", "display.low_latency",
 		"game.sim_rate",
 	};
@@ -3371,7 +3526,16 @@ int report_benchmark_write(unsigned long first, unsigned long last, const char *
 	for (index = 0; index < sizeof(settings) / sizeof(settings[0]); index++)
 	{
 		if (config_text(settings[index], line, sizeof(line)))
-			fprintf(file, "- %s: %s\n", settings[index], line);
+		{
+			const char *temporal = NULL;
+
+			if (!strcmp(settings[index], "display.anti_aliasing") && strcmp(line, "off") &&
+				report_temporal_aa_active(&temporal))
+				fprintf(file, "- %s: %s (inactive: display.temporal_aa \"%s\" antialiases)\n",
+					settings[index], line, temporal);
+			else
+				fprintf(file, "- %s: %s\n", settings[index], line);
+		}
 	}
 	fprintf(file, "\n## Computer\n\n");
 	updater_build_text(line, sizeof(line));

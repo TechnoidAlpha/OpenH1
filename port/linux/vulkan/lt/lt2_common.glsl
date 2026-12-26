@@ -68,47 +68,17 @@ bool lt2_walk_final(rayQueryEXT q, uint walk, uvec3 skip)
 }
 
 #define HIT_MESHES 4096u
+#define LT2_SBT_STRIDE_SHIFT 2u
+#define LT2_SBT_MESH(sbt) (((sbt) >> LT2_SBT_STRIDE_SHIFT) & (HIT_MESHES - 1u))
 #define HIT_MATERIALS (4096u * 4u)
-#define HIT_TEXTURES 512u
+#define HIT_TEXTURES 1024u
 
-// ---------- slots (xgpu_vulkan_lt2.h's LT2_IMAGE_*, LT2_BUFFER_*)
-#define LT2_IMAGE_INPUTS 0
-#define LT2_IMAGE_PREVIOUS_INPUTS 1
-#define LT2_IMAGE_DIFFUSE_ALBEDO 2
-#define LT2_IMAGE_SPECULAR_ALBEDO 3
-#define LT2_IMAGE_EMISSION 4
-#define LT2_IMAGE_SKY 5
-#define LT2_IMAGE_VIS 6
-#define LT2_IMAGE_STILL 7
-#define LT2_IMAGE_LIGHTS 8
-#define LT2_IMAGE_DIRECT 9
-#define LT2_IMAGE_MOVERS 10
-#define LT2_IMAGE_REFLECT 11
-#define LT2_IMAGE_FINAL 12
-#define LT2_IMAGE_GUIDES 13
-#define LT2_IMAGE_STILL_DIRECTION 14
-#define LT2_IMAGE_PROBES 15
-#define LT2_IMAGE_OWN_VIS 16
-#define LT2_IMAGE_META 18
-#define LT2_IMAGE_PT_RR_NORMAL 20
-#define LT2_IMAGE_PT_RR_DIFFUSE 21
-#define LT2_IMAGE_PT_RR_SPECULAR 22
-#define LT2_IMAGE_PT_RR_DISTANCE 23
+// ---------- slots, views, vis kinds, and lane rows (single source of truth shared with xgpu_vulkan_lt2.h)
+#include "lt2_slots_shared.h"
+
 // Scale RR hit distance (0.01..10000 wu) into normal FP16 range (4e-5..39.0)
 // without subnormal loss or FP16 overflow when LT2_IMAGE_FINAL is RGBA16F.
 #define LT2_PT_RR_HIT_SCALE 256.0
-#define LT2_IMAGE_OWN_STILL 24
-#define LT2_IMAGE_OWN_LIGHTS 32
-#define LT2_IMAGE_OWN_DIRECT 40
-#define LT2_IMAGE_OWN_MOVERS 48
-#define LT2_IMAGE_OWN_REFLECT 56
-#define LT2_IMAGE_FULL_INPUTS 64
-#define LT2_IMAGE_FULL_GUIDES 65
-#define LT2_IMAGE_FULL_DIFFUSE_ALBEDO 66
-#define LT2_IMAGE_FULL_SPECULAR_ALBEDO 67
-#define LT2_IMAGE_FULL_EMISSION 68
-#define LT2_IMAGE_LIGHT_LOW 69
-#define LT2_IMAGE_SHINE 70
 // (the suns' highlight's split between lanes H and F: H's reflections take a sun narrower than this, of the first
 // LT2_SUN_SHINE_SUNS; F's direct light every other)
 #define LT2_SUN_SHINE_NARROWEST_SPLIT 0.2
@@ -130,49 +100,6 @@ bool lt2_walk_final(rayQueryEXT q, uint walk, uvec3 skip)
 // over the shaded rock 0.2 linear brighter than Classic's)
 #define LT2_SUN_AIR_REACH 4096.0
 #define LT2_SUN_SHINE_SUNS 2
-#define LT2_IMAGE_VOLUME 71
-#define LT2_IMAGE_OWN_EFFECTS 72
-#define LT2_IMAGE_OWN_VOLUME 80
-#define LT2_IMAGE_WEATHER_ROOF (LT2_IMAGE_OWN_VOLUME + 3)
-#define LT2_IMAGE_SKY_MIP 88
-#define LT2_IMAGES 89
-#define LT2_BUFFER_FRAME 0
-#define LT2_BUFFER_OWN_VIS 1
-#define LT2_BUFFER_OWN_STILL 3
-#define LT2_BUFFER_OWN_LIGHTS 6
-#define LT2_BUFFER_OWN_DIRECT 9
-#define LT2_BUFFER_OWN_MOVERS 12
-#define LT2_BUFFER_OWN_REFLECT 14
-#define LT2_BUFFER_OWN_EFFECTS 16
-#define LT2_BUFFER_EXPOSURE 20
-#define LT2_BUFFERS 21
-
-// (xgpu_vulkan_lt2.h's LT2_VIEW_*, LT2_VIS_*, LT2_LANE_*)
-#define LT2_VIEW_NONE 0
-#define LT2_VIEW_VIS 1
-#define LT2_VIEW_STILL 2
-#define LT2_VIEW_DIRECT 3
-#define LT2_VIEW_MOVERS 4
-#define LT2_VIEW_REFLECT 5
-#define LT2_VIEW_LIGHTS 6
-#define LT2_VIEW_VOLUME 7
-#define LT2_VIEW_UPSAMPLE 8
-#define LT2_VIEW_POSE 9
-#define LT2_VIS_NONE 0xffffffffu
-#define LT2_VIS_KIND_NONE 0u
-#define LT2_VIS_KIND_STRUCTURE 1u
-#define LT2_VIS_KIND_STILL 2u
-#define LT2_VIS_KIND_MOVING 3u
-#define LT2_VIS_KIND_FIRST_PERSON 4u
-#define LT2_LANE_VIS 0
-#define LT2_LANE_STILL 1
-#define LT2_LANE_LIGHTS 2
-#define LT2_LANE_DIRECT 3
-#define LT2_LANE_MOVERS 4
-#define LT2_LANE_REFLECT 5
-#define LT2_LANE_EFFECTS 6
-#define LT2_LANE_VOLUME 7
-#define LT2_LANES 8
 
 // ---------- set 0: lt2's own
 // the frame's uniforms (xgpu_vulkan_lt2.h's struct xgpu_vulkan_lt2_common)
@@ -237,12 +164,14 @@ layout(set = 1, binding = 1) uniform sampler2D hit_textures[HIT_TEXTURES];
 
 // ---------- helpers
 
+#ifndef LT2_RAYGEN
 // the thread's pixel, or false out of the frame's rectangle (a pixel kernel's first line: if (!lt2_pixel(p)) return;)
 bool lt2_pixel(out ivec2 pixel)
 {
     pixel = ivec2(gl_GlobalInvocationID.xy) + pass.rectangle.xy;
     return all(lessThan(pixel, pass.rectangle.zw));
 }
+#endif
 
 vec4 lt2_fetch(int slot, ivec2 pixel)
 {
@@ -289,6 +218,7 @@ uvec4 lt2_vis_encode(uint mesh, uint triangle, vec2 uv, uint instance, uint kind
 // ---------- the pixel's surface, from the pre-pass's inputs (lt/indirect.glsl's surface_at, lt/e1.frag's pixel_ray)
 #define LT2_INPUT_PRESENT 0x400u
 #define LT2_RECEIVER_FIRST_PERSON 65535u
+#define LT2_OWNER_PLAYER_LEGS_BIT (1u << 16u)
 
 vec3 lt2_unfold(vec2 e)
 {
@@ -302,6 +232,11 @@ vec3 lt2_unfold(vec2 e)
 bool lt2_first_person(uint owner)
 {
     return (owner & 0xFFFFu) == LT2_RECEIVER_FIRST_PERSON;
+}
+
+bool lt2_player_legs(uint owner)
+{
+    return (owner & LT2_OWNER_PLAYER_LEGS_BIT) != 0u;
 }
 
 // the unit ray through a pixel's middle, its owner's projection (the first-person weapon's tangents its own,

@@ -108,7 +108,7 @@ struct xgpu_backend_capabilities
 	soft against the scene's depth, as the VR mode's eyes draw it (the pixel
 	key's vr_effect at 1: d3d8_device.c's soft_effect_key) */
 	BOOL soft_effects;
-	/* display.temporal_aa "fsr": a window's view upscaled with AMD FSR
+	/* display.temporal_aa "fsr": a window's view upscaled with AMD FSR 4
 	(xgpu_backend_temporal) */
 	BOOL temporal_upscale;
 	/* display.temporal_aa "dlss": a window's view upscaled with NVIDIA DLSS
@@ -328,7 +328,10 @@ default inverses after it), and the poses that changed this frame
 struct xgpu_world_rt_pose;
 struct xgpu_world_rt_keyframe_header;
 struct xgpu_world_rt_trs;
+struct xgpu_world_rt_skinned_part;
 void xgpu_backend_world_rt_skinned_mesh(unsigned long id, const void *data, unsigned long size);
+void xgpu_backend_world_rt_skinned_parts(unsigned long id, const struct xgpu_world_rt_skinned_part *parts,
+	unsigned long count);
 void xgpu_backend_world_rt_poses(const struct xgpu_world_rt_pose *poses, unsigned long count);
 void xgpu_backend_world_rt_keyframes(const struct xgpu_world_rt_keyframe_header *headers, unsigned long count,
 	const struct xgpu_world_rt_trs *trs, unsigned long trs_count);
@@ -350,6 +353,19 @@ void xgpu_backend_world_rt_instance_moves(const struct xgpu_world_ao_instance_mo
 /* facts for the ray-traced scene, count pairs of words (xgpu_stream.h's
 WORLD_AO_MESH _INSTANCE_FACTS or _TEXTURE_FACTS, kind) */
 void xgpu_backend_world_rt_facts(unsigned int kind, const unsigned int *pairs, unsigned long count);
+/* active structure BSP's cluster-to-cluster PVS bitset (xgpu_stream.h's
+WORLD_AO_MESH _CLUSTER_PVS: header[4] + cluster_count * row_words uint32_t
+words; NULL or size 0 resets) */
+void xgpu_backend_world_rt_cluster_pvs(const void *data, unsigned long size);
+/* unified 3D emissive & volumetric effect primitives (xgpu_stream.h's
+WORLD_AO_MESH _VOL_EFFECTS: up to XGPU_WORLD_RT_VOL_EFFECTS records) */
+void xgpu_backend_world_rt_vol_effects(const void *effects, unsigned int count);
+/* world-space path-traced PBR fluid blood decals (xgpu_stream.h's
+WORLD_AO_MESH _BLOOD_DECALS: up to XGPU_WORLD_RT_BLOOD_DECALS records) */
+void xgpu_backend_world_rt_blood_decals(const void *decals, unsigned int count);
+/* ground-truth per-frame physics feed from Halo's live object table
+(xgpu_stream.h's WORLD_AO_MESH _SIM_AGENTS: up to XGPU_WORLD_RT_SIM_AGENTS) */
+void xgpu_backend_world_rt_sim_agents(const void *agents, unsigned int count);
 /* (palette: the device's palette, which a palettized texture's texels
 index (the game's one, the vector palette of its P8 bump maps:
 rasterizer_xbox.c sets it on every stage); NULL none) */

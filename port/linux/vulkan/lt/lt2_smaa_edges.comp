@@ -1,0 +1,150 @@
+// LT2_SMAA_EDGES.COMP
+//
+// Wave 73: Tile-Culled In-Place Compute SMAA Pass 1 (Luma Edge Detection + Active Tile Compaction).
+// Cooperatively loads a 12x12 tile into LDS (2.25 fetches/px vs 7), computes exact SMAA_PRESET_MEDIUM
+// luma edges, writes RG8 edges, builds indirect dispatch lists for weights (~15% tiles) and in-place
+// blend (~18% tiles), and snapshots the 10x10 source colors of active blend tiles from LDS (zero
+// extra reads of target, zero stencil buffer, zero full-screen spare copy).
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_vote : require
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2D smaa_color;
+layout(set = 0, binding = 5, rg8) writeonly uniform image2D smaa_edges_out;
+layout(set = 0, binding = 8) buffer SmaaMeta
+{
+    uint words[];
+} smaa_meta;
+layout(set = 0, binding = 9) writeonly buffer SmaaColors
+{
+    uvec2 pixels[];
+} smaa_colors;
+
+layout(push_constant) uniform SmaaPush
+{
+    vec4 metrics; // 1/w, 1/h, w, h
+    uvec4 dims;   // width, height, grid_w, grid_h
+} pc;
+
+shared float s_luma[12][12];
+shared uvec2 s_col[10][10];
+shared uint s_wg_flags[4];
+shared uint s_blend_slot;
+
+vec2 smaa_edge_at(int x, int y)
+{
+    float L = s_luma[y][x];
+    float Lleft = s_luma[y][x - 1];
+    float Ltop = s_luma[y - 1][x];
+    vec2 d = abs(vec2(L) - vec2(Lleft, Ltop));
+    vec2 e = step(vec2(0.1), d);
+    if (e.x + e.y == 0.0)
+        return vec2(0.0);
+    float Lright = s_luma[y][x + 1];
+    float Lbottom = s_luma[y + 1][x];
+    vec2 max_d = max(d, abs(vec2(L) - vec2(Lright, Lbottom)));
+    float Lleftleft = s_luma[y][x - 2];
+    float Ltoptop = s_luma[y - 2][x];
+    max_d = max(max_d, abs(vec2(Lleft, Ltop) - vec2(Lleftleft, Ltoptop)));
+    float final_d = max(max_d.x, max_d.y);
+    return e * step(vec2(final_d), 2.0 * d);
+}
+
+void main()
+{
+    ivec2 size = ivec2(pc.dims.xy);
+    ivec2 wg_xy = ivec2(gl_WorkGroupID.xy);
+    ivec2 wg_origin = wg_xy * 8;
+    ivec2 local_xy = ivec2(gl_LocalInvocationID.xy);
+    uint lid = gl_LocalInvocationIndex;
+
+    // Cooperative 12x12 load: [wg_origin - 2 .. wg_origin + 9] -> s_luma[12][12] and s_col[10][10].
+    for (uint i = lid; i < 144u; i += 64u)
+    {
+        int ly = int(i / 12u);
+        int lx = int(i - uint(ly) * 12u);
+        ivec2 tc = clamp(wg_origin + ivec2(lx - 2, ly - 2), ivec2(0), size - 1);
+        vec4 c = texelFetch(smaa_color, tc, 0);
+        s_luma[ly][lx] = dot(c.rgb, vec3(0.2126, 0.7152, 0.0722));
+        if (lx >= 1 && lx <= 10 && ly >= 1 && ly <= 10)
+            s_col[ly - 1][lx - 1] = uvec2(packHalf2x16(c.rg), packHalf2x16(c.ba));
+    }
+    if (lid < 4u)
+        s_wg_flags[lid] = 0u;
+    barrier();
+
+    ivec2 px = wg_origin + local_xy;
+    bool in_bounds = px.x < size.x && px.y < size.y;
+    vec2 e = in_bounds ? smaa_edge_at(local_xy.x + 2, local_xy.y + 2) : vec2(0.0);
+    if (in_bounds)
+        imageStore(smaa_edges_out, px, vec4(e, 0.0, 0.0));
+
+    bool has_w = (e.x > 0.0 || e.y > 0.0);
+    bool has_b = has_w;
+    if (in_bounds && local_xy.x == 7 && (px.x + 1) < size.x)
+    {
+        vec2 er = smaa_edge_at(10, local_xy.y + 2);
+        if (er.x > 0.0)
+            has_b = true;
+    }
+    if (in_bounds && local_xy.y == 7 && (px.y + 1) < size.y)
+    {
+        vec2 eb = smaa_edge_at(local_xy.x + 2, 10);
+        if (eb.y > 0.0)
+            has_b = true;
+    }
+
+    uint flags = (has_w ? 1u : 0u) | (has_b ? 2u : 0u);
+    uint sg_flags = (subgroupAny(has_w) ? 1u : 0u) | (subgroupAny(has_b) ? 2u : 0u);
+    if (gl_SubgroupSize < 64u)
+    {
+        if (subgroupElect())
+            s_wg_flags[gl_SubgroupID] = sg_flags;
+        barrier();
+        flags = s_wg_flags[0] | s_wg_flags[1] | s_wg_flags[2] | s_wg_flags[3];
+    }
+    else
+        flags = sg_flags;
+
+    uint grid_w = pc.dims.z;
+    uint grid_n = grid_w * pc.dims.w;
+    uint tile_idx = uint(wg_xy.y) * grid_w + uint(wg_xy.x);
+    uint packed_tile = (uint(wg_xy.x) & 0xFFFFu) | ((uint(wg_xy.y) & 0xFFFFu) << 16u);
+
+    if (lid == 0u)
+    {
+        smaa_meta.words[8u + tile_idx] = (flags & 1u);
+        if ((flags & 1u) != 0u)
+        {
+            uint wslot = atomicAdd(smaa_meta.words[0], 1u);
+            if (wslot < grid_n)
+                smaa_meta.words[8u + grid_n + wslot] = packed_tile;
+        }
+        uint bslot = 0xFFFFFFFFu;
+        if ((flags & 2u) != 0u)
+        {
+            uint s = atomicAdd(smaa_meta.words[4], 1u);
+            if (s < grid_n)
+            {
+                smaa_meta.words[8u + 2u * grid_n + s] = packed_tile;
+                bslot = s;
+            }
+        }
+        s_blend_slot = bslot;
+    }
+    barrier();
+
+    uint bslot = s_blend_slot;
+    if (bslot != 0xFFFFFFFFu)
+    {
+        uint base = bslot * 100u;
+        for (uint i = lid; i < 100u; i += 64u)
+        {
+            uint ly = i / 10u;
+            uint lx = i - ly * 10u;
+            smaa_colors.pixels[base + i] = s_col[ly][lx];
+        }
+    }
+}

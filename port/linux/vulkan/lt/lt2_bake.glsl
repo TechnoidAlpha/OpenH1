@@ -262,7 +262,7 @@ void cone_footprint(vec3 d, float wide, vec3 e1, vec3 e2, vec2 uv[3], out vec2 d
 
 uint lt2_bake_candidate_material(rayQueryEXT q)
 {
-    uint mesh = uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, false)) & (HIT_MESHES - 1u);
+    uint mesh = LT2_SBT_MESH(uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, false)));
     uint record = mesh << 2;
     uint primitive = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, false)) + table.words[record + 3u];
     uint material_word = table.words[table.words[record + 2u] + (primitive >> 1)];
@@ -272,7 +272,7 @@ uint lt2_bake_candidate_material(rayQueryEXT q)
 // a geometry-1 candidate's alpha map's texel at the footprint of the ray's cone there (lt/e1.frag's candidate_texel)
 vec4 lt2_bake_candidate_texel(rayQueryEXT q, vec3 d, vec2 cone, uint at)
 {
-    uint mesh = uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, false)) & (HIT_MESHES - 1u);
+    uint mesh = LT2_SBT_MESH(uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, false)));
     uint record = mesh << 2;
     uint primitive = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, false)) + table.words[record + 3u];
     uint corners = table.words[record] + primitive * 3u, attributes = table.words[record + 1u];
@@ -982,13 +982,13 @@ bool lt2_bake_bsp_open(vec3 origin, vec3 d, float t_max)
     }
     if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT)
         return true;
-    if ((uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, true)) & (HIT_MESHES - 1u)) == bsp)
+    if (LT2_SBT_MESH(uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, true))) == bsp)
         return false;
     LT2_RAY_WALK(q, rayQueryInitializeEXT(q, scene, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsNoOpaqueEXT,
         RT_MASK_STRUCTURE, origin, 0.0, d, t_max))
     {
         if (rayQueryGetIntersectionGeometryIndexEXT(q, false) != 1 &&
-            (uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, false)) & (HIT_MESHES - 1u)) == bsp)
+            LT2_SBT_MESH(uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, false))) == bsp)
             rayQueryConfirmIntersectionEXT(q);
     }
     return rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT;

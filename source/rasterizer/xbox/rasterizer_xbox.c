@@ -1897,6 +1897,7 @@ void _rasterizer_window_begin(
 		system_exit(-1);
 	}
 	rasterizer_set_frustum_z(-1.0f, -1.0f);
+	halo_dynamic_lights_world_projection(); /* port: latch world projection before LT2/PT may skip classic lightmaps */
 	D3DDevice_SetRenderState(
 		D3DRS_FILLMODE,
 		rasterizer_debug_options.wireframe_enabled ? D3DFILL_WIREFRAME : D3DFILL_SOLID);
@@ -1996,6 +1997,7 @@ void rasterizer_view_end(
 	_rasterizer_window_set_fog(&rasterizer_view_window_fog);
 	rasterizer_set_frustum_z(-1.0f, -1.0f);
 	rasterizer_view_viewport(&global_window_parameters.camera.viewport_bounds);
+	halo_dynamic_lights_world_projection(); /* port: restore latched world projection after nested view */
 }
 
 boolean rasterizer_preinitialize__fill_you_up_with_the_devils_cock(

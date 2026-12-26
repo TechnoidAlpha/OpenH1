@@ -1,0 +1,42 @@
+// LT2_SKY_ATMO_TRANSMITTANCE.COMP
+//
+// Hillaire (EGSR 2020) Transmittance LUT (256x64 RGBA16F -> LT2_IMAGE_SKY_TRANSMITTANCE).
+// 40-step optical depth integration through Rayleigh + Mie + Ozone atmosphere.
+// Dispatched ONLY when sky_gen / atmosphere parameters change (0.00 ms steady-state).
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "lt2_common.glsl"
+#include "lt2_sky_atmo_common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+void main()
+{
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 sz = imageSize(lt2_float_out[LT2_IMAGE_SKY_TRANSMITTANCE]);
+    if (p.x >= sz.x || p.y >= sz.y)
+        return;
+
+    SkyAtmoParams atmo = sky_atmo_load();
+    vec2 uv = (vec2(p) + 0.5) / vec2(sz);
+    float r, mu;
+    sky_atmo_uv_to_transmittance(uv, r, mu);
+
+    float d = sky_atmo_ray_to_top(r, mu);
+    const int STEPS = 40;
+    float dt = d / float(STEPS);
+    vec3 optical_depth = vec3(0.0);
+
+    for (int i = 0; i < STEPS; i++)
+    {
+        float t = (float(i) + 0.5) * dt;
+        float ri = sqrt(max(r * r + t * t + 2.0 * r * mu * t, SKY_ATMO_R_PLANET * SKY_ATMO_R_PLANET));
+        vec3 rayleigh_s, ext;
+        float mie_s;
+        sky_atmo_medium(ri - SKY_ATMO_R_PLANET, atmo, rayleigh_s, mie_s, ext);
+        optical_depth += ext * dt;
+    }
+
+    vec3 transmittance = exp(-optical_depth);
+    imageStore(lt2_float_out[LT2_IMAGE_SKY_TRANSMITTANCE], p, vec4(transmittance, 1.0));
+}

@@ -85,8 +85,9 @@ static real render_sky_globals[MAXIMUM_SKIES_PER_SCENARIO] = {0.f};
 
 /* ---------- public code */
 
-void render_sky(
-	void)
+void render_sky_ex(
+	boolean queue_lights,
+	boolean draw_model)
 {
 	real_matrix4x3 node_matrices[MAXIMUM_NODES_PER_ANIMATION];
 	struct real_orientation node_orientations[MAXIMUM_NODES_PER_ANIMATION];
@@ -163,10 +164,19 @@ void render_sky(
 						}
 						else if (animation->node_count == model->nodes.count)
 						{
-							real phase = (real)fmod(
-								(double)(render.time_delta_since_tick_sec / sky_animation->period + render_sky_globals[i]),
-								1.0);
-							render_sky_globals[i] = phase;
+							real phase;
+
+							if (queue_lights)
+							{
+								phase = (real)fmod(
+									(double)(render.time_delta_since_tick_sec / sky_animation->period + render_sky_globals[i]),
+									1.0);
+								render_sky_globals[i] = phase;
+							}
+							else
+							{
+								phase = render_sky_globals[i];
+							}
 							overlay_animation_apply_continuous(
 								animation,
 								animation->frame_count * phase,
@@ -198,7 +208,7 @@ void render_sky(
 				region_scales[i] = 1.f;
 			}
 
-			for (i = 0; !light_only && i < sky->lights.count; i++)
+			for (i = 0; queue_lights && !light_only && i < sky->lights.count; i++)
 			{
 				struct sky_light *light = TAG_BLOCK_GET_ELEMENT(
 					&sky->lights,
@@ -259,6 +269,11 @@ void render_sky(
 				;
 			}
 
+			if (!draw_model)
+			{
+				return;
+			}
+
 			view_matrix = *global_identity4x3;
 			view_matrix.position.x = render.camera.position.x * 0.9990234375f;
 			view_matrix.position.y = render.camera.position.y * 0.9990234375f;
@@ -317,6 +332,12 @@ void render_sky(
 	}
 
 	return;
+}
+
+void render_sky(
+	void)
+{
+	render_sky_ex(TRUE, TRUE);
 }
 
 /* ---------- private code */

@@ -50,6 +50,7 @@ kept on the item of the same id.
 #include "custom_edition_maps.h"
 #include "mcc_maps.h"
 #include "photo_mode.h"
+#include "theater.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -112,6 +113,7 @@ boolean pc_menu_browser_sort(char const *word);
 boolean pc_menu_browser_favorite(short row);
 boolean pc_menu_browser_select(struct widget_instance *widget, struct event_record *event, short row,
 	boolean *deleted);
+boolean pc_menu_browser_quick_host(struct widget_instance *widget, struct event_record *event, boolean *deleted);
 /* (menu_functions.c's coop_menu.inc: co-op's screens' bindings and
 actions, WHO CAN JOIN's choice kept, the co-op list's fix a host's, co-op's
 screen opened) */
@@ -394,6 +396,8 @@ static boolean screen_call_goat(struct widget_instance *widget, struct event_rec
 	boolean *deleted);
 static boolean screen_call_checkpoints(struct widget_instance *widget, struct event_record *event, char const *name,
 	boolean *deleted);
+static boolean screen_call_theater(struct widget_instance *widget, struct event_record *event, char const *name,
+	boolean *deleted);
 static boolean screen_call_licenses(struct widget_instance *widget, struct event_record *event, char const *name,
 	boolean *deleted);
 static boolean screen_call_host_map(struct widget_instance *widget, struct event_record *event, char const *name,
@@ -456,6 +460,7 @@ static struct screen_action const screen_actions[] =
 	{ "lobby fix", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_coop },
 	{ "open settings", NULL, NULL, "port settings begin", NULL,
 		"main_menu/settings_select/player_setup/player_profile_edit/video_settings/video_settings_screen", NULL },
+	{ "open theater", NULL, NULL, NULL, NULL, "screens/theater", NULL },
 	{ "open training", NULL, NULL, NULL, NULL, "main_menu/training/training_screen", NULL },
 	/* (the quit question, as QUIT and B on the main menu open it, and its OK:
 	screens/quit.xml) */
@@ -526,6 +531,14 @@ static struct screen_action const screen_actions[] =
 	{ "lobby settings", NULL, NULL, "port lobby settings", NULL, NULL, NULL },
 	{ "lobby host", NULL, NULL, "port host open", NULL, "main_menu/host_controls/host_controls_screen", NULL },
 	{ "lobby add player", NULL, NULL, "port lobby add player", NULL, NULL, NULL },
+	{ "lobby map left", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_lobby },
+	{ "lobby map right", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_lobby },
+	{ "lobby map pick", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_lobby },
+	{ "lobby gametype left", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_lobby },
+	{ "lobby gametype right", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_lobby },
+	{ "lobby gametype pick", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_lobby },
+	{ "lobby access left", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_lobby },
+	{ "lobby access right", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_lobby },
 	{ "lobby bots left", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_lobby },
 	{ "lobby bots right", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_lobby },
 	{ "lobby skill left", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_lobby },
@@ -642,7 +655,6 @@ static struct screen_action const screen_actions[] =
 	port/linux/game/visual_setup.c) */
 	{ "visual_setup select", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_visual_setup },
 	{ "visual_setup select_pt", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_visual_setup },
-	{ "visual_setup select_enhanced", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_visual_setup },
 	{ "visual_setup select_classic", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_visual_setup },
 	{ "visual_setup skip", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_visual_setup },
 	/* (Settings' GAME DATA, screens/game_data.xml (port/linux/src/
@@ -655,6 +667,15 @@ static struct screen_action const screen_actions[] =
 	pinned or not) */
 	{ "checkpoints play", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_checkpoints },
 	{ "checkpoints pin", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_checkpoints },
+	/* (Main Menu's THEATER, screens/theater.xml, and Theater pause actions: theater_menu.c) */
+	{ "theater play", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_theater },
+	{ "theater pin", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_theater },
+	{ "theater delete", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_theater },
+	{ "theater record", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_theater },
+	{ "theater restart", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_theater },
+	{ "theater hud", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_theater },
+	{ "theater exit", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_theater },
+	{ "theater main menu", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_theater },
 	/* (Settings' LICENSES, screens/licenses.xml and license_text.xml
 	(port/linux/src/licenses_page.c): the row's license's text opened, its
 	lines paged) */
@@ -713,6 +734,7 @@ static struct screen_action const screen_actions[] =
 static char const *const screen_action_names[] =
 {
 	"open campaign", "open solo", "open multiplayer", "open coop", "open host", "open host coop", "open settings",
+	"open theater",
 	"coop host", "coop join", "coop split", "coop host friends", "coop host anyone", "coop host invite", "coop fix",
 	"coop join link", "lobby fix",
 	"open training", "quit", "quit game", "back", "edit save", "edit discard", "search next", "search clear", "browser back", "browser host", "browser tab all",
@@ -734,6 +756,8 @@ static char const *const screen_action_names[] =
 	"goat tab display", "goat tab graphics", "goat tab audio", "goat tab controls", "goat tab gameplay",
 	"goat tab access", "goat tab system", "goat tab vr", "goat tab help", "goat row", "goat left", "goat right", "goat apply",
 	"goat cancel", "goat keep", "goat keep revert", "checkpoints play", "checkpoints pin",
+	"theater play", "theater pin", "theater delete", "theater record",
+	"theater restart", "theater hud", "theater exit", "theater main menu",
 	"licenses open", "licenses page up", "licenses page down",
 	"goat reset", "goat pick",
 	"goat leave save", "goat leave discard",
@@ -750,8 +774,7 @@ static char const *const screen_action_names[] =
 	"host_ctrl tab players", "host_ctrl tab game", "host_ctrl tab maps", "host_ctrl tab playlist",
 	"host_ctrl tab bans", "host_ctrl tab bots", "host_ctrl row", "host_ctrl left", "host_ctrl right",
 	"host_ctrl act 0", "host_ctrl act 1", "host_ctrl act 2", "host_ctrl act 3", "host_ctrl back",
-	"visual_setup select", "visual_setup select_pt", "visual_setup select_enhanced",
-	"visual_setup select_classic", "visual_setup skip",
+	"visual_setup select", "visual_setup select_pt", "visual_setup select_classic", "visual_setup skip",
 };
 
 /* a binding's value: the saved game's mission and difficulty (player 1's
@@ -769,7 +792,7 @@ struct screen_values
 static char const *const screen_binding_names[] =
 {
 	"campaign.level", "campaign.difficulty", "browser.title", "browser.counts", "browser.empty", "browser.searched",
-	"browser.host", "browser.tab", "browser.sort", "browser.sort.title", "browser.search.server", "browser.search.map",
+	"browser.host", "browser.more", "browser.tab", "browser.sort", "browser.sort.title", "browser.search.server", "browser.search.map",
 	"browser.search.any", "browser.panel.title", "browser.panel.where", "browser.panel.kind",
 	"browser.panel.kind.tone", "browser.panel.tick", "browser.panel.opence", "browser.panel.players",
 	"browser.panel.ping", "browser.panel.status", "browser.joinable", "browser.server", "browser.link",
@@ -781,12 +804,13 @@ static char const *const screen_binding_names[] =
 	"lobby.bots", "lobby.bots.shown", "lobby.bots.some", "lobby.bots.locked", "lobby.bots.count.locked", "lobby.skill", "lobby.teams",
 	"lobby.hijack", "lobby.hijack.shown", "lobby.spartan_link", "lobby.spartan_link.shown", "lobby.battle", "lobby.battle.shown",
 	"lobby.scoring", "lobby.scoring.shown",
-	"lobby.status", "lobby.start", "lobby.host", "lobby.settings", "lobby.controls", "lobby.waiting",
+	"lobby.status", "lobby.start", "lobby.host", "lobby.host.map", "lobby.host.mp", "lobby.guest", "lobby.access", "lobby.access.shown",
+	"lobby.settings", "lobby.controls", "lobby.waiting",
 	"lobby.team.change", "lobby.invite", "lobby.add", "lobby.chat", "lobby.details", "lobby.card", "lobby.inviting",
 	"lobby.panel.open", "lobby.card.name", "lobby.card.color", "lobby.card.ping", "lobby.card.platform",
 	"lobby.card.party", "lobby.card.note", "lobby.card.facts", "lobby.card.friend",
 	"lobby.card.mutable", "lobby.card.mute", "lobby.card.kick", "lobby.friends", "lobby.friends.count",
-	"lobby.friend", "lobby.friend.where", "lobby.friends.said", "lobby.map.picture", "lobby.description",
+	"lobby.friend", "lobby.friend.where", "lobby.friends.said", "lobby.map.picture", "lobby.mission.picture", "lobby.description",
 	"lobby.where", "lobby.author", "lobby.lineup", "lobby.lineup.names", "add.count", "add.title", "add.profile", "add.color", "add.help",
 	"add.done", "pause.friendly_fire", "pause.host_controls", "pause.end_game",
 	"pause.chapters", "stick.left", "stick.right", "stick.left.drift", "stick.right.drift",
@@ -802,6 +826,10 @@ static char const *const screen_binding_names[] =
 	"checkpoints.when", "checkpoints.players", "checkpoints.kind", "checkpoints.unavailable", "checkpoints.available",
 	"checkpoints.pinned", "checkpoints.pin", "checkpoints.chosen", "checkpoints.shot", "checkpoints.title",
 	"checkpoints.play",
+	"theater.detail", "theater.empty", "theater.map", "theater.mode", "theater.length", "theater.when",
+	"theater.size", "theater.rate", "theater.unavailable", "theater.available", "theater.pin", "theater.delete",
+	"theater.record", "theater.chosen", "theater.play", "theater.picture.map", "theater.picture.mission",
+	"theater.active", "theater.inactive", "theater.hud_label", "theater.beta_note",
 	"licenses.detail", "licenses.heading", "licenses.kind", "licenses.about", "licenses.title", "licenses.empty",
 	"goat.edited", "goat.tab_edited",
 	"goat.pins", "goat.vr", "goat.menu.wheel", "goat.search", "goat.pin_note",
@@ -813,7 +841,8 @@ static char const *const screen_binding_names[] =
 	"host_gt.count", "host_gt.search", "host_gt.searched", "host_gt.tab", "host_gt.has_custom", "host_gt.empty",
 	"host_gt.can_select", "host_gt.picture", "host_gt.panel.name", "host_gt.panel.meta", "host_gt.panel.rules",
 	"host_setup.detail", "host_setup.tab", "host_setup.network", "host_setup.coop", "host_setup.mp",
-	"host_setup.empty", "host_setup.panel.title", "host_setup.panel.meta", "host_setup.panel.help",
+	"host_setup.empty", "host_setup.accept", "host_setup.panel.picture", "host_setup.panel.mission", "host_setup.panel.gametype",
+	"host_setup.panel.title", "host_setup.panel.meta", "host_setup.panel.help",
 	"host_ctrl.title", "host_ctrl.detail", "host_ctrl.tab", "host_ctrl.has_bots", "host_ctrl.empty",
 	"host_ctrl.panel.title", "host_ctrl.panel.where", "host_ctrl.panel.status",
 	"host_ctrl.act0", "host_ctrl.act0.label", "host_ctrl.act1", "host_ctrl.act1.label",
@@ -821,7 +850,6 @@ static char const *const screen_binding_names[] =
 	"photo.available",
 	"visual_setup.gpu", "visual_setup.focus",
 	"visual_setup.pt.badge", "visual_setup.pt.subtitle", "visual_setup.pt.disabled",
-	"visual_setup.enhanced.badge", "visual_setup.enhanced.subtitle",
 	"visual_setup.classic.badge", "visual_setup.classic.subtitle",
 	"visual_setup.footer_note",
 };
@@ -847,6 +875,7 @@ static struct menu_table_source const *const screen_sources[] =
 	&pc_menu_host_gt_source,
 	&pc_menu_host_setup_source,
 	&pc_menu_host_ctrl_source,
+	&theater_menu_source,
 };
 
 static char const *const screen_source_names[] =
@@ -869,6 +898,7 @@ static char const *const screen_source_names[] =
 	"host_gt.rows",
 	"host_setup.rows",
 	"host_ctrl.rows",
+	"theater.films",
 };
 
 /* the chats a <chat> may name (menu_table.h), and their names */
@@ -940,6 +970,9 @@ static int screen_value(void *context, char const *name, char *value, unsigned l
 	/* (CONTINUE FROM...'s: checkpoint_menu.inc) */
 	if (!strncmp(name, "checkpoints.", 12))
 		return pc_menu_checkpoint_value(name, value, size);
+	/* (THEATER's: theater_menu.c) */
+	if (!strncmp(name, "theater.", 8))
+		return theater_menu_value(name, value, size);
 	/* (Settings' LICENSES': port/linux/src/licenses_page.c) */
 	if (!strncmp(name, "licenses.", 9))
 		return licenses_page_value(name, value, size);
@@ -960,6 +993,9 @@ static int screen_value(void *context, char const *name, char *value, unsigned l
 	if (!strncmp(name, "pause.", 6))
 	{
 		unsigned long rows = menu_tags_pause_rows(values->local_player_index);
+
+		if (theater_active())
+			return 0;
 
 		if (!strcmp(name, "pause.friendly_fire") && TEST_FLAG(rows, _host_controls_pause_friendly_fire))
 			snprintf(value, size, config_boolean("network.coop_own_friendly_fire") ? "FRIENDLY FIRE ON" :
@@ -1122,6 +1158,8 @@ static struct screen_place const screen_places[] =
 	/* (Choose Mission's CONTINUE FROM...: the kept checkpoints,
 	checkpoint_menu.inc) */
 	{ "checkpoints", "screens\\checkpoints", NULL, NULL },
+	/* (Main Menu's THEATER: recent and pinned films, theater_menu.c) */
+	{ "theater", "screens\\theater", NULL, NULL },
 	/* (Settings' LICENSES, as PROFILES' ABOUT's LICENSES › opens it: the
 	licenses this build carries, and the one chosen's text, as the list's
 	A opens it: licenses_page.c) */
@@ -1825,6 +1863,11 @@ static boolean screen_build(struct screen_open *open, struct menu_screen const *
 		case MENU_SCREEN_SPACE:
 			spaces++;
 			break;
+		case MENU_SCREEN_NOTE:
+			shown[index] = menu_screen_when(block->when);
+			if (shown[index])
+				heights[index] = 28;
+			break;
 		case MENU_SCREEN_BUTTONS:
 			heights[index] = BUTTONS_ROOM;
 			break;
@@ -1886,6 +1929,19 @@ static boolean screen_build(struct screen_open *open, struct menu_screen const *
 			screen's foot) */
 			spaces_left--;
 			height = spaces ? (short)(spaces_left ? extra / spaces : extra - (spaces - 1) * (extra / spaces)) : 0;
+			break;
+		case MENU_SCREEN_NOTE:
+			if (shown[index] && block->label)
+			{
+				struct widget_instance *note = screen_widget_add(widget, screens.hint_tag,
+					(short)((SCREEN_WIDTH - CARD_LARGE_HINT_WIDTH) / 2), (short)(top + 4));
+
+				if (note)
+				{
+					menu_screen_text(block->label, screen_value, &values, text, sizeof(text));
+					screen_text_set(note, text);
+				}
+			}
 			break;
 		case MENU_SCREEN_HEADER:
 		{
@@ -2885,8 +2941,6 @@ void menu_screen_closed(struct widget_instance *widget)
 
 	if (!open)
 		return;
-	if (!strcmp(open->place->screen, "visual_setup"))
-		visual_setup_video_close();
 	if (tall_of(open))
 	{
 		struct screen_tall *tall = tall_of(open);
@@ -3380,8 +3434,6 @@ void menu_screen_frame(struct widget_instance *widget)
 
 	if (!open)
 		return;
-	if (!strcmp(open->place->screen, "visual_setup"))
-		visual_setup_video_frame();
 	screen_game_data_poll();
 	/* (its file read again: made again, the focus on the same item) */
 	menu_screens_poll(ui_widget_port_milliseconds());
@@ -3516,8 +3568,9 @@ static boolean screen_call_browser(struct widget_instance *widget, struct event_
 	*deleted = FALSE;
 	if (!strcmp(name, "browser host"))
 	{
-		return screen_action_run(widget, event, pc_menu_browser_visit_kind() == 2 ? "open host coop" : "open host",
-			deleted);
+		if (pc_menu_browser_visit_kind() == 2)
+			return screen_action_run(widget, event, "open host coop", deleted);
+		return pc_menu_browser_quick_host(widget, event, deleted);
 	}
 	if (!strncmp(name, "browser tab ", 12))
 		return pc_menu_browser_tab(name + 12);
@@ -3600,6 +3653,16 @@ static boolean screen_call_checkpoints(struct widget_instance *widget, struct ev
 	boolean result = pc_menu_checkpoint_action(widget, event, name, screen_action_row, &checkpoint_deleted) != 0;
 
 	*deleted = checkpoint_deleted != 0;
+	return result;
+}
+
+static boolean screen_call_theater(struct widget_instance *widget, struct event_record *event, char const *name,
+	boolean *deleted)
+{
+	int theater_deleted = FALSE;
+	boolean result = theater_menu_action(widget, event, name, screen_action_row, &theater_deleted) != 0;
+
+	*deleted = theater_deleted != 0;
 	return result;
 }
 

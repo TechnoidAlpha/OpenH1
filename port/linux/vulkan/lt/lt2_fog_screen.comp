@@ -1,0 +1,200 @@
+// LT2_FOG_SCREEN.COMP
+//
+// Lean compute pass applying Halo's multi-layer fog_screen (b30 map room interior, c10, c40,
+// chillout) directly onto LT2_IMAGE_COMPOSE_OUT after fused Wavefront PT compose, keeping
+// fog_screen maps 100% on the fast fused Wavefront PT + SER + Pure Linear HDR + DLSS-RR path.
+#version 460
+#extension GL_EXT_samplerless_texture_functions : require
+#extension GL_GOOGLE_include_directive : require
+
+#include "camera.glsl"
+#include "fog.glsl"
+#include "pt_display.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+#define LT2_IMAGES 116
+#define LT2_LANES 8
+#define LT2_IMAGE_FULL_INPUTS 64
+#define LT2_IMAGE_FULL_DIFFUSE_ALBEDO 66
+#define LT2_IMAGE_OWN_VOLUME 80
+#define LT2_IMAGE_COMPOSE_OUT (LT2_IMAGE_OWN_VOLUME + 5)
+#define LT2_RECEIVER_FIRST_PERSON 65535u
+
+#define FOG_SCREEN_SLOT 1024
+#define GRID_WIDTH 160
+#define GRID_HEIGHT 90
+#define GRID_DEPTH 64
+#define GRID_FOG_TEXEL 2
+
+// Exact layout match to lt2_common.glsl set 0 / set 1 (with 1028 hit_textures for fog screen slots 1024..1027).
+layout(set = 0, binding = 0, std140) uniform Lt2Uniforms
+{
+    vec4 camera[4];
+    ivec4 corners;
+    vec4 cascades[4];
+    vec4 previous[4];
+    ivec4 previous_corners;
+    vec4 history;
+    ivec4 size;
+    ivec4 rectangle;
+    uvec4 owners;
+    uvec4 scene_at;
+    vec4 time;
+    uvec4 sky;
+    uvec4 lane[LT2_LANES];
+    vec4 weather_params;
+    vec4 weather_wind;
+    vec4 weather_roof;
+    vec4 weather_tint;
+} pass;
+
+layout(set = 0, binding = 2) uniform texture2D lt2_float[LT2_IMAGES];
+layout(set = 0, binding = 3) uniform utexture2D lt2_uint[LT2_IMAGES];
+layout(set = 0, binding = 4) uniform writeonly image2D lt2_float_out[LT2_IMAGES];
+layout(set = 0, binding = 7) uniform sampler lt2_linear;
+
+layout(set = 1, binding = 1) uniform sampler2D hit_textures[FOG_SCREEN_SLOT + 4];
+
+// 128-byte push constant payload (LT2_OWN_BYTES):
+//   t0[layer] = vec4(u.x, u.y, u.w, v.x)
+//   t1[layer] = vec4(v.y, v.w, uintBitsToFloat(col_unorm4x8), meta[layer])
+//   meta[0] = layers, meta[1] = fans, meta[2] = uintBitsToFloat(flags), meta[3] = exposure
+//   flags: bit 0 = pure linear HDR target, bit 1 = rr_target
+layout(push_constant) uniform Lt2Own
+{
+    vec4 t0[4];
+    vec4 t1[4];
+} own;
+
+vec4 fog_screen_cells(ivec2 pixel, float z)
+{
+    int last = GRID_HEIGHT * GRID_DEPTH;
+    vec4 view = texelFetch(lt2_float[LT2_IMAGE_OWN_VOLUME], ivec2(0, last), 0);
+    vec4 clip = texelFetch(lt2_float[LT2_IMAGE_OWN_VOLUME], ivec2(1, last), 0);
+    float near = max(clip.x, 1.0e-4), far = max(clip.y, 2.0 * near);
+    vec3 cell = vec3((vec2(pixel) + 0.5 - view.xy) / max(view.zw - view.xy, vec2(1.0)) *
+        vec2(GRID_WIDTH, GRID_HEIGHT),
+        log2(max(z, near) / near) / log2(far / near) * float(GRID_DEPTH)) - 0.5;
+    cell = clamp(cell, vec3(0.0), vec3(GRID_WIDTH - 1, GRID_HEIGHT - 1, GRID_DEPTH - 1));
+    int z0 = int(floor(cell.z));
+    int z1 = min(z0 + 1, GRID_DEPTH - 1);
+    float fz = cell.z - float(z0);
+    vec2 inv_size = 1.0 / vec2(textureSize(lt2_float[LT2_IMAGE_OWN_VOLUME], 0));
+    float u = (float(3 * GRID_WIDTH) + cell.x + 0.5) * inv_size.x;
+    float v0 = (float(z0 * GRID_HEIGHT) + cell.y + 0.5) * inv_size.y;
+    float v1 = (float(z1 * GRID_HEIGHT) + cell.y + 0.5) * inv_size.y;
+    vec4 s0 = textureLod(sampler2D(lt2_float[LT2_IMAGE_OWN_VOLUME], lt2_linear), vec2(u, v0), 0.0);
+    vec4 s1 = z1 != z0 ? textureLod(sampler2D(lt2_float[LT2_IMAGE_OWN_VOLUME], lt2_linear), vec2(u, v1), 0.0) : s0;
+    return max(mix(s0, s1, fz), vec4(0.0));
+}
+
+float fog_screen_layer(int layer, vec2 screen, vec2 size)
+{
+    vec4 a = own.t0[layer];
+    vec4 b = own.t1[layer];
+    vec2 st = vec2(a.x * screen.x - a.y * screen.y + a.z,
+                   a.w * screen.x - b.x * screen.y + b.y);
+    vec2 gx = vec2(a.x, a.w) * (2.0 / size.x);
+    vec2 gy = vec2(a.y, b.x) * (-2.0 / size.y);
+    vec3 texel = textureGrad(hit_textures[FOG_SCREEN_SLOT + layer], st, gx, gy).rgb;
+    vec3 col = unpackUnorm4x8(floatBitsToUint(b.z)).rgb;
+    return clamp(dot(texel, col), 0.0, 1.0);
+}
+
+float fog_screen_noise(vec2 screen, vec2 size, int layers, float fans)
+{
+    float through = 1.0 - fog_screen_layer(0, screen, size);
+    if (layers > 1)
+        through *= 1.0 - fog_screen_layer(1, screen, size);
+    if (layers > 2)
+        through *= 1.0 - fog_screen_layer(2, screen, size);
+    if (layers > 3)
+        through *= 1.0 - fog_screen_layer(3, screen, size);
+    return 1.0 - pow(max(through, 0.0), max(fans, 1.0));
+}
+
+void main()
+{
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy) + pass.rectangle.xy;
+    if (any(greaterThanEqual(pixel, pass.rectangle.zw)))
+        return;
+
+    if (textureSize(lt2_float[LT2_IMAGE_OWN_VOLUME], 0).x < 4 * GRID_WIDTH)
+        return;
+
+    int layers = int(own.t1[0].w + 0.5);
+    if (layers <= 0)
+        return;
+
+    int last = GRID_HEIGHT * GRID_DEPTH;
+    vec4 screen_ramp = texelFetch(lt2_float[LT2_IMAGE_OWN_VOLUME], ivec2(GRID_FOG_TEXEL + 4, last), 0);
+    if (!fog_screen_present(screen_ramp))
+        return;
+
+    float fans = own.t1[1].w;
+    uint flags = floatBitsToUint(own.t1[2].w);
+    float exposure = own.t1[3].w > 0.0 ? own.t1[3].w : 1.0;
+    bool pt_linear = (flags & 1u) != 0u;
+    bool rr_target = (flags & 2u) != 0u;
+
+    vec2 low = vec2(pass.corners.xy);
+    vec2 size = max(vec2(pass.corners.zw) - low, vec2(1.0));
+    vec2 screen = (vec2(pixel) + 0.5 - low) * 2.0 / size - 1.0;
+
+    float noise = fog_screen_noise(screen, size, layers, fans);
+    if (noise <= 1.0e-6)
+        return;
+
+    vec4 albedo = texelFetch(lt2_float[LT2_IMAGE_FULL_DIFFUSE_ALBEDO], pixel, 0);
+    uvec4 words = texelFetch(lt2_uint[LT2_IMAGE_FULL_INPUTS], pixel, 0);
+    bool is_surface = albedo.a >= 0.5 && words.z != 0u;
+
+    float cov;
+    float sample_z;
+    if (is_surface)
+    {
+        float t_fp = (words.w & 0xFFFFu) == LT2_RECEIVER_FIRST_PERSON && pass.camera[2].w > 0.0 ?
+            pass.camera[2].w : 1.0;
+        vec3 eye = pass.camera[0].xyz;
+        vec3 p = eye + normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz,
+            screen, t_fp)) * uintBitsToFloat(words.z);
+        camera_screen(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, p - eye, 1.0, sample_z);
+        cov = clamp(noise * fog_screen_ramp(screen_ramp, sample_z), 0.0, 1.0);
+        if (cov <= 1.0e-6)
+            return;
+    }
+    else
+    {
+        cov = clamp(noise, 0.0, 1.0);
+        sample_z = texelFetch(lt2_float[LT2_IMAGE_OWN_VOLUME], ivec2(1, last), 0).y;
+    }
+
+    vec4 screen_cells = fog_screen_cells(pixel, sample_z);
+    vec3 screen_lin = max(screen_cells.gba, vec3(0.0)) / max(screen_cells.r, 1.0e-6);
+    if (any(isnan(screen_lin)) || any(isinf(screen_lin)))
+        screen_lin = vec3(0.0);
+
+    vec4 dst = texelFetch(lt2_float[LT2_IMAGE_COMPOSE_OUT], pixel, 0);
+    if (pt_linear)
+    {
+        vec3 seen = max(dst.rgb, vec3(0.0));
+        if (any(isnan(seen)) || any(isinf(seen)))
+            seen = vec3(0.0);
+        vec3 out_lin = clamp((1.0 - cov) * seen + cov * (screen_lin * exposure), vec3(0.0), vec3(512.0));
+        imageStore(lt2_float_out[LT2_IMAGE_COMPOSE_OUT], pixel, vec4(out_lin, dst.a));
+    }
+    else if (is_surface)
+    {
+        vec3 seen = pow(max(dst.rgb, vec3(0.0)), vec3(2.2));
+        vec3 sc = pt_shoulder(screen_lin * exposure, rr_target);
+        vec3 out_rgb = pow(max((1.0 - cov) * seen + cov * sc, vec3(0.0)), vec3(1.0 / 2.2));
+        imageStore(lt2_float_out[LT2_IMAGE_COMPOSE_OUT], pixel, vec4(out_rgb, dst.a));
+    }
+    else
+    {
+        vec3 medium_gamma = pow(max(screen_lin, vec3(0.0)), vec3(1.0 / 2.2));
+        vec3 out_rgb = cov * medium_gamma + (1.0 - cov) * max(dst.rgb, vec3(0.0));
+        imageStore(lt2_float_out[LT2_IMAGE_COMPOSE_OUT], pixel, vec4(out_rgb, dst.a));
+    }
+}

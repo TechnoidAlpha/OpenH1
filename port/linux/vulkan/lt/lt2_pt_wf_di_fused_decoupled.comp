@@ -1,0 +1,340 @@
+// Single-Pass Fused Primary DI + 0-Cycle 8x8 LDS Spatial Reuse
+// + Decoupled/Inline Visibility (AMD RDNA 3.5 Wave32 Stage 1A+1B, DI-only).
+//
+// Shares 100% of Stage 1A math with Ada via pt_di_stage1a.glsl, Stage 1B via pt_di_core.glsl,
+// and single-rayQueryEXT zero-cone-footprint visibility via lt2_ray_vis.glsl while replacing
+// WF_IMG_DI_RES_TEMP VRAM round-trips with a 1.5 KB 8x8 LDS tile exchange.
+// Bounce raygen & compaction run in dedicated lt2_pt_wf_bounce_raygen.comp (overlapped
+// with Stage 1C lt2_pt_wf_di_vis.comp), keeping only 1.5 KB LDS and zero bounce VGPRs.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
+#extension GL_EXT_control_flow_attributes : require
+#define WF_HAVE_FP16 1
+#define LT2_OWN uvec4 seed; ivec4 full_corners; ivec4 read; uvec4 wf;
+#include "lt2_common.glsl"
+#ifndef LT2_IMAGE_META
+#define LT2_IMAGE_META 18
+#endif
+#include "lt2_material.glsl"
+#include "lt2_lights.glsl"
+#include "lt2_pt_light_change.glsl"
+#include "lt2_pt_reproject.glsl"
+#define WF_NEED_LAMPS
+#define WF_NEED_LIGHTS_DIRECT
+#define WF_NEED_RAY_OPS
+#define WF_NO_PRIMARY_VIS
+#define WF_NEED_UNIFIED_DI
+#include "lt2_pt_wf_common.glsl"
+#include "lt2_pt_wf_budget.glsl"
+#include "lt2_pt_wf_di_helpers.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+// Specialization constant bitmask (xgpu_vulkan_lt2.c "@<hex>"):
+//   bit 0 (1):  RR_GUIDES     - compile DLSS-RR guide image writes
+//   bit 1 (2):  PRIM_RAD      - compile WF_IMG_PRIM_RAD vs LT2_IMAGE_FINAL write path
+//   bit 2 (4):  INLINE_DI_VIS - Wave 24B: trace DI/sun/changing shadow rays inline (skips lt2_pt_wf_di_vis.comp)
+//   bit 3 (8):  RR            - compile DLSS-RR path
+//   bit 4 (16): HAS_CHANGING  - compile changing-light cell loop & flashlight check
+//   bit 5 (32):  REGIR            - compile World-Space ReGIR 2-cascade clipmap O(1) lookup
+//   bit 6 (64):  HAS_SUN          - compile sun shadow ray emission & outdoor_sun_dom
+//   bit 7 (128): LEGACY_SURF_PREV - fallback to 16 B/px WF_IMG_DI_SURF_PREV (0 = canonical 8 B/px REBLUR_GUIDE_PREV)
+//   bit 8 (256): HALF_RES         - compile quad_di / half_res_buf / half_mat paths (0 = canonical full/checker compose_rr)
+layout(constant_id = 0) const uint LT2_SPEC_FLAGS = 0xFFFFFFFFu;
+#define SPEC_RR_GUIDES         ((LT2_SPEC_FLAGS & 1u) != 0u)
+#define SPEC_PRIM_RAD          ((LT2_SPEC_FLAGS & 2u) != 0u)
+#define SPEC_INLINE_DI_VIS     ((LT2_SPEC_FLAGS & 4u) != 0u)
+#define SPEC_RR                ((LT2_SPEC_FLAGS & 8u) != 0u)
+#define SPEC_HAS_CHANGING      ((LT2_SPEC_FLAGS & 16u) != 0u)
+#define SPEC_REGIR             ((LT2_SPEC_FLAGS & 32u) != 0u)
+#define SPEC_HAS_SUN           ((LT2_SPEC_FLAGS & 64u) != 0u)
+#define SPEC_LEGACY_SURF_PREV  ((LT2_SPEC_FLAGS & 128u) != 0u)
+#define SPEC_HALF_RES          ((LT2_SPEC_FLAGS & 256u) != 0u)
+// Compile-time invariants when specialized (bit 31 clear; pt_wavefront.c):
+//   - SPEC_PRIM_RAD_ALWAYS => prim_rad == true && default_light == false (fused DI never runs default_light)
+//   - SPEC_RR_ALWAYS / SPEC_RR_NEVER => exact compile-time rr; SPEC_RR_GUIDES_ALWAYS => exact fuse_rr_guides
+const bool SPEC_RR_GUIDES_ALWAYS = (LT2_SPEC_FLAGS & 0x80000001u) == 1u;
+const bool SPEC_PRIM_RAD_ALWAYS  = (LT2_SPEC_FLAGS & 0x80000002u) == 2u;
+const bool SPEC_RR_ALWAYS        = (LT2_SPEC_FLAGS & 0x80000008u) == 8u;
+const bool SPEC_RR_NEVER         = (LT2_SPEC_FLAGS & 0x80000008u) == 0u;
+const bool SPEC_REGIR_ALWAYS     = (LT2_SPEC_FLAGS & 0x80000020u) == 32u;
+#define PT_DI_PRIM_RAD_ALWAYS  SPEC_PRIM_RAD_ALWAYS
+#define PT_DI_IS_RR            (SPEC_RR_ALWAYS || (!SPEC_RR_NEVER && (own.seed.w & WF_FLAG_RR) != 0u))
+#define PT_DI_RR_GUIDES_ALWAYS SPEC_RR_GUIDES_ALWAYS
+#define PT_DI_USE_GUIDE_PREV   (!SPEC_LEGACY_SURF_PREV)
+#define PT_DI_HALF_RES_ALLOWED (SPEC_HALF_RES && !PT_DI_IS_RR)
+
+// 1.5 KB 0-cycle 8x8 LDS tile for spatial reuse (zero VRAM neighbor reads, zero ray-compaction LDS).
+shared uvec4 s_di_surf[64];
+shared uvec2 s_di_res[64];
+
+#include "pt_di_stage1a.glsl"
+#define PT_DI_NEED_STAGE1B
+#include "pt_di_core.glsl"
+// Route inline DI shadow visibility (SPEC_INLINE_DI_VIS) onto the canonical zero-cone-footprint
+// single-rayQueryEXT fused-glass library (lt2_ray_vis.glsl) instead of 2-query wf_visible/wf_path_visible.
+#define wf_visible(o, d, t, c) lt2_ray_vis_fused_glass((o), (d), (t), wf_has_glass())
+#define wf_path_visible(o, d, t, c, sk, em) lt2_ray_vis_path_fused_glass((o), (d), (t), (sk), (em), wf_has_glass())
+#define WF_NEED_SER_DI_EMIT
+#define WF_NEED_INLINE_DI_VIS
+#include "lt2_pt_wf_di_helpers.glsl"
+#undef wf_path_visible
+#undef wf_visible
+
+// Wave 40A: Pack compact 8 B/px half-res material record (RG32_UINT, 4.15 MB @ 1080p vs
+// 33.18 MB full-res WF_IMG_PT_MAT) for L2/MALL-resident lt2_pt_wf_half_resolve.comp:
+//   x[0..23]  = 8-8-8 sqrt-encoded f0 RGB (exact 0.0, 0.04, 1.0; 1-cycle unpackUnorm4x8)
+//   x[24..30] = 7-bit fine oct.x residual around surf.y[16..23] (15-bit normal, <0.004 deg)
+//   x[31]     = valid (1u)
+//   y[0..23]  = 8-8-8 sqrt-encoded f90 RGB
+//   y[24..30] = 7-bit fine oct.y residual around surf.y[24..31]
+//   y[31]     = is_foliage (Wave 61A: eliminates WF_IMG_PT_MAT from wf_bounce_raygen;
+//               half_resolve uses WF_IMG_HALF_REPROJ and no longer needs has_motion!)
+uvec2 di_pack_half_mat(uvec4 surf, vec3 f0, vec3 f90, uint mat_x, bool is_foliage)
+{
+    vec2 oct_base = unpackSnorm4x8(surf.y >> 16u).xy;
+    vec2 oct_err = (unpackSnorm2x16(mat_x) - oct_base) * 127.0;
+    uvec2 oct_fine = uvec2(clamp(floor(oct_err * 124.0 + 64.5), 0.0, 127.0));
+    uint hm_x = (packUnorm4x8(vec4(sqrt(clamp(f0, 0.0, 1.0)), 0.0)) & 0x00FFFFFFu) |
+        (oct_fine.x << 24u) | 0x80000000u;
+    uint hm_y = (packUnorm4x8(vec4(sqrt(clamp(f90, 0.0, 1.0)), 0.0)) & 0x00FFFFFFu) |
+        (oct_fine.y << 24u) | (is_foliage ? 0x80000000u : 0u);
+    return uvec2(hm_x, hm_y);
+}
+
+void main()
+{
+    uvec2 swz_wg = wf_swizzle_wg(gl_WorkGroupID.xy, gl_NumWorkGroups.xy);
+    ivec2 local_xy = ivec2(gl_LocalInvocationID.xy);
+    uint lid = gl_LocalInvocationIndex;
+    uvec2 swz_gid = swz_wg * gl_WorkGroupSize.xy + gl_LocalInvocationID.xy;
+
+    bool checker = (own.seed.w & WF_FLAG_CHECKER_DI) != 0u;
+    bool quad_di = SPEC_HALF_RES && !PT_DI_IS_RR && (own.seed.w & WF_FLAG_QUAD_DI) != 0u;
+    ivec2 half_size = (pass.rectangle.zw - pass.rectangle.xy + 1) >> 1;
+    int px_y = int(swz_gid.y) + int(own.wf.x);
+    int px_par = checker ? wf_checker_parity(px_y, own.seed.x) : 0;
+    ivec2 pixel = quad_di
+        ? min(pass.rectangle.xy + (ivec2(swz_gid) << 1) + wf_quad_offset(own.seed.x), pass.rectangle.zw - 1)
+        : (checker
+            ? ivec2(pass.rectangle.x + (int(swz_gid.x) << 1) + px_par, px_y)
+            : ivec2(int(swz_gid.x) + pass.rectangle.x, px_y));
+    ivec2 di_px = wf_di_coord(pixel);
+    bool in_stripe = quad_di
+        ? (int(swz_gid.x) < half_size.x && int(swz_gid.y) < half_size.y)
+        : (pixel.x < pass.rectangle.z && pixel.y < int(own.wf.y));
+
+    bool rr_guides = PT_DI_RR_GUIDES_ALWAYS || (SPEC_RR_GUIDES && (own.seed.w & WF_FLAG_RR_GUIDES) != 0u);
+    bool use_grid = SPEC_REGIR_ALWAYS || (own.seed.w & WF_FLAG_LAMP_GRID) != 0u;
+
+    if (!PT_DI_PRIM_RAD_ALWAYS)
+    {
+        bool default_light = (own.read.y & 32) != 0;
+        di_write_metadata_row(default_light, in_stripe, swz_gid, SPEC_PRIM_RAD);
+        if (default_light)
+            return;
+    }
+
+    if (SPEC_HALF_RES || SPEC_RR_GUIDES)
+        di_unpack_checker_partner(swz_gid, px_y, px_par, int(own.wf.y), in_stripe,
+            checker, quad_di, rr_guides);
+    bool write_half_mat = SPEC_HALF_RES && !PT_DI_IS_RR && (own.read.w & WF_READ_FLAG_HALF_MAT) != 0;
+    if (write_half_mat && checker && !quad_di && !in_stripe && ((px_y - pass.rectangle.y) & 1) == 0)
+    {
+        ivec2 partner = ivec2(pass.rectangle.x + (int(swz_gid.x) << 1) + (px_par ^ 1), px_y);
+        if (partner.x < pass.rectangle.z && partner.y < int(own.wf.y))
+        {
+            ivec2 partner_hp = ivec2(int(swz_gid.x), (px_y - pass.rectangle.y) >> 1);
+            uvec4 s_off = lt2_fetch_uint(WF_IMG_DI_SURF_CURR, partner);
+            if (s_off.z != 0u && (s_off.y & WF_SURF_FLAG_HAS_MAT) != 0u &&
+                all(greaterThanEqual(partner, pass.corners.xy)) && all(lessThan(partner, pass.corners.zw)))
+            {
+                uvec4 m_off = lt2_fetch_uint(WF_IMG_PT_MAT, partner);
+                uvec2 hm_off = ((m_off.y & (1u << 31u)) != 0u)
+                    ? di_pack_half_mat(s_off, wf_unpack_u10_rgb(m_off.y), wf_unpack_u10_rgb(m_off.z), m_off.x, (m_off.y & (1u << 30u)) != 0u)
+                    : uvec2(0u);
+                imageStore(lt2_uint_out[WF_IMG_HALF_MAT], partner_hp, uvec4(hm_off, 0u, 0u));
+            }
+        }
+    }
+
+    // Phase 1 & 2: STRICT lexical scope BEFORE barrier() so PtVertex v dies prior to the
+    // 1.5 KB 8x8 LDS exchange (retains only 3-VGPR mat_1a_xyz to avoid a second 16 B/px WF_IMG_PT_MAT read).
+    bool saw_sky = false;
+    bool saw_sun = false;
+    uvec3 mat_1a_xyz = uvec3(0u);
+    {
+        uvec4 surf_1a, mat_1a;
+        uvec2 res_1a;
+        bool present_1a = di_decode_and_temporal(pixel, swz_wg, in_stripe, checker, quad_di,
+            use_grid, SPEC_RR_GUIDES, false, SPEC_REGIR, SPEC_HAS_SUN,
+            surf_1a, res_1a, mat_1a);
+        if (in_stripe && !present_1a)
+            saw_sky = true;
+        mat_1a_xyz = mat_1a.xyz;
+        s_di_surf[lid] = present_1a ? surf_1a : uvec4(0u);
+        s_di_res[lid] = present_1a ? res_1a : uvec2(WF_DI_PACK_NONE, 0u);
+    }
+    barrier();
+
+    // Phase 3: Reload PtVertex v from LDS surf0 + cached 3-VGPR mat_1a_xyz, run 0-cycle LDS spatial reuse,
+    // decoupled visibility compaction, and emit 6-bit bounce hint for Stage 2A.
+    uvec4 surf0 = s_di_surf[lid];
+    uvec2 res0 = s_di_res[lid];
+    bool gi_defer_px = (res0.y & WF_DI_PACK_GI_DEFER) != 0u;
+    PtVertex v;
+    uvec4 w_unused, g_unused;
+    bool present = in_stripe && surf0.z != 0u &&
+        wf_primary_vertex_from_surf_mat(pixel, surf0, uvec4(mat_1a_xyz, 0u), v, w_unused, g_unused);
+
+    if (write_half_mat && in_stripe && surf0.z != 0u && (surf0.y & WF_SURF_FLAG_HAS_MAT) != 0u)
+    {
+        bool is_half_anchor = quad_di ||
+            (((pixel.y - pass.rectangle.y) & 1) == 0 && (checker || ((pixel.x - pass.rectangle.x) & 1) == 0));
+        if (is_half_anchor)
+        {
+            ivec2 half_px = quad_di ? ivec2(swz_gid) : ((pixel - pass.rectangle.xy) >> 1);
+            uvec2 hm = present ? di_pack_half_mat(surf0, v.f0, v.f90, g_unused.x, v.foliage) : uvec2(0u);
+            imageStore(lt2_uint_out[WF_IMG_HALF_MAT], half_px, uvec4(hm, 0u, 0u));
+        }
+    }
+
+    if (in_stripe && !present)
+    {
+        saw_sky = true;
+        di_write_sky_outputs(pixel, di_px, SPEC_PRIM_RAD);
+    }
+    else if (present)
+    {
+        bool transient = false;
+        uint di_hist_M = 0u;
+        {
+            uint count = wf_lamp_word(0u);
+            uint chosen_cls = WF_DI_CLASS_NONE;
+            uint chosen_idx = 0xffffffffu;
+            uint chosen_u_pack = 0u;
+            int chosen_src = -1;
+            float W_final = 0.0;
+            float static_di_est = 0.0;
+            uint M_out = 0u;
+            bool own_verified_clear = false;
+            bool empty_cell = false;
+
+            if (count > 0u)
+            {
+                uint M0 = min(wf_di_rg32_M(res0), 16u);
+                M_out = M0;
+                di_hist_M = M0;
+                float W0 = wf_di_rg32_W(res0);
+
+                uint cls0 = wf_di_rg32_cls(res0);
+                uint idx0 = wf_di_rg32_idx(res0);
+                uint u0_pack = wf_di_rg32_u16(res0);
+                float target0 = wf_di_rg32_target(res0);
+                bool valid0 = (cls0 == WF_DI_CLASS_STATIC) && M0 > 0u && W0 > 0.0;
+                empty_cell = !valid0 && ((res0.y & WF_DI_PACK_EMPTY_CELL) != 0u);
+                own_verified_clear = valid0 && ((res0.y & WF_DI_PACK_VERIFIED) != 0u);
+                if (!valid0)
+                {
+                    W0 = 0.0;
+                    cls0 = WF_DI_CLASS_NONE;
+                }
+                chosen_cls = valid0 ? cls0 : WF_DI_CLASS_NONE;
+                chosen_idx = valid0 ? idx0 : 0xffffffffu;
+                chosen_u_pack = u0_pack;
+                float chosen_target = target0;
+                chosen_src = valid0 ? 0 : -1;
+                W_final = valid0 ? W0 : 0.0;
+
+                if (!empty_cell && (own.seed.w & WF_FLAG_PLAYABLE) != 0u && di_want_spatial(M0, v.roughness) &&
+                    (!valid0 || target0 > 0.0))
+                {
+                    uint h = pcg4d(uvec4(uvec2(pixel), own.seed.x, 0x53504154u)).x;
+                    int n_valid = 0;
+                    vec3 n_vn[2];
+                    uvec3 n_sn[2];
+                    uvec2 n_res[2];
+                    ivec2 wg_base = ivec2(swz_wg * gl_WorkGroupSize.xy);
+                    ivec2 cur_qoff = wf_quad_offset(own.seed.x);
+                    int n_taps = ((own.seed.w & PT_FLAG_INTEGRATED_TIER) != 0u && valid0 && M0 >= 12u) ? 1 : 2;
+                    for (int tap = 0; tap < n_taps; ++tap)
+                    {
+                        uint rbits = wf_next(h);
+                        int dx = int(rbits & 7u) - 3;
+                        int dy = int((rbits >> 3u) & 7u) - 3;
+                        if (dx == 0 && dy == 0)
+                            dx = tap == 0 ? 1 : -1;
+                        ivec2 nxy = clamp(local_xy + ivec2(dx, dy), ivec2(0), ivec2(7));
+                        ivec2 nh = wg_base + nxy;
+                        int qy = nh.y + int(own.wf.x);
+                        int q_par = checker ? wf_checker_parity(qy, own.seed.x) : 0;
+                        ivec2 q = quad_di
+                            ? min(pass.rectangle.xy + (nh << 1) + cur_qoff, pass.rectangle.zw - 1)
+                            : (checker
+                                ? ivec2(pass.rectangle.x + (nh.x << 1) + q_par, qy)
+                                : ivec2(pass.rectangle.x + nh.x, qy));
+                        if (!all(equal(nxy, local_xy)) &&
+                            (!quad_di || (nh.x < half_size.x && nh.y < half_size.y)) &&
+                            inside(q, pass.rectangle) && inside(q, pass.corners))
+                        {
+                            uint qid = uint(nxy.y * 8 + nxy.x);
+                            uvec4 sn = s_di_surf[qid];
+                            vec3 view_n;
+                            if (di_spatial_surf_ok(v, surf0, q, sn, view_n))
+                            {
+                                n_vn[n_valid] = view_n;
+                                n_sn[n_valid] = sn.xyz;
+                                n_res[n_valid] = s_di_res[qid];
+                                n_valid++;
+                            }
+                        }
+                    }
+                    if (n_valid > 0)
+                    {
+                        di_spatial_mis_2tap(v, count, M0, valid0, cls0, idx0, u0_pack, W0, target0,
+                            n_valid, n_vn, n_sn, n_res, h, M_out, chosen_cls, chosen_idx,
+                            chosen_u_pack, chosen_target, chosen_src, W_final);
+                    }
+                }
+                if (chosen_src >= 0 && chosen_cls != WF_DI_CLASS_NONE && W_final > 0.0 &&
+                    !isinf(W_final) && !isnan(W_final))
+                    static_di_est = min(W_final * chosen_target, 16.0);
+            }
+
+            vec3 origin = wf_primary_origin_from_ray(v.p, v.v, uintBitsToFloat(surf0.z), v.face, v.owner);
+            if (SPEC_INLINE_DI_VIS)
+            {
+                di_emit_inline_vis(v, origin, pixel, di_px, swz_wg, count,
+                    chosen_cls, chosen_idx, chosen_u_pack, chosen_src, W_final, static_di_est,
+                    M_out, di_hist_M, own_verified_clear, empty_cell, SPEC_HAS_SUN, SPEC_PRIM_RAD, SPEC_HAS_CHANGING,
+                    transient, saw_sun);
+            }
+            else
+            {
+                bool ser_di_unified = (own.read.w & WF_READ_FLAG_SER_DI_UNIFIED) != 0;
+                di_emit_decoupled_vis_v2(v, origin, pixel, di_px, swz_wg, count,
+                    chosen_cls, chosen_idx, chosen_u_pack, chosen_src, W_final, static_di_est,
+                    M_out, di_hist_M, own_verified_clear, empty_cell, SPEC_HAS_SUN, SPEC_PRIM_RAD, SPEC_HAS_CHANGING,
+                    ser_di_unified, transient);
+            }
+        }
+
+        if (!SPEC_RR || (own.seed.w & WF_FLAG_RESTIR_GI) != 0u)
+            di_write_bounce_hint(pixel, SPEC_RR, di_hist_M, gi_defer_px, transient);
+    }
+
+    di_record_saw_sky(saw_sky);
+    if (SPEC_INLINE_DI_VIS && SPEC_HAS_SUN)
+    {
+        uint curr_vis = 272u + (own.seed.x & 1u) * 2u;
+        if (any(notEqual(subgroupBallot(saw_sun), uvec4(0u))) && subgroupElect())
+        {
+            lt2_buffers[WF_BUF_COUNTS].words[13] = 1u;
+            lt2_buffers[WF_BUF_COUNTS].words[curr_vis + 1u] = 1u;
+        }
+    }
+}

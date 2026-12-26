@@ -43,6 +43,8 @@ enum menu_screen_block_kind
 	MENU_SCREEN_LIST,
 	MENU_SCREEN_ITEM,
 	MENU_SCREEN_SPACE,
+	/* (a centered footer/status line on a simple screen, e.g. main.xml's beta note) */
+	MENU_SCREEN_NOTE,
 	MENU_SCREEN_BUTTONS,
 	MENU_SCREEN_BUTTON,
 	/* (cards side by side: each its picture, title and subtitle) */

@@ -16,50 +16,252 @@
 #include "lt2_common.glsl"
 #include "lt2_volume.glsl"
 #include "lt2_lights.glsl"
+#include "lt2_sky_atmo_common.glsl"
+#define LT2_MEDIA_NO_RAYQUERY
+#include "lt2_pt_media.glsl"
 
 layout(local_size_x = 8, local_size_y = 8) in;
+
+// Specialization constant bitmask (constant_id = 0, xgpu_vulkan_lt2_volume.c "@<hex>"):
+//   bit 0 (1): GRID_SPEC_OUTDOOR  - outdoor sky-canopy filter, sky_atmo aerial lift, sun edges
+//   bit 1 (2): GRID_SPEC_REPROJ   - async-air previous-frame trilinear reprojection (dead-strips 24-tap reproject when off)
+//   bit 2 (4): GRID_SPEC_SCREENED - screen-space fog ramp Q3 output (dead-stripped when no screen fog)
+layout(constant_id = 0) const uint LT2_SPEC_FLAGS = 0xFFFFFFFFu;
+#define GRID_SPEC_OUTDOOR  ((LT2_SPEC_FLAGS & 1u) != 0u)
+#define GRID_SPEC_REPROJ   ((LT2_SPEC_FLAGS & 2u) != 0u)
+#define GRID_SPEC_SCREENED ((LT2_SPEC_FLAGS & 4u) != 0u)
 
 // the sun edges' mask (RGBA32_UINT, W x H: x, y the slices' bits) and lane D's first sun's visibility
 // (lt/lt2_lights_air.comp's AIR_SUN_NOW: rgb, a the frame's stamp, own.sun.x)
 #define VOLUME_EDGES (LT2_IMAGE_OWN_VOLUME + 1)
 #define VOLUME_AIR_SUN (LT2_IMAGE_OWN_LIGHTS + 3)
+#define VOLUME_AIR_SUN_PREV (LT2_IMAGE_OWN_LIGHTS + 4)
 // a visibility's change between cells taken as an edge's
 #define VOLUME_EDGE 0.02
 
+// 10x10 shared-memory slice tile reused across Phase 1 (9x9 reprojected sun edges) and Phase 2
+// (10x10 outdoor sky-canopy [1,2,1]x[1,2,1] binomial filter that annihilates lane D's static
+// (col + 2*row + slice) & 3 diagonal-ray waffle pattern to exact 0.000 residual while leaving
+// direct sun and local lamps untouched).
+shared vec4 s_tile[10][10];
+// Double-buffered across alternating slices (s & 1) so thread 0 clears the next slice's slot
+// AFTER the mid-slice barrier, when every wave has finished reading the prior slice's break flag
+// (eliminates multi-wave Wave32/warp32 WAR race that could deadlock the workgroup barrier).
+shared uint s_wg_any_live[2];
+
+// Reproject current-frame froxel (col, s) into continuous coordinates of the previous frame's
+// froxel grid when lane D's air pass ran asynchronously during the prior frame's DLSS RR.
+vec3 lt2_volume_reproject_pos(ivec2 col, int s, vec3 eye, vec3 axis, vec3 prev_axis,
+    float near, float far, float pnear, float pfar)
+{
+    vec2 scr = (vec2(col) + 0.5) / vec2(LT2_VOLUME_W, LT2_VOLUME_H) * 2.0 - 1.0;
+    vec3 r = axis + pass.camera[2].xyz * scr.x + pass.camera[3].xyz * scr.y;
+    float z = lt2_volume_z(float(s) + 0.5, near, far);
+    vec3 p = eye + r * z;
+    float along;
+    vec2 was = camera_screen(prev_axis, pass.previous[2].xyz, pass.previous[3].xyz,
+        p - pass.previous[0].xyz, 1.0, along);
+    if (!(along > pnear))
+        return vec3(float(col.x), float(col.y), 0.0);
+    float d = log(along / pnear) / log(pfar / pnear) * float(LT2_VOLUME_D);
+    vec3 pcell = vec3((was + 1.0) * 0.5 * vec2(LT2_VOLUME_W, LT2_VOLUME_H), d) - 0.5;
+    return clamp(pcell, vec3(0.0), vec3(float(LT2_VOLUME_W - 1), float(LT2_VOLUME_H - 1), float(LT2_VOLUME_D - 1)));
+}
+
+// Trilinear stamped reprojection of VOLUME_AIR_SUN_PREV so cliff-silhouette edges stay smooth
+// across camera pans and match LT2_VOLUME_GRID's stamped/unstamped boundary identically.
+vec4 lt2_volume_reproject_sun(ivec2 col, int s, float stamp, vec3 eye, vec3 axis, vec3 prev_axis,
+    float near, float far, float pnear, float pfar)
+{
+    vec3 pc = lt2_volume_reproject_pos(col, s, eye, axis, prev_axis, near, far, pnear, pfar);
+    ivec3 b0 = ivec3(floor(pc));
+    ivec3 b1 = min(b0 + 1, ivec3(LT2_VOLUME_W - 1, LT2_VOLUME_H - 1, LT2_VOLUME_D - 1));
+    vec3 f = pc - vec3(b0);
+    vec3 sum = vec3(0.0);
+    float w_sum = 0.0;
+    for (int k = 0; k < 8; k++)
+    {
+        ivec3 c = ivec3((k & 1) != 0 ? b1.x : b0.x, (k & 2) != 0 ? b1.y : b0.y, (k & 4) != 0 ? b1.z : b0.z);
+        vec4 v = texelFetch(lt2_float[VOLUME_AIR_SUN_PREV], ivec2(c.x, c.z * LT2_VOLUME_H + c.y), 0);
+        if (v.a != stamp)
+            continue;
+        float w = ((k & 1) != 0 ? f.x : (1.0 - f.x)) *
+            ((k & 2) != 0 ? f.y : (1.0 - f.y)) *
+            ((k & 4) != 0 ? f.z : (1.0 - f.z));
+        sum += v.rgb * w;
+        w_sum += w;
+    }
+    if (!(w_sum > 1.0e-5))
+    {
+        ivec3 nc = clamp(ivec3(round(pc)), ivec3(0), ivec3(LT2_VOLUME_W - 1, LT2_VOLUME_H - 1, LT2_VOLUME_D - 1));
+        ivec2 offs[4] = ivec2[4](ivec2(-1, 0), ivec2(1, 0), ivec2(0, -1), ivec2(0, 1));
+        for (int k = 0; k < 4; k++)
+        {
+            ivec2 q = nc.xy + offs[k];
+            if (q.x < 0 || q.x >= LT2_VOLUME_W || q.y < 0 || q.y >= LT2_VOLUME_H)
+                continue;
+            vec4 v = texelFetch(lt2_float[VOLUME_AIR_SUN_PREV], ivec2(q.x, nc.z * LT2_VOLUME_H + q.y), 0);
+            if (v.a != stamp)
+                continue;
+            sum += v.rgb;
+            w_sum += 1.0;
+        }
+    }
+    return w_sum > 1.0e-5 ? vec4(sum / w_sum, stamp) : vec4(0.0);
+}
+
+void lt2_volume_reproject_air(ivec2 col, int s, vec3 eye, vec3 axis, vec3 prev_axis,
+    float near, float far, float pnear, float pfar, out vec4 out_a, out vec4 out_b)
+{
+    vec3 pc = lt2_volume_reproject_pos(col, s, eye, axis, prev_axis, near, far, pnear, pfar);
+    ivec3 b0 = ivec3(floor(pc));
+    ivec3 b1 = min(b0 + 1, ivec3(LT2_VOLUME_W - 1, LT2_VOLUME_H - 1, LT2_VOLUME_D - 1));
+    vec3 f = pc - vec3(b0);
+    vec3 sum_a = vec3(0.0);
+    vec4 sum_b = vec4(0.0);
+    float w_sum = 0.0;
+    for (int k = 0; k < 8; k++)
+    {
+        ivec3 c = ivec3((k & 1) != 0 ? b1.x : b0.x, (k & 2) != 0 ? b1.y : b0.y, (k & 4) != 0 ? b1.z : b0.z);
+        ivec2 tc = ivec2(c.x, c.z * LT2_VOLUME_H + c.y);
+        vec4 ta = texelFetch(lt2_float[LT2_VOLUME_AIR], tc, 0);
+        if (!(ta.a > 0.5))
+            continue;
+        vec4 tb = texelFetch(lt2_float[LT2_VOLUME_AIR], tc + ivec2(LT2_VOLUME_W, 0), 0);
+        float w = ((k & 1) != 0 ? f.x : (1.0 - f.x)) *
+            ((k & 2) != 0 ? f.y : (1.0 - f.y)) *
+            ((k & 4) != 0 ? f.z : (1.0 - f.z));
+        sum_a += ta.rgb * w;
+        sum_b += tb * w;
+        w_sum += w;
+    }
+    if (!(w_sum > 1.0e-5))
+    {
+        ivec3 nc = clamp(ivec3(round(pc)), ivec3(0), ivec3(LT2_VOLUME_W - 1, LT2_VOLUME_H - 1, LT2_VOLUME_D - 1));
+        ivec2 offs[4] = ivec2[4](ivec2(-1, 0), ivec2(1, 0), ivec2(0, -1), ivec2(0, 1));
+        for (int k = 0; k < 4; k++)
+        {
+            ivec2 q = nc.xy + offs[k];
+            if (q.x < 0 || q.x >= LT2_VOLUME_W || q.y < 0 || q.y >= LT2_VOLUME_H)
+                continue;
+            ivec2 tc = ivec2(q.x, nc.z * LT2_VOLUME_H + q.y);
+            vec4 ta = texelFetch(lt2_float[LT2_VOLUME_AIR], tc, 0);
+            if (!(ta.a > 0.5))
+                continue;
+            vec4 tb = texelFetch(lt2_float[LT2_VOLUME_AIR], tc + ivec2(LT2_VOLUME_W, 0), 0);
+            sum_a += ta.rgb;
+            sum_b += tb;
+            w_sum += 1.0;
+        }
+    }
+    if (w_sum > 1.0e-5)
+    {
+        out_a = vec4(sum_a / w_sum, 1.0);
+        out_b = sum_b / w_sum;
+    }
+    else
+    {
+        out_a = vec4(0.0);
+        out_b = vec4(0.0);
+    }
+}
+
 // the slices where the 2 x 2 cells from the column (each clamped to the grid) differ in their carried sun visibility
 // or straddle a stamped/unstamped depth silhouette; also returns column's own carried sun visibility after its last
-// stamped slice (for VOLUME_EDGES.zw so lt2_volume_sun.comp blends unstamped corners identically to compose.frag)
-uvec2 lt2_volume_edges(ivec2 column, out vec3 col_carried_sun)
+// stamped slice (for VOLUME_EDGES.zw so lt2_volume_sun.comp blends unstamped corners identically to compose.frag).
+// All 64 threads in the 8x8 workgroup must enter together so shared-memory barriers stay uniform.
+uvec2 lt2_volume_edges(ivec2 column, bool active_col, vec3 eye, vec3 axis, vec3 prev_axis,
+    float near, float far, float pnear, float pfar, bool reproj, bool cam_still, out vec3 col_carried_sun)
 {
     uvec2 edges = uvec2(0u);
-    col_carried_sun = vec3(1.0);
+    col_carried_sun = vec3(0.0);
     if (own.sun.x <= 0)
         return edges;
     float stamp = float(own.sun.x);
-    ivec2 right = ivec2(min(column.x + 1, LT2_VOLUME_W - 1), min(column.y + 1, LT2_VOLUME_H - 1));
-    vec3 ca = vec3(1.0), cb = vec3(1.0), cc = vec3(1.0), cd = vec3(1.0);
+    int lx = int(gl_LocalInvocationID.x);
+    int ly = int(gl_LocalInvocationID.y);
+    ivec2 wg_base = ivec2(gl_WorkGroupID.xy * gl_WorkGroupSize.xy);
+    // Start unstamped/disoccluded carried sun at 0.0 (shadowed sky ambient), matching
+    // ambient_fallback in LT2_VOLUME_GRID so lt2_volume_sun.comp cancels algebraically.
+    vec3 ca = vec3(0.0), cb = vec3(0.0), cc = vec3(0.0), cd = vec3(0.0);
+    vec3 prev_ca = vec3(0.0);
+    bool reproj_lds = GRID_SPEC_REPROJ && reproj && !cam_still;
     for (int s = 0; s < LT2_VOLUME_D; s++)
     {
         int row = s * LT2_VOLUME_H;
-        vec4 a = texelFetch(lt2_float[VOLUME_AIR_SUN], ivec2(column.x, row + column.y), 0);
-        vec4 b = texelFetch(lt2_float[VOLUME_AIR_SUN], ivec2(right.x, row + column.y), 0);
-        vec4 c = texelFetch(lt2_float[VOLUME_AIR_SUN], ivec2(column.x, row + right.y), 0);
-        vec4 d = texelFetch(lt2_float[VOLUME_AIR_SUN], ivec2(right.x, row + right.y), 0);
-        if (a.a == stamp)
-            ca = a.rgb;
-        if (b.a == stamp)
-            cb = b.rgb;
-        if (c.a == stamp)
-            cc = c.rgb;
-        if (d.a == stamp)
-            cd = d.rgb;
-        int valid = int(a.a == stamp) + int(b.a == stamp) + int(c.a == stamp) + int(d.a == stamp);
-        vec3 low = min(min(ca, cb), min(cc, cd)), high = max(max(ca, cb), max(cc, cd));
-        // Mark edges wherever the 4 carried visibilities differ OR mixed stamped/unstamped
-        // neighbors straddle a cliff/base depth silhouette so lt2_volume_sun.comp traces sharp
-        // sun edges right up to rock and wall crests.
-        if (any(greaterThan(high - low, vec3(VOLUME_EDGE))) || (valid > 0 && valid < 4))
-            edges[s >> 5] |= 1u << uint(s & 31);
+        if (GRID_SPEC_REPROJ && reproj_lds)
+        {
+            // Load 8x8 interior + 17 right/bottom/corner halo cells into 9x9 LDS tile through ONE
+            // call site (collapses 4x inlined 12-tap reprojections -> 1, slashing SGPR pressure).
+            uint lid = gl_LocalInvocationIndex;
+            for (int pass_i = 0; pass_i < 2; pass_i++)
+            {
+                if (pass_i == 1 && lid >= 17u)
+                    break;
+                int tx = (pass_i == 0) ? lx : (lid < 9u ? int(lid) : 8);
+                int ty = (pass_i == 0) ? ly : (lid < 9u ? 8 : int(lid - 9u));
+                ivec2 col_c = clamp(wg_base + ivec2(tx, ty), ivec2(0), ivec2(LT2_VOLUME_W - 1, LT2_VOLUME_H - 1));
+                vec4 val = lt2_volume_reproject_sun(col_c, s, stamp, eye, axis, prev_axis, near, far, pnear, pfar);
+                s_tile[ty][tx] = val;
+                if (pass_i == 0 && active_col)
+                    imageStore(lt2_float_out[VOLUME_AIR_SUN], ivec2(column.x, row + column.y), val);
+            }
+            barrier();
+        }
+        if (active_col)
+        {
+            vec4 a, b, c, d;
+            if (GRID_SPEC_REPROJ && reproj_lds)
+            {
+                a = s_tile[ly][lx];
+                b = (column.x + 1 < LT2_VOLUME_W) ? s_tile[ly][lx + 1] : a;
+                c = (column.y + 1 < LT2_VOLUME_H) ? s_tile[ly + 1][lx] : a;
+                d = (column.x + 1 < LT2_VOLUME_W && column.y + 1 < LT2_VOLUME_H) ? s_tile[ly + 1][lx + 1]
+                    : ((column.x + 1 < LT2_VOLUME_W) ? b : c);
+            }
+            else if (GRID_SPEC_REPROJ && reproj)
+            {
+                // cam_still: VOLUME_AIR_SUN_PREV is already aligned — sample directly with ZERO barriers!
+                ivec2 right = ivec2(min(column.x + 1, LT2_VOLUME_W - 1), min(column.y + 1, LT2_VOLUME_H - 1));
+                a = texelFetch(lt2_float[VOLUME_AIR_SUN_PREV], ivec2(column.x, row + column.y), 0);
+                imageStore(lt2_float_out[VOLUME_AIR_SUN], ivec2(column.x, row + column.y), a);
+                b = texelFetch(lt2_float[VOLUME_AIR_SUN_PREV], ivec2(right.x, row + column.y), 0);
+                c = texelFetch(lt2_float[VOLUME_AIR_SUN_PREV], ivec2(column.x, row + right.y), 0);
+                d = texelFetch(lt2_float[VOLUME_AIR_SUN_PREV], ivec2(right.x, row + right.y), 0);
+            }
+            else
+            {
+                ivec2 right = ivec2(min(column.x + 1, LT2_VOLUME_W - 1), min(column.y + 1, LT2_VOLUME_H - 1));
+                a = texelFetch(lt2_float[VOLUME_AIR_SUN], ivec2(column.x, row + column.y), 0);
+                b = texelFetch(lt2_float[VOLUME_AIR_SUN], ivec2(right.x, row + column.y), 0);
+                c = texelFetch(lt2_float[VOLUME_AIR_SUN], ivec2(column.x, row + right.y), 0);
+                d = texelFetch(lt2_float[VOLUME_AIR_SUN], ivec2(right.x, row + right.y), 0);
+            }
+            if (a.a == stamp)
+                ca = a.rgb;
+            if (b.a == stamp)
+                cb = b.rgb;
+            if (c.a == stamp)
+                cc = c.rgb;
+            if (d.a == stamp)
+                cd = d.rgb;
+            // Flag a volumetric sun-shadow edge wherever either:
+            //   1. The 4 XY column corners' carried sun visibility differs across the quad, OR
+            //   2. This column's carried sun visibility transitions in depth Z between slice s-1 and s
+            //      (prevents gentle slanted shadow planes from slipping between XY corners unflagged).
+            // Uniform sunlit/shadowed regions (ca == cb == cc == cd == prev_ca) remain zero-cost.
+            vec3 low = min(min(ca, cb), min(cc, cd)), high = max(max(ca, cb), max(cc, cd));
+            if (any(greaterThan(high - low, vec3(VOLUME_EDGE))))
+                edges[s >> 5] |= 1u << uint(s & 31);
+            if (s > 0 && any(greaterThan(abs(ca - prev_ca), vec3(VOLUME_EDGE))))
+            {
+                edges[(s - 1) >> 5] |= 1u << uint((s - 1) & 31);
+                edges[s >> 5] |= 1u << uint(s & 31);
+            }
+            prev_ca = ca;
+        }
+        if (reproj_lds)
+            barrier();
     }
     col_carried_sun = ca;
     return edges;
@@ -90,6 +292,54 @@ bool lt2_volume_light(vec4 a, vec4 b, vec3 v, vec3 open, out vec4 illumination)
     return true;
 }
 
+// Separate live cell e0 into direct 1st sun (handled linearly for exact lt2_volume_sun.comp
+// cancellation), diffuse sky-canopy ambient (filtered across 3x3 live neighbors), and local lamps.
+void lt2_volume_extract_sky(vec4 a, float b_lamps, vec4 sv, bool has_sun0, float stamp,
+    vec3 sun0_e0_scale, out vec3 e0_sky, out vec3 e0_lamps, out float lum_rest, out float lamps)
+{
+    if (!(a.a > 0.5))
+    {
+        e0_sky = vec3(0.0);
+        e0_lamps = vec3(0.0);
+        lum_rest = 0.0;
+        lamps = 0.0;
+        return;
+    }
+    vec3 e0_sun0 = (has_sun0 && sv.a == stamp) ? (sun0_e0_scale * sv.rgb) : vec3(0.0);
+    vec3 e0_rest = max(a.rgb - e0_sun0, vec3(0.0));
+    lum_rest = dot(e0_rest, vec3(0.2126, 0.7152, 0.0722));
+    lamps = clamp(b_lamps, 0.0, lum_rest);
+    float lamp_frac = lum_rest > 1.0e-6 ? (lamps / lum_rest) : 0.0;
+    e0_sky = e0_rest * (1.0 - lamp_frac);
+    e0_lamps = e0_rest * lamp_frac;
+}
+
+void lt2_volume_sample_cell(ivec2 col, int s, bool has_sun0, float stamp, bool reproj, bool cam_still,
+    vec3 eye, vec3 axis, vec3 prev_axis, float near, float far, float pnear, float pfar,
+    out vec4 a, out vec4 b, out vec4 sv)
+{
+    a = vec4(0.0);
+    b = vec4(0.0);
+    sv = vec4(0.0);
+    if (GRID_SPEC_REPROJ && reproj && !cam_still)
+    {
+        lt2_volume_reproject_air(col, s, eye, axis, prev_axis, near, far, pnear, pfar, a, b);
+        if (has_sun0 && a.a > 0.5)
+            sv = lt2_volume_reproject_sun(col, s, stamp, eye, axis, prev_axis, near, far, pnear, pfar);
+    }
+    else
+    {
+        ivec2 tc = ivec2(col.x, s * LT2_VOLUME_H + col.y);
+        a = texelFetch(lt2_float[LT2_VOLUME_AIR], tc, 0);
+        if (a.a > 0.5)
+        {
+            b = texelFetch(lt2_float[LT2_VOLUME_AIR], tc + ivec2(LT2_VOLUME_W, 0), 0);
+            if (has_sun0)
+                sv = texelFetch(lt2_float[(GRID_SPEC_REPROJ && reproj) ? VOLUME_AIR_SUN_PREV : VOLUME_AIR_SUN], tc, 0);
+        }
+    }
+}
+
 // The tag gives the radiance of open fog under this sky. It can be brighter than the sky itself,
 // particularly at night. When a local light illuminates the medium, its single-scattering albedo
 // cannot exceed one. Preserve the tag hue and limit the peak albedo to one.
@@ -98,98 +348,634 @@ vec3 fog_lamp_albedo(vec3 colour, float open_luminance)
     return colour / max(open_luminance, max(colour.r, max(colour.g, colour.b)));
 }
 
+// Lean froxel-scale Kulla & Fajardo equi-angular dynamic-emitter scattering: evaluates point/spot/panel
+// dynamic lights directly from Lt2Light + lflags WITHOUT pulling in lt2_light_unshadowed / lt2_light_gel /
+// lt2_gel_cubes[nonuniformEXT] bindless samplerCube waterfalls or Lt2LightMore (eliminates SGPR spills).
+vec3 volume_grid_equiangular_slice_rgb(vec3 ro, vec3 rd, float t0, float t1, float phase_g)
+{
+    if (pass.lane[LT2_LANE_LIGHTS].y == 0u || !(t1 > t0 + 1.0e-4))
+        return vec3(0.0);
+    float dt = t1 - t0;
+    vec3 p_mid = ro + rd * (0.5 * (t0 + t1));
+    uvec2 range = lt2_lights_at(p_mid);
+    if (range.y == 0u)
+        return vec3(0.0);
+
+    vec3 sum = vec3(0.0);
+    uint count = min(range.y, 3u);
+    float g_eff = clamp(max(phase_g, 0.25), 0.0, 0.72);
+    for (uint i = 0u; i < count; ++i)
+    {
+        uint row = lt2_light_row(range.x + i);
+        uint lflags = lt2_light_flags(row);
+        if ((lflags & (PT_MEDIA_STATIC_LIGHT_MASK | LT2_LIGHT_FLAG_NO_VOLUME)) != 0u)
+            continue;
+        Lt2Light l = lt2_light_record(row);
+        int shape = int(l.axis.w + 0.5);
+        if (shape == LT2_LIGHT_SUN)
+            continue;
+        float reach = l.position.w > 0.0 ? min(l.position.w, PT_MEDIA_LOCAL_MAX_RANGE) : PT_MEDIA_LOCAL_MAX_RANGE;
+        vec3 l_pos = (shape == LT2_LIGHT_LINE) ? lt2_light_nearest(l, p_mid) : l.position.xyz;
+        float r_core = clamp(max(l.extent.x, 0.18), 0.18, 0.85);
+
+        float D, h, th0, th1, s0, s1;
+        if (!pt_media_equiangular_setup(ro, rd, t0, t1, l_pos, reach, r_core, D, h, th0, th1, s0, s1))
+            continue;
+
+        float t_eval = clamp(D, s0, s1);
+        vec3 x_eval = ro + rd * t_eval;
+        vec3 to_l = l_pos - x_eval;
+        float d2 = dot(to_l, to_l);
+        if (!(d2 > 1.0e-5))
+            continue;
+        float d = sqrt(d2);
+        vec3 ldir = to_l / d;
+        float window = lt2_range_window(d, l.position.w);
+        if (!(window > 0.0))
+            continue;
+
+        float r = max(l.extent.x, 0.0), r2 = r * r, profile;
+        if (shape == LT2_LIGHT_SPOT)
+        {
+            float e = dot(l.axis.xyz, -ldir);
+            if (!(e > 0.0))
+                continue;
+            float r_min = (lflags & LT2_LIGHT_FLAG_HEADLIGHT) != 0u ? LT2_HEADLIGHT_MIN_RADIUS :
+                (lflags & LT2_LIGHT_FLAG_FLASHLIGHT) != 0u ? LT2_FLASHLIGHT_MIN_RADIUS :
+                LT2_SPOT_MIN_RADIUS;
+            float r_eff = max(r, r_min);
+            profile = lt2_cone_ramp(e, l.extent.w, l.colour.w) * e / (d2 + r_eff * r_eff);
+        }
+        else if (shape == LT2_LIGHT_PANEL)
+        {
+            float e = dot(l.axis.xyz, -ldir);
+            if (!(e > 0.0))
+                continue;
+            profile = e * r2 / max(r2 + d2, 1.0e-8);
+        }
+        else
+        {
+            float r2_eff = (lflags & LT2_LIGHT_FLAG_PROJECTILE) != 0u ?
+                clamp(r2, LT2_PROJECTILE_MIN_RADIUS2, LT2_GLOWING_MAX_RADIUS2) :
+                (lflags & LT2_LIGHT_FLAG_GLOWING) != 0u ?
+                clamp(r2, LT2_GLOWING_MIN_RADIUS2, LT2_GLOWING_MAX_RADIUS2) :
+                max(r2, LT2_POINT_MIN_RADIUS2);
+            profile = 1.0 / (d2 + r2_eff);
+        }
+        float gain = (lflags & LT2_LIGHT_FLAG_FLASHLIGHT) != 0u ? LT2_FLASHLIGHT_GAIN :
+            (lflags & LT2_LIGHT_FLAG_HEADLIGHT) != 0u ? LT2_HEADLIGHT_GAIN :
+            ((lflags & LT2_LIGHT_FLAG_GLOWING) != 0u && (lflags & LT2_LIGHT_FLAG_PROJECTILE) == 0u) ? LT2_GLOWING_GAIN :
+            1.0;
+        vec3 e_mid = l.colour.rgb * (profile * window * gain);
+        if (!(pt_media_luma(e_mid) > 1.0e-4))
+            continue;
+
+        float d2_eff = max(d2, r_core * r_core);
+        float mean_inv_d2 = pt_media_equiangular_analytic_int(h, th0, th1) / max(dt, 1.0e-4);
+        float phase = pt_media_hg_phase(dot(rd, ldir), g_eff);
+        vec3 contrib = e_mid * (d2_eff * mean_inv_d2 * 0.25 * phase);
+        float cl = pt_media_luma(contrib);
+        if (cl > 4.0)
+            contrib *= (4.0 + 2.0 * (cl - 4.0) / (cl - 4.0 + 2.0)) / cl;
+        sum += max(contrib, vec3(0.0));
+    }
+    return sum;
+}
+
 void main()
 {
     ivec2 column = ivec2(gl_GlobalInvocationID.xy);
-    if (column.x >= LT2_VOLUME_W || column.y > LT2_VOLUME_H)
-        return;
+    bool in_grid = column.x < LT2_VOLUME_W && column.y < LT2_VOLUME_H;
     float near = max(pass.camera[0].w, 1.0e-4), far = max(pass.camera[1].w, 2.0 * near);
     bool air = textureSize(lt2_float[LT2_VOLUME_AIR], 0).x == 2 * LT2_VOLUME_W;
-    // (the open air's light: the suns' P / 4 and the sky tag's mean radiance, lt/lt2_volume.glsl's L_open)
+    // (the open air's light: the suns' P / 4 and the sky tag's mean radiance, lt/lt2_volume.glsl's L_open;
+    // own.sky.w > 0.5 flags sealed indoor BSPs with 0 sky-seeing clusters, e.g. Chill Out, a10, c20, b40 interior)
+    bool indoor_only = !GRID_SPEC_OUTDOOR || (own.sky.w > 0.5);
     vec3 open = max(own.sky.rgb, vec3(0.0));
-    for (int i = 0; i < lt2_sun_count(); i++)
-        open += 0.25 * max(lt2_sun(i).colour.rgb, vec3(0.0));
+    if (GRID_SPEC_OUTDOOR)
+    {
+        for (int i = 0; i < lt2_sun_count(); i++)
+            open += 0.25 * max(lt2_sun(i).colour.rgb, vec3(0.0));
+    }
     // (mode.x the share of the fog lit: 0 Halo's fog, 1 the air's light, a level's own between them blends the two,
     // port/linux/game/lt_fog_levels.c)
-    bool lit = own.mode.x > 0.0 && air && max(open.r, max(open.g, open.b)) > 1.0e-6;
+    bool lit = own.mode.x > 0.0 && air && (indoor_only || max(open.r, max(open.g, open.b)) > 1.0e-6);
     open = max(open, vec3(1.0e-6));
-    Fog fog = lt2_volume_fog();
-    if (column.y == LT2_VOLUME_H)
-    {
-        // (the last row: its texel column.x of each quarter)
-        int row = LT2_VOLUME_ROWS - 1;
-        for (int q = 0; q < 4; q++)
-        {
-            int x = q * LT2_VOLUME_W + column.x;
-            vec4 value = x == 0 ? vec4(own.corners) : x == 1 ? vec4(near, far, 0.0, 0.0) :
-                x == LT2_VOLUME_FOG_TEXEL ? own.plane : x == LT2_VOLUME_FOG_TEXEL + 1 ? own.atmospheric :
-                x == LT2_VOLUME_FOG_TEXEL + 2 ? own.planar : x == LT2_VOLUME_FOG_TEXEL + 3 ? vec4(open, own.mode.y) :
-                x == LT2_VOLUME_FOG_TEXEL + 4 ? own.screen : vec4(0.0);
-            imageStore(lt2_float_out[LT2_VOLUME_GRID], ivec2(x, row), value);
-        }
-        return;
-    }
-    vec3 carried_sun = vec3(1.0);
-    uvec2 col_edges = lit ? lt2_volume_edges(column, carried_sun) : uvec2(0u);
-    imageStore(lt2_uint_out[VOLUME_EDGES], column,
-        uvec4(col_edges, packHalf2x16(carried_sun.rg), packHalf2x16(vec2(carried_sun.b, 0.0))));
-    vec2 screen = (vec2(column) + 0.5) / vec2(LT2_VOLUME_W, LT2_VOLUME_H) * 2.0 - 1.0;
-    // (one unit along the eye's unjittered axis a unit of z, matching lane D's froxel grid: the point at view distance
-    // z is the eye's plus it by z)
     vec3 eye = pass.camera[0].xyz;
     vec3 axis = camera_axis(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz);
+    vec3 prev_axis = GRID_SPEC_REPROJ ? camera_axis(pass.previous[1].xyz, pass.previous[2].xyz, pass.previous[3].xyz) : axis;
+    float pnear = GRID_SPEC_REPROJ ? max(pass.previous[0].w, 1.0e-4) : near;
+    float pfar = GRID_SPEC_REPROJ ? max(pass.previous[1].w, 2.0 * pnear) : far;
+    bool reproj = GRID_SPEC_REPROJ && ((own.sun.w & 1) != 0);
+    bool cam_still = true;
+    if (GRID_SPEC_REPROJ)
+    {
+        vec3 d_eye = eye - pass.previous[0].xyz;
+        vec3 d_ax = axis - prev_axis;
+        cam_still = dot(d_eye, d_eye) < 1.0e-6 && dot(d_ax, d_ax) < 1.0e-8 &&
+            abs(near - pnear) <= 1.0e-6 * near && abs(far - pfar) <= 1.0e-6 * far;
+    }
+    vec3 carried_sun = vec3(0.0);
+    // Phase 1: Workgroup-uniform entry into lt2_volume_edges() BEFORE fog/albedo setup so fog
+    // uniforms never overlap with the sun-edge reprojection loop's SGPR live range.
+    uvec2 col_edges = (GRID_SPEC_OUTDOOR && lit && own.sun.x > 0)
+        ? lt2_volume_edges(column, in_grid, eye, axis, prev_axis, near, far, pnear, pfar, reproj, cam_still, carried_sun)
+        : uvec2(0u);
+    // Unpack Wave 51C outdoor height-stratified media & biome atmosphere parameters (zero extra push bytes).
+    vec2 strat_p = indoor_only ? vec2(0.0) : unpackHalf2x16(floatBitsToUint(own.mode.w));
+    float strat_ground = clamp(strat_p.x, 0.0, 2.0);
+    float inv_scale_h = clamp(strat_p.y, 0.0, 0.5);
+    // Quantize z_floor to FP16 identically to RGBA16F LT2_VOLUME_GRID metadata so lt2_volume_sun.comp
+    // evaluates the exact bit-identical height-stratification profile.
+    float z_floor = unpackHalf2x16(packHalf2x16(vec2(intBitsToFloat(own.sun.y), 0.0))).x;
+    Lt2VolumeStrat strat = indoor_only ? lt2_volume_strat_make(0.0, 0.0, 0.0)
+        : lt2_volume_strat_make(strat_ground, inv_scale_h, z_floor);
+    vec4 tint_mie = indoor_only ? vec4(0.5, 0.5, 0.5, 0.72) : unpackUnorm4x8(uint(own.sun.z));
+    vec3 rayleigh_tint = indoor_only ? vec3(1.0) : clamp(tint_mie.rgb * 2.0, vec3(0.65), vec3(1.35));
+    float mie_g = clamp(tint_mie.a, 0.15, 0.88);
+    float aerial_lift = indoor_only ? 0.0 : clamp(-own.sky.w, 0.0, 0.55);
+    Fog fog = lt2_volume_fog();
+    bool fogged = fog_present(fog);
+    bool screened = GRID_SPEC_SCREENED && fog_screen_present(own.screen);
+    // Workgroup-uniform flag: outdoor fogged air runs the 10x10 LDS sky-canopy filter so all 64
+    // threads (including metadata/padding rows in the bottom workgroup) stay converged on barrier().
+    bool do_sky_filter = !indoor_only && lit && air && fogged;
+    if (!do_sky_filter)
+    {
+        if (column.x >= LT2_VOLUME_W || column.y > LT2_VOLUME_H)
+            return;
+        if (column.y == LT2_VOLUME_H)
+        {
+            int row = LT2_VOLUME_ROWS - 1;
+            float t_mod = mod(max(pass.time.x, 0.0), 1024.0);
+            float t_int = floor(t_mod);
+            float t_frac = t_mod - t_int;
+            for (int q = 0; q < 4; q++)
+            {
+                int x = q * LT2_VOLUME_W + column.x;
+                vec4 value = x == 0 ? vec4(own.corners) : x == 1 ? vec4(near, far, 0.0, 0.0) :
+                    x == LT2_VOLUME_FOG_TEXEL ? own.plane : x == LT2_VOLUME_FOG_TEXEL + 1 ? own.atmospheric :
+                    x == LT2_VOLUME_FOG_TEXEL + 2 ? vec4(own.planar.xy, 0.0, 0.0) :
+                    x == LT2_VOLUME_FOG_TEXEL + 3 ? vec4(open, own.mode.y) :
+                    x == LT2_VOLUME_FOG_TEXEL + 4 ? vec4(own.screen.xyz, 0.0) :
+                    x == LT2_VOLUME_FOG_TEXEL + 5 ? vec4(fog_colour(own.planar.z), 0.0) :
+                    x == LT2_VOLUME_FOG_TEXEL + 6 ? vec4(fog_colour(own.planar.w), 0.0) :
+                    x == LT2_VOLUME_FOG_TEXEL + 7 ? vec4(fog_colour(own.screen.w), 0.0) :
+                    x == LT2_VOLUME_MEDIA_META_TEXEL ? vec4(t_int, t_frac, clamp(own.mode.x, 0.0, 1.0), clamp(own.mode.z, -0.9, 0.9)) :
+                    x == LT2_VOLUME_MEDIA_SKY_TEXEL ? vec4(max(own.sky.rgb, vec3(0.0)), indoor_only ? 1.0 : 0.0) :
+                    x == LT2_VOLUME_MEDIA_STRATA_TEXEL ? vec4(mie_g, strat_ground, inv_scale_h, z_floor) :
+                    x == LT2_VOLUME_MEDIA_TINT_TEXEL ? vec4(rayleigh_tint, aerial_lift) : vec4(0.0);
+                imageStore(lt2_float_out[LT2_VOLUME_GRID], ivec2(x, row), value);
+            }
+            return;
+        }
+    }
+    bool grid_fresh = (own.sun.w & 2) != 0;
+    // Wave 43A: Read previous frame's highest written live-air slice (packed in unused upper 16 bits
+    // of VOLUME_EDGES.w) BEFORE updating VOLUME_EDGES after the slice loop so occluded froxels
+    // behind solid geometry skip redundant LT2_VOLUME_AIR reads and LT2_VOLUME_GRID writes.
+    int prev_high = (!in_grid || grid_fresh)
+        ? (LT2_VOLUME_D - 1)
+        : min(int(lt2_fetch_uint(VOLUME_EDGES, column).w >> 16u), LT2_VOLUME_D - 1);
+    vec2 screen = (vec2(clamp(column, ivec2(0), ivec2(LT2_VOLUME_W - 1, LT2_VOLUME_H - 1))) + 0.5) /
+        vec2(LT2_VOLUME_W, LT2_VOLUME_H) * 2.0 - 1.0;
+    // (one unit along the eye's unjittered axis a unit of z, matching lane D's froxel grid: the point at view distance
+    // z is the eye's plus it by z)
     vec3 ray = axis + pass.camera[2].xyz * screen.x + pass.camera[3].xyz * screen.y, v = normalize(ray);
-    vec3 atmospheric = fog_colour(fog.planar.z), planar = fog_colour(fog.planar.w), screen_colour = fog_colour(own.screen.w);
-    bool fogged = fog_present(fog), screened = fog_screen_present(own.screen);
+    vec3 atm_raw = fog_colour(fog.planar.z), planar = fog_colour(fog.planar.w), screen_colour = fog_colour(own.screen.w);
+    // Keep atm_raw for open_scattered (matching compose's fh.atm_col denominator) and direct-sun
+    // scattering (exact cancellation with lt2_volume_sun.comp), while atm_sky carries biome Rayleigh
+    // tint and directional horizon sky-view aerial perspective strictly for diffuse sky-lit air.
+    vec3 atm_sky = atm_raw;
+    if (!indoor_only && in_grid)
+    {
+        float atm_lum = dot(atm_raw, vec3(0.2126, 0.7152, 0.0722));
+        if (atm_lum > 1.0e-4)
+        {
+            vec3 tinted = atm_raw * rayleigh_tint;
+            float t_lum = dot(tinted, vec3(0.2126, 0.7152, 0.0722));
+            if (t_lum > 1.0e-4)
+                atm_sky = tinted * (atm_lum / t_lum);
+        }
+        // Directional horizon aerial perspective: read ONLY the 4 words used (night_factor + sun_dir)
+        // instead of sky_atmo_load()'s 32-word struct (saves 28 uniform SGPRs).
+        if (aerial_lift > 1.0e-4 && sky_atmo_enabled() && textureSize(lt2_float[LT2_IMAGE_SKY_VIEW], 0).x >= 64)
+        {
+            float night_factor = uintBitsToFloat(lt2_buffers[LT2_BUFFER_SKY_ATMO].words[3]);
+            vec3 sun_raw = vec3(
+                uintBitsToFloat(lt2_buffers[LT2_BUFFER_SKY_ATMO].words[4]),
+                uintBitsToFloat(lt2_buffers[LT2_BUFFER_SKY_ATMO].words[5]),
+                uintBitsToFloat(lt2_buffers[LT2_BUFFER_SKY_ATMO].words[6]));
+            float sl = length(sun_raw);
+            vec3 sun_dir = sl > 1.0e-5 ? (sun_raw / sl) : vec3(0.35, 0.25, 0.90);
+            vec3 phys_h = sky_atmo_sample_view(normalize(vec3(v.x, v.y, max(v.z, 0.015))));
+            float phys_lum = dot(phys_h, vec3(0.2126, 0.7152, 0.0722));
+            if (atm_lum > 1.0e-4 && phys_lum > 1.0e-4)
+            {
+                vec3 phys_matched = phys_h * (atm_lum / phys_lum);
+                float sun_align = clamp(dot(v, sun_dir) * 0.5 + 0.5, 0.0, 1.0);
+                float blend_w = clamp(mix(aerial_lift * 0.75, aerial_lift * 1.35, sun_align * sun_align) *
+                    (1.0 - 0.45 * night_factor), 0.0, 0.60);
+                atm_sky = mix(atm_sky, phys_matched, blend_w);
+            }
+        }
+    }
+    // First-sun analytical separation for exact linear cancellation with lt2_volume_sun.comp.
+    bool has_sun0 = !indoor_only && lit && own.sun.x > 0 && lt2_sun_count() >= 1;
+    vec3 sun0_power = vec3(0.0);
+    vec3 sun0_dir = vec3(0.0, 0.0, 1.0);
+    vec3 sun0_e0_scale = vec3(0.0);
+    float sun0_e1_scale = 0.0;
+    if (has_sun0)
+    {
+        Lt2Light s0 = lt2_sun(0);
+        sun0_power = max(s0.colour.rgb, vec3(0.0));
+        if (dot(sun0_power, vec3(0.2126, 0.7152, 0.0722)) > 0.0)
+        {
+            float sl0 = length(s0.axis.xyz);
+            sun0_dir = sl0 > 1.0e-5 ? (s0.axis.xyz / sl0) : vec3(0.0, 0.0, 1.0);
+            sun0_e0_scale = 0.25 * sun0_power;
+            sun0_e1_scale = 0.5 * dot(sun0_power, vec3(0.2126, 0.7152, 0.0722));
+        }
+        else
+            has_sun0 = false;
+    }
+    float lit_share = lit ? min(own.mode.x, 1.0) : 0.0;
+    vec3 sun0_rel = has_sun0 ? lt2_volume_sun_relative(sun0_power, sun0_dir, v, open, lit_share, own.mode.z) : vec3(0.0);
+    float stamp = float(own.sun.x);
     float open_luminance = dot(open, vec3(0.2126, 0.7152, 0.0722));
-    vec3 atmospheric_albedo = fog_lamp_albedo(atmospheric, open_luminance);
-    vec3 planar_albedo = fog_lamp_albedo(planar, open_luminance);
-    vec3 screen_albedo = fog_lamp_albedo(screen_colour, open_luminance);
+    // On sealed indoor BSPs (0 sky-seeing clusters), Halo's fog tag colors are authored under
+    // typical indoor room irradiance (~0.22 E/pi) rather than a phantom outdoor sky/sun.
+    const float indoor_ref = 0.22;
+    vec3 atmospheric_albedo = indoor_only ? (atm_raw / indoor_ref) : fog_lamp_albedo(atm_raw, open_luminance);
+    vec3 planar_albedo = indoor_only ? (planar / indoor_ref) : fog_lamp_albedo(planar, open_luminance);
+    vec3 screen_albedo = indoor_only ? (screen_colour / indoor_ref) : fog_lamp_albedo(screen_colour, open_luminance);
     vec2 before = vec2(0.0);
     vec3 scattered = vec3(0.0), open_scattered = vec3(0.0);
-    vec4 light_before = vec4(1.0, 1.0, 1.0, 0.0), carried = light_before;
+    // Uncached/disoccluded near cells start from shadowed sky ambient rather than bright 1.0
+    // open sunlight so newly exposed columns behind moving vehicles or camera snaps never flash.
+    vec4 ambient_fallback = indoor_only ? vec4(0.0, 0.0, 0.0, 0.08) : vec4(max(own.sky.rgb, vec3(0.0)) / open, 0.0);
+    // Physical multiple-scattering lateral diffusion in optically thick outdoor fog (e.g. c10 swamp
+    // mist, dense overcast/blizzard media): single-scattering (n=1) from 2 sky rays collapses under
+    // tree canopies to ~0.15 of open sky, erasing aerial depth separation and crushing distant mist.
+    // Higher-order scattering (n>=2) diffuses diffuse skylight laterally toward isotropic sky
+    // equilibrium in proportion to optical extinction sigma_t = D_a / span, while keeping step_sun0
+    // untouched for bit-exact linear cancellation with lt2_volume_sun.comp and zero change on clear
+    // daylight/night valleys (b30, a30, bloodgulch, a50, b40 day, c40: sigma_t < 0.010 -> ms_w = 0).
+    float atmo_span = max(fog.atmospheric.y - fog.atmospheric.x, 1.0);
+    float sigma_atmo = fog.atmospheric.z > 1.0e-4 ? (fog.atmospheric.z / atmo_span) : 0.0;
+    float fog_thick = smoothstep(0.010, 0.038, sigma_atmo);
+    vec3 sky_ms_eq = ambient_fallback.rgb * lit_share;
+    float ms_w = (!indoor_only && lit) ? (fog_thick * (has_sun0 ? 0.35 : 0.65)) : 0.0;
+    vec3 carried_sky = ambient_fallback.rgb;
+    float carried_lamps = ambient_fallback.a;
+    vec3 carried_sun0_vis = vec3(0.0);
+    vec3 sky_before = indoor_only ? vec3(0.0) : carried_sky * lit_share;
+    vec3 sun0_before = vec3(0.0);
+    float lamps_before = carried_lamps * lit_share;
+    bool have_carried = false;
     // R(0) is a screen-space overlay in the original draw. There is no path length at the eye
     // over which a lamp can scatter light. Start with the authored tint at R(0), then integrate
     // successive increases in the depth ramp where they actually occur.
     float screen_before = screened ? own.screen.z : 0.0;
     vec3 screen_scattered = screen_colour * screen_before;
-    for (int s = 0; s < LT2_VOLUME_D; s++)
+    float z_step = pow(far / near, 1.0 / float(LT2_VOLUME_D));
+    float z = near * sqrt(z_step);
+    float z_prev = 0.0;
+    float ray_len = length(ray);
+    bool has_dyn_lights = pass.lane[LT2_LANE_LIGHTS].y != 0u;
+    bool saw_air = false;
+    bool col_done = !in_grid;
+    int max_air_s = -1;
+    int lx = int(gl_LocalInvocationID.x);
+    int ly = int(gl_LocalInvocationID.y);
+    uint lid = gl_LocalInvocationIndex;
+    ivec2 wg_base = ivec2(gl_WorkGroupID.xy * gl_WorkGroupSize.xy);
+    if (do_sky_filter)
+    {
+        if (lid == 0u)
+        {
+            s_wg_any_live[0] = 0u;
+            s_wg_any_live[1] = 0u;
+        }
+        barrier();
+    }
+    for (int s = 0; s < LT2_VOLUME_D; s++, z_prev = z, z *= z_step)
     {
         ivec2 texel = ivec2(column.x, s * LT2_VOLUME_H + column.y);
-        vec4 a = air ? texelFetch(lt2_float[LT2_VOLUME_AIR], texel, 0) : vec4(0.0);
-        vec4 b = air ? texelFetch(lt2_float[LT2_VOLUME_AIR], texel + ivec2(LT2_VOLUME_W, 0), 0) : vec4(0.0);
-        imageStore(lt2_float_out[LT2_VOLUME_GRID], texel, a);
-        imageStore(lt2_float_out[LT2_VOLUME_GRID], texel + ivec2(LT2_VOLUME_W, 0), b);
-        vec4 illumination;
-        if (lit && lt2_volume_light(a, b, v, open, illumination))
-            carried = illumination;
-        vec4 light = mix(vec4(1.0, 1.0, 1.0, 0.0), carried, lit ? min(own.mode.x, 1.0) : 0.0);
-        vec4 step_light = s == 0 ? light : 0.5 * (light + light_before);
-        light_before = light;
-        float z = lt2_volume_z(float(s) + 0.5, near, far);
-        vec4 fogged_cell = vec4(1.0);
-        if (fogged)
+        vec4 a = vec4(0.0), b = vec4(0.0), sv = vec4(0.0);
+        vec3 e0_sky_self = vec3(0.0), e0_lamps_self = vec3(0.0);
+        float lum_rest_self = 0.0, lamps_self = 0.0;
+        if (do_sky_filter)
         {
-            vec2 after = fog_coverage(fog, eye, eye + ray * z, z);
-            // Exact non-negative extinction-preserving incremental weights: da + dp == T_before - T_after >= 0.
-            // Avoids negative atmospheric change across horizontal planar-fog planes (eliminates pink waterline).
-            float da = max(after.x - before.x, 0.0) * (1.0 - before.y);
-            float dp = max(after.y - before.y, 0.0) * (1.0 - after.x);
-            vec3 step_open = atmospheric * da + planar * dp;
-            scattered += step_open * step_light.rgb
-                + (atmospheric_albedo * da + planar_albedo * dp) * step_light.a;
-            open_scattered += step_open;
-            before = after;
-            fogged_cell = vec4((scattered + vec3(1.0e-6)) / (open_scattered + vec3(1.0e-6)),
-                (1.0 - after.x) * (1.0 - after.y));
+            // Single-call-site 10x10 LDS tile load: pass 0 loads 8x8 interior, pass 1 loads 36 border halo cells.
+            for (int pass_i = 0; pass_i < 2; pass_i++)
+            {
+                if (pass_i == 1 && lid >= 36u)
+                    break;
+                int tx, ty;
+                if (pass_i == 0)
+                {
+                    tx = lx + 1;
+                    ty = ly + 1;
+                }
+                else if (lid < 10u)
+                {
+                    tx = int(lid);
+                    ty = 0;
+                }
+                else if (lid < 20u)
+                {
+                    tx = int(lid - 10u);
+                    ty = 9;
+                }
+                else if (lid < 28u)
+                {
+                    tx = 0;
+                    ty = int(lid - 20u) + 1;
+                }
+                else
+                {
+                    tx = 9;
+                    ty = int(lid - 28u) + 1;
+                }
+                ivec2 c = clamp(wg_base + ivec2(tx - 1, ty - 1), ivec2(0), ivec2(LT2_VOLUME_W - 1, LT2_VOLUME_H - 1));
+                vec4 ca, cb, csv;
+                lt2_volume_sample_cell(c, s, has_sun0, stamp, reproj, cam_still, eye, axis, prev_axis,
+                    near, far, pnear, pfar, ca, cb, csv);
+                vec3 c_sky, c_lamps;
+                float c_lrest, c_lm;
+                lt2_volume_extract_sky(ca, cb.a, csv, has_sun0, stamp, sun0_e0_scale, c_sky, c_lamps, c_lrest, c_lm);
+                s_tile[ty][tx] = ca.a > 0.5 ? vec4(c_sky, 1.0) : vec4(0.0);
+                if (pass_i == 0)
+                {
+                    a = ca;
+                    b = cb;
+                    sv = csv;
+                    e0_sky_self = c_sky;
+                    e0_lamps_self = c_lamps;
+                    lum_rest_self = c_lrest;
+                    lamps_self = c_lm;
+                }
+            }
+            barrier();
+            if (lid == 0u)
+                s_wg_any_live[(s + 1) & 1] = 0u;
         }
-        imageStore(lt2_float_out[LT2_VOLUME_GRID], texel + ivec2(2 * LT2_VOLUME_W, 0), fogged_cell);
-        if (screened)
+        else if (!col_done && air)
         {
-            float after = fog_screen_ramp(own.screen, z);
-            screen_scattered += (after - screen_before) * (screen_colour * step_light.rgb + screen_albedo * step_light.a);
-            screen_before = after;
+            lt2_volume_sample_cell(column, s, has_sun0, stamp, reproj, cam_still, eye, axis, prev_axis,
+                near, far, pnear, pfar, a, b, sv);
+            if (!indoor_only && lit && a.a > 0.5)
+                lt2_volume_extract_sky(a, b.a, sv, has_sun0, stamp, sun0_e0_scale,
+                    e0_sky_self, e0_lamps_self, lum_rest_self, lamps_self);
         }
-        imageStore(lt2_float_out[LT2_VOLUME_GRID], texel + ivec2(3 * LT2_VOLUME_W, 0), vec4(screen_before, screen_scattered));
+
+        if (!col_done)
+        {
+            vec3 e0_sky_filt = e0_sky_self;
+            if (do_sky_filter && a.a > 0.5)
+            {
+                // Exact 3x3 [1,2,1]x[1,2,1] live-air-only binomial filter on diffuse sky-canopy ambient:
+                // weights all 4 residues of (col + 2*row + slice) mod 4 equally (0.25 each -> exact 0.000
+                // residual) while excluding occluded cells (t.a < 0.5) and keeping sun0 & lamps 100% sharp.
+                vec3 sky_sum = vec3(0.0);
+                float sky_w = 0.0;
+                for (int dy = -1; dy <= 1; dy++)
+                {
+                    float wy = (dy == 0) ? 2.0 : 1.0;
+                    for (int dx = -1; dx <= 1; dx++)
+                    {
+                        float wxy = wy * ((dx == 0) ? 2.0 : 1.0);
+                        vec4 t = s_tile[ly + 1 + dy][lx + 1 + dx];
+                        if (t.a > 0.5)
+                        {
+                            sky_sum += t.rgb * wxy;
+                            sky_w += wxy;
+                        }
+                    }
+                }
+                if (sky_w > 0.0)
+                    e0_sky_filt = sky_sum / sky_w;
+            }
+            if (air)
+            {
+                if (reproj && !cam_still)
+                {
+                    if (a.a > 0.5)
+                    {
+                        max_air_s = s;
+                        vec4 a_store = do_sky_filter
+                            ? vec4((has_sun0 && sv.a == stamp ? sun0_e0_scale * sv.rgb : vec3(0.0)) + e0_sky_filt + e0_lamps_self, 1.0)
+                            : a;
+                        imageStore(lt2_float_out[LT2_VOLUME_GRID], texel, a_store);
+                        imageStore(lt2_float_out[LT2_VOLUME_GRID], texel + ivec2(LT2_VOLUME_W, 0), b);
+                    }
+                    else if (s <= prev_high)
+                    {
+                        imageStore(lt2_float_out[LT2_VOLUME_GRID], texel, vec4(0.0));
+                        imageStore(lt2_float_out[LT2_VOLUME_GRID], texel + ivec2(LT2_VOLUME_W, 0), vec4(0.0));
+                    }
+                }
+                else
+                {
+                    if (a.a > 0.5)
+                    {
+                        saw_air = true;
+                        max_air_s = s;
+                        vec4 a_store = do_sky_filter
+                            ? vec4((has_sun0 && sv.a == stamp ? sun0_e0_scale * sv.rgb : vec3(0.0)) + e0_sky_filt + e0_lamps_self, 1.0)
+                            : a;
+                        imageStore(lt2_float_out[LT2_VOLUME_GRID], texel, a_store);
+                        imageStore(lt2_float_out[LT2_VOLUME_GRID], texel + ivec2(LT2_VOLUME_W, 0), b);
+                    }
+                    else if (saw_air)
+                    {
+                        // Lane D marks a strict prefix [0 .. marked_high] with a 3x3 column halo and
+                        // +2-slice trilinear/jitter margin behind every visible surface. Once a.a drops
+                        // below 0.5 after live air, all remaining slices s..63 are behind solid geometry:
+                        // clear only newly occluded Q0/Q1 slices (s..prev_high) and skip dead DRAM traffic.
+                        for (int cs = s; cs <= prev_high; cs++)
+                        {
+                            ivec2 ctex = ivec2(column.x, cs * LT2_VOLUME_H + column.y);
+                            imageStore(lt2_float_out[LT2_VOLUME_GRID], ctex, vec4(0.0));
+                            imageStore(lt2_float_out[LT2_VOLUME_GRID], ctex + ivec2(LT2_VOLUME_W, 0), vec4(0.0));
+                        }
+                        // On outdoor maps (!indoor_only), analytically populate slice 63 for Q2/Q3 so even
+                        // a 1-pixel sky pinhole between air_mark's 3x3 taps reads exact far-plane fog.
+                        if (!indoor_only && (fogged || screened))
+                        {
+                            float z_far = lt2_volume_z(float(LT2_VOLUME_D - 1) + 0.5, near, far);
+                            ivec2 far_texel = ivec2(column.x, (LT2_VOLUME_D - 1) * LT2_VOLUME_H + column.y);
+                            vec3 sky_far = carried_sky * lit_share;
+                            if (ms_w > 0.0)
+                                sky_far = mix(sky_far, sky_ms_eq, ms_w);
+                            vec3 sun0_far = has_sun0 ? (sun0_rel * carried_sun0_vis) : vec3(0.0);
+                            vec3 unlit_far = vec3(1.0 - lit_share);
+                            vec3 total_far_rgb = unlit_far + sky_far + sun0_far;
+                            float lamps_far = carried_lamps * lit_share;
+                            if (fogged)
+                            {
+                                vec2 after_far = fog_coverage(fog, eye, eye + ray * z_far, z_far);
+                                Lt2VolumeStep wf = lt2_volume_step_weights(before, after_far, eye.z, ray.z, z_prev, z_far, strat);
+                                vec3 step_open_far = lt2_volume_step_open(atm_raw, planar, wf);
+                                vec3 base_lamp_far = atmospheric_albedo * wf.da_eff + planar_albedo * wf.dp;
+                                vec3 far_scat = scattered
+                                    + (atm_sky * sky_far + atm_raw * (unlit_far + sun0_far)) * wf.da_eff
+                                    + planar * (wf.dp * total_far_rgb)
+                                    + base_lamp_far * lamps_far;
+                                vec3 far_open = open_scattered + step_open_far;
+                                vec4 far_cell = vec4((far_scat + vec3(1.0e-6)) / (far_open + vec3(1.0e-6)),
+                                    (1.0 - after_far.x) * (1.0 - after_far.y));
+                                imageStore(lt2_float_out[LT2_VOLUME_GRID], far_texel + ivec2(2 * LT2_VOLUME_W, 0), far_cell);
+                            }
+                            if (screened)
+                            {
+                                float after_s = fog_screen_ramp(own.screen, z_far);
+                                vec3 far_scr = screen_scattered + (after_s - screen_before) *
+                                    (screen_colour * total_far_rgb + screen_albedo * lamps_far);
+                                imageStore(lt2_float_out[LT2_VOLUME_GRID], far_texel + ivec2(3 * LT2_VOLUME_W, 0),
+                                    vec4(after_s, far_scr));
+                            }
+                        }
+                        col_done = true;
+                        if (!do_sky_filter)
+                            break;
+                    }
+                    else if (s <= prev_high)
+                    {
+                        imageStore(lt2_float_out[LT2_VOLUME_GRID], texel, vec4(0.0));
+                        imageStore(lt2_float_out[LT2_VOLUME_GRID], texel + ivec2(LT2_VOLUME_W, 0), vec4(0.0));
+                    }
+                }
+            }
+            if (!col_done)
+            {
+                if (lit && a.a > 0.5)
+                {
+                    if (!indoor_only)
+                    {
+                        vec3 e1_sun0 = (has_sun0 && sv.a == stamp) ? (sun0_e1_scale * dot(sv.rgb, vec3(0.2126, 0.7152, 0.0722)) * sun0_dir) : vec3(0.0);
+                        vec3 e1_rest = b.rgb - e1_sun0;
+                        float phase_rest = lum_rest_self > 1.0e-6 ? max(1.0 + 1.5 * own.mode.z * dot(e1_rest, v) / lum_rest_self, 0.0) : 1.0;
+                        carried_sky = (e0_sky_filt / open) * phase_rest;
+                        carried_lamps = lamps_self * phase_rest;
+                        if (has_sun0 && sv.a == stamp)
+                            carried_sun0_vis = sv.rgb;
+                    }
+                    else
+                    {
+                        vec4 illumination;
+                        if (lt2_volume_light(a, b, v, open, illumination))
+                        {
+                            carried_sky = vec3(0.0);
+                            carried_lamps = illumination.a;
+                        }
+                    }
+                    if (!have_carried)
+                    {
+                        sky_before = indoor_only ? vec3(0.0) : carried_sky * lit_share;
+                        lamps_before = carried_lamps * lit_share;
+                        have_carried = true;
+                    }
+                }
+                vec3 sky_cur = indoor_only ? vec3(0.0) : carried_sky * lit_share;
+                vec3 sun0_cur = has_sun0 ? (sun0_rel * carried_sun0_vis) : vec3(0.0);
+                float lamps_cur = carried_lamps * lit_share;
+                vec3 step_sky = s == 0 ? sky_cur : 0.5 * (sky_cur + sky_before);
+                if (ms_w > 0.0)
+                    step_sky = mix(step_sky, sky_ms_eq, ms_w);
+                vec3 step_sun0 = s == 0 ? sun0_cur : 0.5 * (sun0_cur + sun0_before);
+                float step_lamps = s == 0 ? lamps_cur : 0.5 * (lamps_cur + lamps_before);
+                sky_before = sky_cur;
+                sun0_before = sun0_cur;
+                lamps_before = lamps_cur;
+                if (indoor_only && lit_share > 0.0)
+                {
+                    float base_lamps = max(step_lamps, 0.06 * lit_share);
+                    if (base_lamps > 0.30)
+                        base_lamps = 0.30 + 0.25 * (base_lamps - 0.30) / (base_lamps - 0.30 + 0.25);
+                    step_lamps = base_lamps;
+                }
+                vec3 step_unlit = vec3(1.0 - lit_share);
+                vec3 step_total_rgb = step_unlit + step_sky + step_sun0;
+                if (fogged)
+                {
+                    vec2 after = fog_coverage(fog, eye, eye + ray * z, z);
+                    Lt2VolumeStep ws = lt2_volume_step_weights(before, after, eye.z, ray.z, z_prev, z, strat);
+                    vec3 step_open = lt2_volume_step_open(atm_raw, planar, ws);
+                    vec3 base_lamp_alb = atmospheric_albedo * ws.da_eff + planar_albedo * ws.dp;
+                    // Wave 22C: Exact Kulla & Fajardo equi-angular sub-slice scattering for nearby dynamic
+                    // emitters (flashlights, plasma bolts, grenades, thrusters) replaces blocky froxel steps
+                    // with smooth chromatic halos while gating by lane D's shadowed step_lamps (zero wall bleed).
+                    vec3 dyn_eq = vec3(0.0);
+                    float rest_lamps = step_lamps;
+                    if (has_dyn_lights && lit_share > 0.0 && z < 40.0 && (ws.da + ws.dp) > 1.0e-5 && step_lamps > 1.0e-4)
+                    {
+                        float vis_gate = smoothstep(0.0, 0.025, step_lamps) * lit_share;
+                        dyn_eq = volume_grid_equiangular_slice_rgb(eye, v, z_prev * ray_len, z * ray_len, own.mode.z) * vis_gate;
+                        float dyn_lum = pt_media_luma(dyn_eq);
+                        rest_lamps = max(step_lamps - dyn_lum, 0.0);
+                    }
+                    float alb_peak = max(base_lamp_alb.r, max(base_lamp_alb.g, base_lamp_alb.b));
+                    vec3 dyn_alb = mix(base_lamp_alb, vec3(alb_peak), 0.50);
+                    scattered += (atm_sky * step_sky + atm_raw * (step_unlit + step_sun0)) * ws.da_eff
+                        + planar * (ws.dp * step_total_rgb)
+                        + base_lamp_alb * rest_lamps
+                        + dyn_alb * dyn_eq;
+                    open_scattered += step_open;
+                    before = after;
+                    vec4 fogged_cell = vec4((scattered + vec3(1.0e-6)) / (open_scattered + vec3(1.0e-6)),
+                        (1.0 - after.x) * (1.0 - after.y));
+                    imageStore(lt2_float_out[LT2_VOLUME_GRID], texel + ivec2(2 * LT2_VOLUME_W, 0), fogged_cell);
+                }
+                if (screened)
+                {
+                    float after = fog_screen_ramp(own.screen, z);
+                    screen_scattered += (after - screen_before) * (screen_colour * step_total_rgb + screen_albedo * step_lamps);
+                    screen_before = after;
+                    imageStore(lt2_float_out[LT2_VOLUME_GRID], texel + ivec2(3 * LT2_VOLUME_W, 0), vec4(screen_before, screen_scattered));
+                }
+            }
+        }
+        if (do_sky_filter)
+        {
+            if (!col_done)
+                atomicOr(s_wg_any_live[s & 1], 1u);
+            barrier();
+            if (s_wg_any_live[s & 1] == 0u)
+                break;
+        }
     }
+    if (do_sky_filter && column.y == LT2_VOLUME_H && column.x < LT2_VOLUME_W)
+    {
+        int row = LT2_VOLUME_ROWS - 1;
+        float t_mod = mod(max(pass.time.x, 0.0), 1024.0);
+        float t_int = floor(t_mod);
+        float t_frac = t_mod - t_int;
+        for (int q = 0; q < 4; q++)
+        {
+            int x = q * LT2_VOLUME_W + column.x;
+            vec4 value = x == 0 ? vec4(own.corners) : x == 1 ? vec4(near, far, 0.0, 0.0) :
+                x == LT2_VOLUME_FOG_TEXEL ? own.plane : x == LT2_VOLUME_FOG_TEXEL + 1 ? own.atmospheric :
+                x == LT2_VOLUME_FOG_TEXEL + 2 ? vec4(own.planar.xy, 0.0, 0.0) :
+                x == LT2_VOLUME_FOG_TEXEL + 3 ? vec4(open, own.mode.y) :
+                x == LT2_VOLUME_FOG_TEXEL + 4 ? vec4(own.screen.xyz, 0.0) :
+                x == LT2_VOLUME_FOG_TEXEL + 5 ? vec4(fog_colour(own.planar.z), 0.0) :
+                x == LT2_VOLUME_FOG_TEXEL + 6 ? vec4(fog_colour(own.planar.w), 0.0) :
+                x == LT2_VOLUME_FOG_TEXEL + 7 ? vec4(fog_colour(own.screen.w), 0.0) :
+                x == LT2_VOLUME_MEDIA_META_TEXEL ? vec4(t_int, t_frac, clamp(own.mode.x, 0.0, 1.0), clamp(own.mode.z, -0.9, 0.9)) :
+                x == LT2_VOLUME_MEDIA_SKY_TEXEL ? vec4(max(own.sky.rgb, vec3(0.0)), indoor_only ? 1.0 : 0.0) :
+                x == LT2_VOLUME_MEDIA_STRATA_TEXEL ? vec4(mie_g, strat_ground, inv_scale_h, z_floor) :
+                x == LT2_VOLUME_MEDIA_TINT_TEXEL ? vec4(rayleigh_tint, aerial_lift) : vec4(0.0);
+            imageStore(lt2_float_out[LT2_VOLUME_GRID], ivec2(x, row), value);
+        }
+        return;
+    }
+    if (!in_grid)
+        return;
+    int store_high = air ? max(max_air_s, 0) : (LT2_VOLUME_D - 1);
+    uint carried_b_hi = (packHalf2x16(vec2(carried_sun.b, 0.0)) & 0xFFFFu) | (uint(store_high) << 16u);
+    imageStore(lt2_uint_out[VOLUME_EDGES], column,
+        uvec4(col_edges, packHalf2x16(carried_sun.rg), carried_b_hi));
 }

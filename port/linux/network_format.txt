@@ -55,7 +55,7 @@ define DISTRIBUTED_ANGULAR_VELOCITY_SCALE 4096.0f
 define DISTRIBUTED_TIME_WINDOW_TICKS DISTRIBUTED_TICK_WINDOW_TICKS
 define DISTRIBUTED_UNIT_SCALE 32767.0f
 define DISTRIBUTED_VELOCITY_SCALE 1024.0f
-define HALO_PORT_STANDARD_NETWORK_VERSION 49
+define HALO_PORT_STANDARD_NETWORK_VERSION 50
 define MCC_ADMISSION_DEADLINE 120000u
 define MCC_ADMISSION_GRACE 15000u
 define MCC_ADMISSION_HEARD 20000u
@@ -182,6 +182,7 @@ enum _distributed_message_shield_effects 91
 enum _distributed_message_structure_bsp 65
 enum _distributed_message_substep_state_requests 147
 enum _distributed_message_substep_states 136
+enum _distributed_message_time_of_day 161
 enum _distributed_message_unit_state_differences 141
 enum _distributed_message_unit_state_differences_joined 158
 enum _distributed_message_unit_states 2

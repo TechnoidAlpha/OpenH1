@@ -1,0 +1,10 @@
+// Isolated Pure-Compute Phase-1 BSP Diffuse-Only Shade Stage:
+// Reads 64-byte compacted SHaRC-miss BSP diffuse hits from WF_BUF_MODEL_META[half..half+N-1],
+// runs Role-0 diffuse-only shading alone, and enqueues Phase-2 SHaRC/sky probes into WF_BUF_HITS.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#define SER_COMPUTE_SHADE1 1
+#define SER_MODEL_HIT 0
+#define SER_DIFFUSE_ONLY 1
+#define PBR_EVAL_NO_ARCH
+#include "lt2_pt_ser_shade_core.glsl"

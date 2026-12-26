@@ -1273,6 +1273,10 @@ void rasterizer_lens_flare_submit_for_cluster(
 	return;
 }
 
+static boolean pt_sun_flare_replaces_classic(void);
+static boolean pt_bloom_replaces_world_flares(void);
+static boolean lens_flare_is_sun(struct lens_flare_definition const *definition);
+
 void rasterizer_lens_flares_submit_occlusion_tests(
 	void)
 {
@@ -1302,6 +1306,16 @@ void rasterizer_lens_flares_submit_occlusion_tests(
 					_lens_flare_first_person_weapon_flag) != 0;
 				real occlusion_radius = definition->occlusion_radius;
 				real_point3d occlusion_point;
+
+				/* port: skip visibility rays and raster occlusion tests for flares suppressed by PT */
+				if ((pt_sun_flare_replaces_classic() && lens_flare_is_sun(definition)) ||
+					(!first_person && pt_bloom_replaces_world_flares()))
+				{
+					local_lens_flare_test_slots[lens_flare_index] = NONE;
+					local_lens_flare_tests[lens_flare_index] = 0;
+					lens_flare_parameters->internal__occlusion_pixels = 0;
+					continue;
+				}
 
 #ifdef HALO_VR
 				/* port: the VR mode's first-person weapon's own glows (the
@@ -1420,7 +1434,7 @@ static boolean pt_sun_flare_replaces_classic(void)
 		char const *pt = getenv("HALO_PT");
 		char const *sun = getenv("HALO_PT_SUN_FLARE");
 
-		state = (pt && pt[0] == '1' && pt[1] == '\0' && (!sun || sun[0] != '0')) ? 1 : -1;
+		state = ((!pt || strcmp(pt, "0") != 0) && (!sun || sun[0] != '0')) ? 1 : -1;
 	}
 	return state > 0;
 }
@@ -1437,7 +1451,7 @@ static boolean pt_bloom_replaces_world_flares(void)
 		char const *bloom = getenv("HALO_PT_BLOOM");
 		char const *classic = getenv("HALO_PT_CLASSIC_FLARES");
 
-		state = (pt && pt[0] == '1' && pt[1] == '\0' &&
+		state = ((!pt || strcmp(pt, "0") != 0) &&
 			(!bloom || bloom[0] != '0') && (!classic || classic[0] == '0')) ? 1 : -1;
 	}
 	return state > 0;

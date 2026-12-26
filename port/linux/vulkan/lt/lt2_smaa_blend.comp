@@ -1,0 +1,87 @@
+// LT2_SMAA_BLEND.COMP
+//
+// Wave 73: Tile-Culled In-Place Compute SMAA Pass 3 (Neighborhood Blending).
+// Indirectly dispatched ONLY over active blend tiles (~18% of screen), reading unblended
+// 10x10 source colors from the race-free tile snapshot buffer and writing blended pixels
+// directly in-place to target ONLY where dot(a, 1) >= 1e-5 (~10% of pixels; zero spare copy).
+#version 460
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 2) uniform sampler2D smaa_weights;
+layout(set = 0, binding = 7) writeonly uniform image2D smaa_target_out;
+layout(set = 0, binding = 8) readonly buffer SmaaMeta
+{
+    uint words[];
+} smaa_meta;
+layout(set = 0, binding = 9) readonly buffer SmaaColors
+{
+    uvec2 pixels[];
+} smaa_colors;
+
+vec4 smaa_unpack_col(uvec2 p)
+{
+    return vec4(unpackHalf2x16(p.x), unpackHalf2x16(p.y));
+}
+
+layout(push_constant) uniform SmaaPush
+{
+    vec4 metrics; // 1/w, 1/h, w, h
+    uvec4 dims;   // width, height, grid_w, grid_h
+} pc;
+
+void main()
+{
+    uint grid_w = pc.dims.z;
+    uint grid_h = pc.dims.w;
+    uint grid_n = grid_w * grid_h;
+    uint bslot = gl_WorkGroupID.x;
+    if (bslot >= grid_n)
+        return;
+
+    uint packed_tile = smaa_meta.words[8u + 2u * grid_n + bslot];
+    ivec2 wg_xy = ivec2(int(packed_tile & 0xFFFFu), int(packed_tile >> 16u));
+    ivec2 local_xy = ivec2(gl_LocalInvocationID.xy);
+    ivec2 px = wg_xy * 8 + local_xy;
+    if (px.x >= int(pc.dims.x) || px.y >= int(pc.dims.y))
+        return;
+
+    uint self_active = smaa_meta.words[8u + uint(wg_xy.y) * grid_w + uint(wg_xy.x)];
+    ivec2 right_px = min(px + ivec2(1, 0), ivec2(pc.dims.xy) - 1);
+    ivec2 bot_px = min(px + ivec2(0, 1), ivec2(pc.dims.xy) - 1);
+    uint right_tile = uint(right_px.y >> 3) * grid_w + uint(right_px.x >> 3);
+    uint bot_tile = uint(bot_px.y >> 3) * grid_w + uint(bot_px.x >> 3);
+
+    vec4 w_self = (self_active != 0u) ? texelFetch(smaa_weights, px, 0) : vec4(0.0);
+    float w_right = (smaa_meta.words[8u + right_tile] != 0u) ? texelFetch(smaa_weights, right_px, 0).a : 0.0;
+    float w_bot = (smaa_meta.words[8u + bot_tile] != 0u) ? texelFetch(smaa_weights, bot_px, 0).g : 0.0;
+
+    // a.x = Right.a, a.y = Bottom.g, a.z = Self.z (Left), a.w = Self.x (Top)
+    vec4 a = vec4(w_right, w_bot, w_self.z, w_self.x);
+    if (dot(a, vec4(1.0)) < 1.0e-5)
+        return;
+
+    uint base = bslot * 100u;
+    int cx = local_xy.x + 1;
+    int cy = local_xy.y + 1;
+    vec4 c0 = smaa_unpack_col(smaa_colors.pixels[base + uint(cy * 10 + cx)]);
+
+    bool h = max(a.x, a.z) > max(a.y, a.w);
+    vec4 blended;
+    if (h)
+    {
+        vec2 w = a.xz / (a.x + a.z);
+        vec4 c_r = smaa_unpack_col(smaa_colors.pixels[base + uint(cy * 10 + (cx + 1))]);
+        vec4 c_l = smaa_unpack_col(smaa_colors.pixels[base + uint(cy * 10 + (cx - 1))]);
+        blended = w.x * mix(c0, c_r, a.x) + w.y * mix(c0, c_l, a.z);
+    }
+    else
+    {
+        vec2 w = a.yw / (a.y + a.w);
+        vec4 c_b = smaa_unpack_col(smaa_colors.pixels[base + uint((cy + 1) * 10 + cx)]);
+        vec4 c_t = smaa_unpack_col(smaa_colors.pixels[base + uint((cy - 1) * 10 + cx)]);
+        blended = w.x * mix(c0, c_b, a.y) + w.y * mix(c0, c_t, a.w);
+    }
+
+    imageStore(smaa_target_out, px, vec4(blended.rgb, c0.a));
+}

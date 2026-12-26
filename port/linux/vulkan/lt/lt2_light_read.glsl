@@ -84,6 +84,7 @@
 #define LT2_READ_PT_RR 16u // Keep the PT display transfer invertible until Ray Reconstruction.
 #define LT2_READ_PT 8u  // Left RGB is E/pi, right RGB is reflected radiance including the surface BRDF.
 #define LT2_READ_PT_DEFAULT_LIGHT 32u // No BSP lattice (e.g. ui.map skybox): apply model_still_light() fallback.
+#define LT2_READ_PT_INTERLEAVED 64u   // Diffuse at (2*x, y) and specular at (2*x+1, y) in 2*W x H light image.
 #define LT2_READ_PARAMETERS 8
 // (xgpu.h's XGPU_WORLD_AO_INPUT_PRESENT; world_rt.h's WORLD_RT_OWNER_FIRST_PERSON)
 #define LT2_READ_PRESENT 0x400u
@@ -130,37 +131,36 @@ struct Lt2Read
 Lt2Read lt2_read_parameters()
 {
     Lt2Read r;
-    if (textureSize(lt2_read_meta, 0).x >= 9)
-    {
-        r.corners = ivec4(texelFetch(lt2_read_meta, ivec2(0, 0), 0));
-        r.rectangle = ivec4(texelFetch(lt2_read_meta, ivec2(1, 0), 0));
-        vec4 sizes = texelFetch(lt2_read_meta, ivec2(2, 0), 0);
-        r.width = int(sizes.x);
-        r.scale = int(sizes.y);
-        r.flags = uint(sizes.z);
-        r.view = int(sizes.w);
-        r.full_corners = ivec4(texelFetch(lt2_read_meta, ivec2(3, 0), 0));
-        for (int k = 0; k < 4; k++)
-            r.camera[k] = texelFetch(lt2_read_meta, ivec2(4 + k, 0), 0);
-        vec4 preview = texelFetch(lt2_read_meta, ivec2(8, 0), 0);
-        r.preview = preview.x;
-        r.exposure = preview.y > 0.0 ? min(preview.y, 1.0) : 1.0;
-        return r;
-    }
-    int row = textureSize(lt2_read_light, 0).y - 1;
-    r.corners = ivec4(texelFetch(lt2_read_light, ivec2(0, row), 0));
-    r.rectangle = ivec4(texelFetch(lt2_read_light, ivec2(1, row), 0));
-    vec4 sizes = texelFetch(lt2_read_light, ivec2(2, row), 0);
+    bool from_meta = textureSize(lt2_read_meta, 0).x >= 9;
+    int row = from_meta ? 0 : (textureSize(lt2_read_light, 0).y - 1);
+    vec4 sizes = from_meta ? texelFetch(lt2_read_meta, ivec2(2, 0), 0) :
+        texelFetch(lt2_read_light, ivec2(2, row), 0);
     r.width = int(sizes.x);
     r.scale = int(sizes.y);
     r.flags = uint(sizes.z);
     r.view = int(sizes.w);
-    r.full_corners = ivec4(texelFetch(lt2_read_light, ivec2(3, row), 0));
-    for (int k = 0; k < 4; k++)
-        r.camera[k] = texelFetch(lt2_read_light, ivec2(4 + k, row), 0);
-    vec4 preview = texelFetch(lt2_read_light, ivec2(8, row), 0);
+    r.corners = ivec4(from_meta ? texelFetch(lt2_read_meta, ivec2(0, 0), 0) :
+        texelFetch(lt2_read_light, ivec2(0, row), 0));
+    r.full_corners = ivec4(from_meta ? texelFetch(lt2_read_meta, ivec2(3, 0), 0) :
+        texelFetch(lt2_read_light, ivec2(3, row), 0));
+    vec4 preview = from_meta ? texelFetch(lt2_read_meta, ivec2(8, 0), 0) :
+        texelFetch(lt2_read_light, ivec2(8, row), 0);
     r.preview = preview.x;
     r.exposure = preview.y > 0.0 ? min(preview.y, 1.0) : 1.0;
+    // At lighting scale 1 (pure PT), lt2_light_both reads the pixel directly and never needs
+    // r.rectangle or r.camera[0..3]: skip 5 redundant texelFetches per output pixel.
+    if (r.scale <= 1)
+    {
+        r.rectangle = r.corners;
+        for (int k = 0; k < 4; k++)
+            r.camera[k] = vec4(0.0);
+        return r;
+    }
+    r.rectangle = ivec4(from_meta ? texelFetch(lt2_read_meta, ivec2(1, 0), 0) :
+        texelFetch(lt2_read_light, ivec2(1, row), 0));
+    for (int k = 0; k < 4; k++)
+        r.camera[k] = from_meta ? texelFetch(lt2_read_meta, ivec2(4 + k, 0), 0) :
+            texelFetch(lt2_read_light, ivec2(4 + k, row), 0);
     return r;
 }
 
@@ -494,7 +494,8 @@ vec3 lt2_read_sky_air(Lt2Read r, ivec2 pixel)
         return abs(s.a) > LT2_READ_SKY_ALPHA ? s.rgb : vec3(0.0);
     }
     vec2 screen = lt2_read_to_screen(vec2(pixel) + 0.5, r.full_corners);
-    ivec4 air_corners = r.scale <= 1 ? ivec4(r.corners.xy / 2, (r.corners.zw + 1) / 2) : r.corners;
+    int vs = max(1, (r.width + air_size.x - 1) / air_size.x);
+    ivec4 air_corners = r.scale <= 1 ? ivec4(r.corners.xy / vs, (r.corners.zw + vs - 1) / vs) : r.corners;
     vec2 at = lt2_read_from_screen(screen, air_corners) - 0.5;
     ivec2 base = ivec2(floor(at));
     vec2 f = clamp(at - vec2(base), vec2(0.0), vec2(1.0));
@@ -549,7 +550,8 @@ vec3 lt2_read_sky_beams(Lt2Read r, ivec2 pixel)
         return s.a > LT2_READ_SKY_ALPHA ? max(s.rgb, vec3(0.0)) : vec3(0.0);
     }
     vec2 screen = lt2_read_to_screen(vec2(pixel) + 0.5, r.full_corners);
-    ivec4 air_corners = r.scale <= 1 ? ivec4(r.corners.xy / 2, (r.corners.zw + 1) / 2) : r.corners;
+    int vs = max(1, (r.width + air_size.x - 1) / air_size.x);
+    ivec4 air_corners = r.scale <= 1 ? ivec4(r.corners.xy / vs, (r.corners.zw + vs - 1) / vs) : r.corners;
     vec2 at = lt2_read_from_screen(screen, air_corners) - 0.5;
     ivec2 base = ivec2(floor(at));
     vec2 f = clamp(at - vec2(base), vec2(0.0), vec2(1.0));
@@ -582,19 +584,29 @@ void lt2_light_both(Lt2Read r, ivec2 pixel, out vec4 left, out vec4 right, out v
     // (scale 1: the light is the output's, the texel at the pixel)
     if (r.scale <= 1)
     {
-        left = texelFetch(lt2_read_light, pixel, 0);
-        right = texelFetch(lt2_read_light, pixel + ivec2(r.width, 0), 0);
+        if ((r.flags & LT2_READ_PT_INTERLEAVED) != 0u)
+        {
+            left = texelFetch(lt2_read_light, ivec2(pixel.x << 1, pixel.y), 0);
+            right = texelFetch(lt2_read_light, ivec2((pixel.x << 1) | 1, pixel.y), 0);
+        }
+        else
+        {
+            left = texelFetch(lt2_read_light, pixel, 0);
+            right = (textureSize(lt2_read_light, 0).x >= 2 * r.width) ?
+                texelFetch(lt2_read_light, pixel + ivec2(r.width, 0), 0) : vec4(0.0);
+        }
         if ((r.flags & LT2_READ_AIR) != 0u)
         {
             ivec2 air_size = textureSize(lt2_read_air, 0);
             if (air_size.x < r.width)
             {
                 uvec4 w = texelFetch(lt2_read_full_inputs, pixel, 0);
-                if ((w.y & LT2_READ_PRESENT) != 0u && (w.w & 0xFFFFu) != LT2_READ_FIRST_PERSON)
+                if (w.z != 0u && (w.w & 0xFFFFu) != LT2_READ_FIRST_PERSON)
                 {
                     float dist = uintBitsToFloat(w.z);
                     vec2 screen = lt2_read_to_screen(vec2(pixel) + 0.5, r.full_corners);
-                    ivec4 air_corners = ivec4(r.corners.xy / 2, (r.corners.zw + 1) / 2);
+                    int vs = max(1, (r.width + air_size.x - 1) / air_size.x);
+                    ivec4 air_corners = ivec4(r.corners.xy / vs, (r.corners.zw + vs - 1) / vs);
                     vec2 at = lt2_read_from_screen(screen, air_corners) - 0.5;
                     ivec2 base = ivec2(floor(at));
                     vec2 f = clamp(at - vec2(base), vec2(0.0), vec2(1.0));

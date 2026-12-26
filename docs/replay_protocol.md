@@ -188,14 +188,19 @@ technique's reset): frame 1 against 120 is then convergence from nothing.
 
 A frame asked for after a hold is played from the start again, exactly.
 
+With `"keep_held": true` (where `capabilities` has `"keep_held"`), if frame
+`n` is already resident in the backend, `hold` skips rewinding to frame 0 and
+re-renders frame `n` in place with `reset` forced (`~40 ms` warm on an RTX
+4090).
+
 ### reload
 
 A debug request, for trying a kernel's change on a held frame without
 building the game again or recording it again:
 
 ```json
-{"cmd": "reload", "dir": "/abs/spv-b"}
-{"ok": true, "dir": "/abs/spv-b"}
+{"cmd": "reload", "dir": "/abs/spv-b", "keep_held": true}
+{"ok": true, "keep_held": true, "dir": "/abs/spv-b"}
 ```
 
 From the next frame played, the backend's own kernels are read again from
@@ -203,12 +208,33 @@ the folder's SPIR-V files, `<source>.spv` (Vulkan's light-transport pass:
 `e1.vert.spv`, `e1.frag.spv`, from `port/linux/vulkan/lt/`), the built-in
 ones where a file is not there; that pass's history begins again. Without
 `"dir"`, the folder already read (or `HALO_LT_SHADER_DIR`, which also turns
-the files on from the start) is read again. A change is seen with a `hold`
-after it (`"reset": true`, and a shot after the first, which is the frame
-as recorded). Flipping between two versions is a reload of each folder: a
-kernel already made is not compiled again. `tools/rt2_scorecard.py shader`
-compiles the GLSL, copies it and asks for this. Only where `capabilities`
-has `"reload"`.
+the files on from the start) is read again. Passing `"keep_held": true`
+(supported on `reload`, `rt_set`, and `rt_reload`) keeps the active frame's
+scene, light lists, and BLASes resident so only changed SPIR-V pipelines
+rebuild (`~150–200 ms` total with a subsequent `keep_held` `hold`). A change
+is seen with a `hold` after it (`"reset": true`, and a shot after the first,
+which is the frame as recorded). Flipping between two versions is a reload of
+each folder: a kernel already made is not compiled again.
+`tools/rt2_scorecard.py shader` compiles the GLSL, copies it and asks for
+this. Only where `capabilities` has `"reload"`.
+
+### rt_mesh_swap
+
+Hot-swaps matching ray-traced meshes in place on an already-loaded replay
+frame without rewinding to frame 0 or rebuilding unrelated BLASes (where
+`capabilities` has `"rt_mesh_swap"`):
+
+```json
+{"cmd": "rt_mesh_swap", "tag": "weapons/assault rifle/assault rifle", "env": "HALO_MA5B_GEN2_VARIANT=enhanced"}
+{"ok": true, "swapped": 2, "n": 140, "ms": 48.2, "set": ["HALO_MA5B_GEN2_VARIANT=enhanced"]}
+```
+
+Requires `"tag"` (folded Halo tag path, matched by FNV-1a hash against
+`xgpu_world_rt_mesh.pad[2]`) or `"id"` (mesh ID), plus an optional `"env"`
+string (same syntax as `rt_set`). Re-uploads only the matching live mesh
+records from the recording up to the currently held frame, flushes pending
+multi-node upgrades, and keeps the rest of the scene resident for a
+`keep_held` `hold`.
 
 ### rt_set, rt_reload, rt_frames: the lighting workbench
 

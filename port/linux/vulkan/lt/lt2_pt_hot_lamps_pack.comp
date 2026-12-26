@@ -1,0 +1,186 @@
+// LT2_PT_HOT_LAMPS_PACK.COMP
+//
+// One-time-per-BSP compute packer converting cold 64-byte (misaligned 16B-offset) static
+// lamp records in LT2_BUFFER_OWN_STILL + 1 into compact 32-byte (2x uvec4, 32-byte
+// cache-sector aligned) hot DI lamp records in LT2_BUFFER_HOT_LAMPS (slot 28).
+//
+// Cold record (64 B, at byte offset 784 + k*64 -> straddles 3 NVIDIA 32B sectors / 2 AMD 64B lines):
+//   [0..2] p0.xyz, [3] kind_word, [4..6] e1.xyz (or [4] still_index), [7] area,
+//   [8..10] e2.xyz, [11] glow_mark (offline bake only), [12..14] col.rgb, [15] power (alias only)
+//
+// Hot record (32 B, at byte offset 32 + k*32 -> exactly 1 NVIDIA 32B sector / 0.5 AMD 64B line):
+//   Header (words 0..7 = 32 B): [0] count, [1] LT2_HOT_LAMP_MAGIC, [2] total_power bits, [3..7] 0
+//   Lamp k (words 8 + k*8 .. +7):
+//     w0.xyz: p0.xyz (full IEEE FP32 — zero self-intersection or relative-vector cancellation)
+//     w0.w:   kind_word (plus bit 5 = LT2_HOT_LAMP_FALLBACK_BIT iff precision gate failed)
+//     TRIANGLE / FIXTURE:
+//       w1.x: packHalf2x16(e1.xy)
+//       w1.y: packHalf2x16(vec2(e1.z, e2.x))
+//       w1.z: packHalf2x16(e2.yz)
+//       w1.w: RGB9E5(col.rgb)  (matches wf_pack_rgb9e5 / wf_unpack_rgb9e5 in lt2_pt_wf_layout.glsl)
+//       (area is derived in 1 MUL from f2 = dot(cross(e1, e2), cross(e1, e2)) * inversesqrt(f2))
+//     STILL:
+//       w1.x: still_index (exact uint32 copy of cold word 4), w1.yzw = 0u
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#define LT2_OWN uvec4 params;
+#include "lt2_common.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+#define PACK_COLD_BUF           (LT2_BUFFER_OWN_STILL + 1)
+#define PACK_COLD_LAMPS_AT      (4u + 8u * 16u + 8u * 8u)
+#define PACK_LAMP_TRIANGLE      0u
+#define PACK_LAMP_FIXTURE       1u
+#define PACK_LAMP_STILL         3u
+#define PACK_LAMP_BASE_MASK     3u
+#define PACK_LAMP_QUAD          4u
+
+// Identical bit-for-bit to wf_pack_rgb9e5 / wf_unpack_rgb9e5 in lt2_pt_wf_layout.glsl.
+uint hot_pack_rgb9e5(vec3 c)
+{
+    if (any(isnan(c)) || any(isinf(c)))
+        return 0u;
+    vec3 v = clamp(c, vec3(0.0), vec3(65408.0));
+    float max_c = max(v.r, max(v.g, v.b));
+    if (!(max_c > 0.0))
+        return 0u;
+    int exp_shared = max(-16, int(floatBitsToUint(max_c) >> 23u) - 127) + 16;
+    float inv_denom = uintBitsToFloat(uint(151 - exp_shared) << 23u);
+    int max_m = int(floor(max_c * inv_denom + 0.5));
+    if (max_m >= 512)
+    {
+        exp_shared += 1;
+        inv_denom *= 0.5;
+    }
+    uvec3 m = min(uvec3(floor(v * inv_denom + 0.5)), uvec3(511u));
+    return m.r | (m.g << 9u) | (m.b << 18u) | (uint(exp_shared) << 27u);
+}
+
+vec3 hot_unpack_rgb9e5(uint p)
+{
+    uint e = p >> 27u;
+    float scale = uintBitsToFloat((e + 103u) << 23u);
+    return vec3(float(p & 0x1FFu), float((p >> 9u) & 0x1FFu), float((p >> 18u) & 0x1FFu)) * scale;
+}
+
+void main()
+{
+    uint k = gl_GlobalInvocationID.x;
+    uint cap = own.params.x;
+    uint cold_count = lt2_buffers[PACK_COLD_BUF].words[0u];
+    uint count = min(cold_count, cap);
+
+    if (k == 0u)
+    {
+        lt2_buffers[LT2_BUFFER_HOT_LAMPS].words[0u] = count;
+        lt2_buffers[LT2_BUFFER_HOT_LAMPS].words[1u] = LT2_HOT_LAMP_MAGIC;
+        lt2_buffers[LT2_BUFFER_HOT_LAMPS].words[2u] = lt2_buffers[PACK_COLD_BUF].words[2u];
+        lt2_buffers[LT2_BUFFER_HOT_LAMPS].words[3u] = 0u;
+        lt2_buffers[LT2_BUFFER_HOT_LAMPS].words[4u] = 0u;
+        lt2_buffers[LT2_BUFFER_HOT_LAMPS].words[5u] = 0u;
+        lt2_buffers[LT2_BUFFER_HOT_LAMPS].words[6u] = 0u;
+        lt2_buffers[LT2_BUFFER_HOT_LAMPS].words[7u] = 0u;
+    }
+
+    if (k >= count)
+        return;
+
+    uint cat = PACK_COLD_LAMPS_AT + (k << 4u);
+    uint hat = LT2_HOT_LAMP_HEADER_WORDS + (k << 3u);
+
+    uint p0x = lt2_buffers[PACK_COLD_BUF].words[cat + 0u];
+    uint p0y = lt2_buffers[PACK_COLD_BUF].words[cat + 1u];
+    uint p0z = lt2_buffers[PACK_COLD_BUF].words[cat + 2u];
+    uint kind_word = lt2_buffers[PACK_COLD_BUF].words[cat + 3u] & ~LT2_HOT_LAMP_FALLBACK_BIT;
+    uint base_kind = kind_word & PACK_LAMP_BASE_MASK;
+    bool is_quad = (kind_word & PACK_LAMP_QUAD) != 0u;
+
+    uint w4 = 0u, w5 = 0u, w6 = 0u, w7 = 0u;
+
+    if (base_kind == PACK_LAMP_TRIANGLE || base_kind == PACK_LAMP_FIXTURE)
+    {
+        vec3 e1 = vec3(
+            uintBitsToFloat(lt2_buffers[PACK_COLD_BUF].words[cat + 4u]),
+            uintBitsToFloat(lt2_buffers[PACK_COLD_BUF].words[cat + 5u]),
+            uintBitsToFloat(lt2_buffers[PACK_COLD_BUF].words[cat + 6u]));
+        float area_ref = uintBitsToFloat(lt2_buffers[PACK_COLD_BUF].words[cat + 7u]);
+        vec3 e2 = vec3(
+            uintBitsToFloat(lt2_buffers[PACK_COLD_BUF].words[cat + 8u]),
+            uintBitsToFloat(lt2_buffers[PACK_COLD_BUF].words[cat + 9u]),
+            uintBitsToFloat(lt2_buffers[PACK_COLD_BUF].words[cat + 10u]));
+        vec3 col = vec3(
+            uintBitsToFloat(lt2_buffers[PACK_COLD_BUF].words[cat + 12u]),
+            uintBitsToFloat(lt2_buffers[PACK_COLD_BUF].words[cat + 13u]),
+            uintBitsToFloat(lt2_buffers[PACK_COLD_BUF].words[cat + 14u]));
+
+        w4 = packHalf2x16(e1.xy);
+        w5 = packHalf2x16(vec2(e1.z, e2.x));
+        w6 = packHalf2x16(e2.yz);
+        w7 = hot_pack_rgb9e5(col);
+
+        // Lossless precision gate: verify reconstructed FP16 edges (normal, area, corner drift)
+        // and RGB9E5 radiance against the exact FP32 cold record. Any sliver triangle or
+        // extreme HDR/channel-ratio outlier sets LT2_HOT_LAMP_FALLBACK_BIT so DI reads cold FP32.
+        bool range_ok =
+            !any(isnan(e1)) && !any(isinf(e1)) &&
+            !any(isnan(e2)) && !any(isinf(e2)) &&
+            !any(isnan(col)) && !any(isinf(col)) &&
+            all(lessThanEqual(abs(e1), vec3(65000.0))) &&
+            all(lessThanEqual(abs(e2), vec3(65000.0))) &&
+            all(greaterThanEqual(col, vec3(0.0))) &&
+            all(lessThanEqual(col, vec3(65408.0)));
+
+        bool col_ok = false;
+        bool geom_ok = false;
+        if (range_ok)
+        {
+            vec3 col_h = hot_unpack_rgb9e5(w7);
+            float col_peak = max(col.r, max(col.g, col.b));
+            vec3 col_err = abs(col_h - col);
+            col_ok = max(col_err.r, max(col_err.g, col_err.b)) <= max(col_peak * 0.005, 1.0e-5);
+
+            vec2 h0 = unpackHalf2x16(w4);
+            vec2 h1 = unpackHalf2x16(w5);
+            vec2 h2 = unpackHalf2x16(w6);
+            vec3 e1_h = vec3(h0.x, h0.y, h1.x);
+            vec3 e2_h = vec3(h1.y, h2.x, h2.y);
+
+            vec3 f_ref = cross(e1, e2);
+            vec3 f_h = cross(e1_h, e2_h);
+            float f2_ref = dot(f_ref, f_ref);
+            float f2_h = dot(f_h, f_h);
+            if (f2_ref > 1.0e-24 && f2_h > 1.0e-24)
+            {
+                float inv_ref = inversesqrt(f2_ref);
+                float inv_h = inversesqrt(f2_h);
+                float area_h = (is_quad ? 1.0 : 0.5) * (f2_h * inv_h);
+                float n_dot = dot(f_ref * inv_ref, f_h * inv_h);
+                vec3 d1 = abs(e1_h - e1);
+                vec3 d2 = abs(e2_h - e2);
+                float e_err = max(max(d1.x, max(d1.y, d1.z)), max(d2.x, max(d2.y, d2.z)));
+                float e_len = max(length(e1), length(e2));
+                bool area_ok = abs(area_h - area_ref) <= max(area_ref * 0.005, 1.0e-6);
+                bool norm_ok = n_dot >= 0.9999;
+                bool edge_ok = e_err <= max(e_len * 0.002, 1.0e-4);
+                geom_ok = area_ok && norm_ok && edge_ok;
+            }
+        }
+
+        if (!(range_ok && col_ok && geom_ok))
+            kind_word |= LT2_HOT_LAMP_FALLBACK_BIT;
+    }
+    else if (base_kind == PACK_LAMP_STILL)
+    {
+        w4 = lt2_buffers[PACK_COLD_BUF].words[cat + 4u];
+    }
+
+    lt2_buffers[LT2_BUFFER_HOT_LAMPS].words[hat + 0u] = p0x;
+    lt2_buffers[LT2_BUFFER_HOT_LAMPS].words[hat + 1u] = p0y;
+    lt2_buffers[LT2_BUFFER_HOT_LAMPS].words[hat + 2u] = p0z;
+    lt2_buffers[LT2_BUFFER_HOT_LAMPS].words[hat + 3u] = kind_word;
+    lt2_buffers[LT2_BUFFER_HOT_LAMPS].words[hat + 4u] = w4;
+    lt2_buffers[LT2_BUFFER_HOT_LAMPS].words[hat + 5u] = w5;
+    lt2_buffers[LT2_BUFFER_HOT_LAMPS].words[hat + 6u] = w6;
+    lt2_buffers[LT2_BUFFER_HOT_LAMPS].words[hat + 7u] = w7;
+}

@@ -305,6 +305,14 @@ def plan(args):
         return result
 
     result.update(full())
+    raw_skip = getattr(args, "skip_platforms", "") or ""
+    skip = [item.strip() for item in raw_skip.split(",") if item.strip()]
+    unknown = [name for name in skip if name not in PLATFORMS]
+    if unknown:
+        sys.exit(f"::error::unknown platform(s) in --skip-platforms: {', '.join(unknown)} "
+                 f"(known: {', '.join(PLATFORMS)})")
+    for name in skip:
+        result[name] = "false"
     if tag or (event == "workflow_dispatch" and args.version):
         result["mode"] = "release"
         result["release"] = "true"
@@ -343,6 +351,8 @@ def main():
     parser.add_argument("--base", default="", help="a pull request's base, or a push's before")
     parser.add_argument("--version", default="", help="a run started by hand: the release's number")
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--skip-platforms", default="",
+                        help="comma-separated platforms to skip (e.g. macos,ios,android)")
     parser.add_argument("--message", default="", help="the newest commit's message ([mac], [windows]...)")
     parser.add_argument("--latest", type=int, default=0, help="the latest release's number")
     parser.add_argument("--select", nargs="+", metavar="FILE", help="the quick check's plan for these files")

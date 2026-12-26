@@ -24,6 +24,12 @@
 #ifndef MATERIAL_PT
 #define MATERIAL_PT false
 #endif
+#ifdef MATERIAL_SECONDARY_FAST
+// Set true by secondary bounce shaders on diffuse paths (!specular_path) to skip
+// neutral-mean detail maps and micro-bump fetches while preserving blended terrain
+// (type != 0), pure-multiply details, and emissives.
+bool material_secondary_diffuse = false;
+#endif
 // (xgpu_stream.h's XGPU_WORLD_RT_EVAL_*)
 #define EVAL_CLASS_ENVIRONMENT 1u
 #define EVAL_ALPHA_TESTED (1u << 10)
@@ -32,12 +38,14 @@
 #define EVAL_SELF_ILLUMINATION_UNFILTERED (1u << 13)
 #define EVAL_SPECULAR_EXTRA_SHINY (1u << 17)
 #define EVAL_REFLECTION (1u << 19)
+#define EVAL_ANIMATED (1u << 20)
 // (R3: the shader's reflection a dynamic mirror (its reflection flags' dynamic mirror bit, with a brightness): a
 // perfect specular surface, roughness 0, its reflection the traced one in the place of classic's second view, its
 // strength the reflection pass's as for any reflection (the mirror pass's mirror_color from the same constants, by the
 // same mask). The game's record sets it (world_rt_game.c, xgpu_stream.h's XGPU_WORLD_RT_EVAL_BIT_DYNAMIC_MIRROR), and
 // the game then draws no mirror's view (render.c))
 #define EVAL_DYNAMIC_MIRROR (1u << 21)
+#define EVAL_SELF_ILLUMINATION_ANIMATED (1u << 22)
 
 struct Material
 {
@@ -190,6 +198,29 @@ vec4 eval_texel(uint slot, vec2 st, vec2 dx, vec2 dy, bool point)
     return texelFetch(hit_textures[nonuniformEXT(slot)], at, level);
 }
 
+// Semantic texture samplers: slot 0 is the unset sentinel (never fetch the 1x1 white stand-in
+// for mask/emission, normal/bump, or ORM channels — return the exact semantic neutral with zero TMU cost).
+vec4 eval_texel_mask(uint slot, vec2 st, vec2 dx, vec2 dy, bool point)
+{
+    if (slot == 0u)
+        return vec4(0.0);
+    return eval_texel(slot, st, dx, dy, point);
+}
+
+vec4 eval_texel_normal(uint slot, vec2 st, vec2 dx, vec2 dy, bool point)
+{
+    if (slot == 0u)
+        return vec4(128.0 / 255.0, 128.0 / 255.0, 1.0, 1.0);
+    return eval_texel(slot, st, dx, dy, point);
+}
+
+vec4 eval_texel_orm(uint slot, vec2 st, vec2 dx, vec2 dy, bool point)
+{
+    if (slot == 0u)
+        return vec4(1.0, 1.0, 0.0, 0.0);
+    return eval_texel(slot, st, dx, dy, point);
+}
+
 // the detail functions (shader_environment's: double-biased multiply, multiply, double-biased add), one combiner
 vec3 detail_function(uint function, vec3 x, vec3 detail)
 {
@@ -268,32 +299,58 @@ Material material_environment_at(uint material, Coords c, mat3 tbn, vec3 view_ax
     vec4 t2 = draw_stage_texel(2, c.st[COORD_SECONDARY]);
     vec4 t3 = draw_stage_texel(3, c.st[COORD_MICRO]);
 #else
+    uint type = (bits >> 4) & 3u;
+    uint detail_fn = (bits >> 6) & 3u;
     vec4 t0 = eval_texel(table.words[at + 2u], c.st[COORD_BASE], c.dx[COORD_BASE], c.dy[COORD_BASE], false);
+#ifdef MATERIAL_SECONDARY_FAST
+    bool skip_detail = material_secondary_diffuse && type == 0u && detail_fn != 1u;
+    vec4 t1 = skip_detail ? vec4(0.5) :
+        eval_texel(table.words[at + 3u], c.st[COORD_PRIMARY], c.dx[COORD_PRIMARY], c.dy[COORD_PRIMARY], false);
+    vec4 t2 = skip_detail ? vec4(0.5) :
+        eval_texel(table.words[at + 4u], c.st[COORD_SECONDARY], c.dx[COORD_SECONDARY], c.dy[COORD_SECONDARY], false);
+#else
     vec4 t1 = eval_texel(table.words[at + 3u], c.st[COORD_PRIMARY], c.dx[COORD_PRIMARY], c.dy[COORD_PRIMARY], false);
     vec4 t2 = eval_texel(table.words[at + 4u], c.st[COORD_SECONDARY], c.dx[COORD_SECONDARY], c.dy[COORD_SECONDARY],
         false);
     vec4 t3 = eval_texel(table.words[at + 5u], c.st[COORD_MICRO], c.dx[COORD_MICRO], c.dy[COORD_MICRO], false);
 #endif
+#endif
+#ifdef MATERIAL_DRAW_STAGES
     uint type = (bits >> 4) & 3u;
+    uint detail_fn = (bits >> 6) & 3u;
+#endif
     vec3 r0;
     float r0a;
     // (combiner 0: the detail maps blended, by the secondary's alpha (normal) or the base's (the blended types))
     if (type == 0u)
     {
-        r0 = reg((1.0 - t2.a) * t2.rgb + t2.a * t1.rgb);
-        r0a = reg((1.0 - t2.a) * t2.a + t2.a * t1.a);
-        // (combiner 1's alpha: by the base's)
-        r0a = reg(t0.a * r0a);
+#ifdef MATERIAL_SECONDARY_FAST
+        if (skip_detail)
+        {
+            r0 = t0.rgb;
+            r0a = reg(t0.a * 0.5);
+        }
+        else
+#endif
+        {
+            r0 = reg((1.0 - t2.a) * t2.rgb + t2.a * t1.rgb);
+            r0a = reg((1.0 - t2.a) * t2.a + t2.a * t1.a);
+            // (combiner 1's alpha: by the base's)
+            r0a = reg(t0.a * r0a);
+            r0 = detail_function(detail_fn, t0.rgb, r0);
+        }
     }
     else
     {
         r0 = reg((1.0 - t0.a) * t2.rgb + t0.a * t1.rgb);
         r0a = type == 1u ? reg((1.0 - t0.a) * t2.a + t0.a * t1.a) : reg(t0.a);
+        // (combiner 1: the detail function with the base; combiner 2: the micro detail's)
+        r0 = detail_function(detail_fn, t0.rgb, r0);
     }
-    // (combiner 1: the detail function with the base; combiner 2: the micro detail's)
-    r0 = detail_function((bits >> 6) & 3u, t0.rgb, r0);
+#if defined(MATERIAL_DRAW_STAGES) || !defined(MATERIAL_SECONDARY_FAST)
     r0 = detail_function((bits >> 8) & 3u, r0, t3.rgb);
     r0a = reg(r0a * t3.a);
+#endif
     m.texture_result = clamp(r0, 0.0, 1.0);
     m.mask = clamp(r0a, 0.0, 1.0);
 
@@ -301,14 +358,35 @@ Material material_environment_at(uint material, Coords c, mat3 tbn, vec3 view_ax
 #ifdef MATERIAL_DRAW_STAGES
     // (the raster draw's: the bump map as the lightmap pass's stage 0 samples it, material_draw.frag's stage 4)
     vec4 bump = draw_stage_texel(4, c.st[COORD_BUMP]);
-#else
-    vec4 bump = eval_texel(table.words[at + 6u], c.st[COORD_BUMP], c.dx[COORD_BUMP], c.dy[COORD_BUMP], false);
-#endif
     vec3 n = 2.0 * bump.rgb - 1.0;
     vec3 bumped = tbn * n;
     m.normal = MATERIAL_PT && ((bits & EVAL_BUMP_IS_SPECULAR_MASK) != 0u || dot(bumped, bumped) < 1.0e-8) ?
         normalize(tbn[2]) : normalize(bumped);
     m.roughness = environment_roughness(at, bits, bump);
+#elif defined(MATERIAL_SECONDARY_FAST)
+    vec4 bump = vec4(0.5, 0.5, 1.0, 1.0);
+    if (material_secondary_diffuse && (bits & EVAL_BUMP_IS_SPECULAR_MASK) == 0u)
+    {
+        m.normal = normalize(tbn[2]);
+        m.roughness = environment_roughness(at, bits, bump);
+    }
+    else
+    {
+        bump = eval_texel_normal(table.words[at + 6u], c.st[COORD_BUMP], c.dx[COORD_BUMP], c.dy[COORD_BUMP], false);
+        vec3 n = 2.0 * bump.rgb - 1.0;
+        vec3 bumped = tbn * n;
+        m.normal = MATERIAL_PT && ((bits & EVAL_BUMP_IS_SPECULAR_MASK) != 0u || dot(bumped, bumped) < 1.0e-8) ?
+            normalize(tbn[2]) : normalize(bumped);
+        m.roughness = environment_roughness(at, bits, bump);
+    }
+#else
+    vec4 bump = eval_texel_normal(table.words[at + 6u], c.st[COORD_BUMP], c.dx[COORD_BUMP], c.dy[COORD_BUMP], false);
+    vec3 n = 2.0 * bump.rgb - 1.0;
+    vec3 bumped = tbn * n;
+    m.normal = MATERIAL_PT && ((bits & EVAL_BUMP_IS_SPECULAR_MASK) != 0u || dot(bumped, bumped) < 1.0e-8) ?
+        normalize(tbn[2]) : normalize(bumped);
+    m.roughness = environment_roughness(at, bits, bump);
+#endif
     vec3 s = vec3(0.0);
     if ((bits & EVAL_SELF_ILLUMINATION) != 0u)
     {
@@ -317,7 +395,7 @@ Material material_environment_at(uint material, Coords c, mat3 tbn, vec3 view_ax
         // and LOD bias the pass's own: material_draw.frag's stage 5)
         vec4 i1 = draw_stage_texel(5, c.st[COORD_ILLUMINATION]);
 #else
-        vec4 i1 = eval_texel(table.words[at + 7u], c.st[COORD_ILLUMINATION], c.dx[COORD_ILLUMINATION],
+        vec4 i1 = eval_texel_mask(table.words[at + 7u], c.st[COORD_ILLUMINATION], c.dx[COORD_ILLUMINATION],
             c.dy[COORD_ILLUMINATION], (bits & EVAL_SELF_ILLUMINATION_UNFILTERED) != 0u);
 #endif
         vec3 primary = eval_color(table.words[frame + 3u]).rgb;
@@ -396,7 +474,33 @@ Material material_environment_at(uint material, Coords c, mat3 tbn, vec3 view_ax
     m.diffuse = pow(clamp(material_color * m.texture_result, 0.0, 1.0), vec3(2.2));
     m.emission = pow(m.illumination * m.texture_result, vec3(2.2));
     if (MATERIAL_PT)
-        m.emission = material_pt_emission(at, m.emission);
+    {
+        vec3 rad = uintBitsToFloat(uvec3(table.words[at + 28u], table.words[at + 29u], table.words[at + 30u]));
+#ifndef MATERIAL_STILL_FRAME
+        if (any(greaterThan(rad, vec3(0.0))) && (bits & EVAL_SELF_ILLUMINATION) != 0u)
+        {
+            float tex_g = clamp(dot(m.texture_result, vec3(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
+            float si_peak = max(m.illumination.r, max(m.illumination.g, m.illumination.b));
+            bool has_si = any(greaterThan(
+                eval_color(table.words[frame + 3u]).rgb +
+                eval_color(table.words[frame + 4u]).rgb +
+                eval_color(table.words[at + 20u]).rgb +
+                eval_color(table.words[at + 21u]).rgb, vec3(1.0e-3)));
+            if (has_si)
+            {
+                float pat = pow(clamp(si_peak * mix(0.25, 1.18, tex_g), 0.0, 1.25), 1.45);
+                vec3 tex_tint = tex_g > 1.0e-3
+                    ? mix(vec3(1.0), clamp(m.texture_result / tex_g, 0.55, 1.35), 0.35)
+                    : vec3(1.0);
+                m.emission = max(rad, vec3(0.0)) * pat * tex_tint;
+            }
+            else
+                m.emission = max(rad, vec3(0.0));
+        }
+        else
+#endif
+            m.emission = material_pt_emission(at, m.emission);
+    }
     return m;
 }
 
@@ -511,7 +615,14 @@ Material material_model_at(uint at, uint bits, vec4 t0, vec4 t1, vec4 t2, vec4 c
     m.diffuse = pow(albedo, vec3(2.2));
     m.emission = sign(emission_gamma) * pow(abs(emission_gamma), vec3(2.2));
     if (MATERIAL_PT)
-        m.emission = material_pt_emission(at, m.emission);
+    {
+        // Active self-illuminated model apertures (door locks, holopanels, indicators) use a
+        // bright grey base map only to carry the self-illumination tint; attenuate diffuse
+        // bounce on the lit aperture and lift 8-bit SDR LEDs under HDR PT exposure.
+        float glow_cov = clamp(max(glow.r, max(glow.g, glow.b)), 0.0, 1.0);
+        m.diffuse *= (1.0 - glow_cov * 0.90);
+        m.emission = material_pt_emission(at, m.emission * 2.2);
+    }
     if (MATERIAL_PT)
     {
         // Linearize shader_model reflection intensity at gamma 2.2 while applying a gentler
@@ -558,10 +669,12 @@ Material material_model_at(uint at, uint bits, vec4 t0, vec4 t1, vec4 t2, vec4 c
 // camera-distance fade of the cube (reflection_falloff/cutoff) is a level of detail of the
 // cube's, not the material's, and is left out.
 
-// (the hit table's instance colours, xgpu_spirv.h's XGPU_SPIRV_RT_HIT_INSTANCES: at instances_at (the current
+// (the hit table's instance colours, xgpu_vulkan_rt.c's RT_HIT_INSTANCES: at instances_at (the current
 // scene's copy, xgpu_vulkan_rt_instances_at), by the built instance's id its entries' first and count, then from
-// HIT_INSTANCE_ENTRIES the entries (material, self-illumination colour, change colour))
-#define HIT_INSTANCE_ENTRIES (2u * 4096u)
+// HIT_INSTANCE_ENTRIES the entries (material, self-illumination colour, change colour); widened to 8192 to match
+// SCENE_INSTANCES_MOST)
+#define HIT_INSTANCE_MAX 8192u
+#define HIT_INSTANCE_ENTRIES (2u * HIT_INSTANCE_MAX)
 
 // the self-illumination and change colours an instance's object's draw of the material takes now (D3DCOLOR's rgb,
 // as the combiners read them); false where it has none (si 0, cc white: an object with no such shader, or none given)
@@ -569,7 +682,7 @@ bool instance_colours(uint instances_at, uint instance, uint material, out vec3 
 {
     si = vec3(0.0);
     cc = vec3(1.0);
-    if (instances_at == 0u || instance >= 4096u)
+    if (instances_at == 0u || instance >= HIT_INSTANCE_MAX)
         return false;
     uint first = table.words[instances_at + 2u * instance], count = table.words[instances_at + 2u * instance + 1u];
     for (uint k = 0u; k < count; k++)
@@ -585,10 +698,42 @@ bool instance_colours(uint instances_at, uint instance, uint material, out vec3 
     return false;
 }
 
+// Marker stored in HIT_EVAL_FRAMES word 5 (plasma) for EVAL_CLASS_MODEL when words 3-4 hold (cos, sin) float bits
+// of shader_model.texture_animation rotation (world_rt_game.c's world_rt_source_material_frame).
+#define EVAL_MODEL_UV_ROT_MAGIC 0x4D555631u
+
+// Applies per-frame animated UV transform from HIT_EVAL_FRAMES to base UV (and rotates derivatives when rotated)
+// for both EVAL_CLASS_ENVIRONMENT (scroll) and EVAL_CLASS_MODEL (scroll + 2D rotation around r_center).
+vec2 eval_uv_frame(uint material, vec2 st, inout vec2 dx, inout vec2 dy, uint frame_at)
+{
+    if (frame_at == 0u)
+        return st;
+    uint bits = table.words[HIT_EVALS + material * 32u + 1u];
+    if ((bits & EVAL_ANIMATED) == 0u)
+        return st;
+    uint frame = frame_at + material * 8u;
+#ifdef MATERIAL_STILL_FRAME
+    if ((table.words[frame + 6u] >> 24) == 0xFFu)
+        return st;
+#endif
+    vec2 off = vec2(uintBitsToFloat(table.words[frame + 1u]), uintBitsToFloat(table.words[frame + 2u]));
+    if ((bits & 15u) == EVAL_CLASS_MODEL && table.words[frame + 5u] == EVAL_MODEL_UV_ROT_MAGIC)
+    {
+        float c = uintBitsToFloat(table.words[frame + 3u]);
+        float s = uintBitsToFloat(table.words[frame + 4u]);
+        dx = vec2(c * dx.x - s * dx.y, s * dx.x + c * dx.y);
+        dy = vec2(c * dy.x - s * dy.y, s * dy.x + c * dy.y);
+        return vec2(c * st.x - s * st.y, s * st.x + c * st.y) + off;
+    }
+    return st + off;
+}
+
 // a model material at base map coordinates st (the mesh's, as the draw's vertex program takes them) with their
 // derivatives across the footprint; tbn the surface's frame; view_axis the view's (a ray's direction); si, cc the
-// object's colours (instance_colours). Unknown where the material is not a model's
-Material material_model(uint material, vec2 st, vec2 dx, vec2 dy, mat3 tbn, vec3 view_axis, vec3 si, vec3 cc)
+// object's colours (instance_colours); frame_at the animated frame table word (0 for static). Unknown where the
+// material is not a model's
+Material material_model(uint material, vec2 st, vec2 dx, vec2 dy, mat3 tbn, vec3 view_axis, vec3 si, vec3 cc,
+    uint frame_at)
 {
     Material m;
     m.known = false;
@@ -599,9 +744,25 @@ Material material_model(uint material, vec2 st, vec2 dx, vec2 dy, mat3 tbn, vec3
         return m;
     vec2 base_scale = vec2(uintBitsToFloat(table.words[at + 10u]), uintBitsToFloat(table.words[at + 11u]));
     vec2 detail_scale = vec2(uintBitsToFloat(table.words[at + 12u]), uintBitsToFloat(table.words[at + 13u]));
-    vec4 t0 = eval_texel(table.words[at + 2u], st * base_scale, dx * base_scale, dy * base_scale, false);
-    vec4 t1 = eval_texel(table.words[at + 3u], st * detail_scale, dx * detail_scale, dy * detail_scale, false);
-    vec4 t2 = eval_texel(table.words[at + 4u], st * base_scale, dx * base_scale, dy * base_scale, false);
+    vec2 base_st = st * base_scale, base_dx = dx * base_scale, base_dy = dy * base_scale;
+    vec2 det_st = st * detail_scale, det_dx = dx * detail_scale, det_dy = dy * detail_scale;
+    if (frame_at != 0u && (bits & EVAL_ANIMATED) != 0u)
+    {
+        base_st = eval_uv_frame(material, base_st, base_dx, base_dy, frame_at);
+        det_st = base_st * detail_scale;
+        det_dx = base_dx * detail_scale;
+        det_dy = base_dy * detail_scale;
+    }
+    vec4 t0 = eval_texel(table.words[at + 2u], base_st, base_dx, base_dy, false);
+#ifdef MATERIAL_SECONDARY_FAST
+    bool skip_model_detail = material_secondary_diffuse &&
+        (bits & EVAL_ENVIRONMENT_ON_MODEL) == 0u && ((bits >> 6) & 3u) != 1u;
+    vec4 t1 = skip_model_detail ? vec4(0.5) :
+        eval_texel(table.words[at + 3u], det_st, det_dx, det_dy, false);
+#else
+    vec4 t1 = eval_texel(table.words[at + 3u], det_st, det_dx, det_dy, false);
+#endif
+    vec4 t2 = eval_texel_mask(table.words[at + 4u], base_st, base_dx, base_dy, false);
     float f = reg(dot(normalize(tbn[2]), -view_axis));
     vec4 perpendicular = vec4(eval_color(table.words[at + 22u]).rgb, uintBitsToFloat(table.words[at + 24u]));
     vec4 parallel = vec4(eval_color(table.words[at + 23u]).rgb, uintBitsToFloat(table.words[at + 25u]));
@@ -613,9 +774,13 @@ Material material_model(uint material, vec2 st, vec2 dx, vec2 dy, mat3 tbn, vec3
     m.roughness = model_roughness(at);
     uint normal_slot = table.words[HIT_MATERIALS + (material << 4) + 12u];
     uint orm_slot = table.words[HIT_MATERIALS + (material << 4) + 13u];
+#ifdef MATERIAL_SECONDARY_FAST
+    if (!material_secondary_diffuse && normal_slot != 0u)
+#else
     if (normal_slot != 0u)
+#endif
     {
-        vec3 rgb = eval_texel(normal_slot, st * base_scale, dx * base_scale, dy * base_scale, false).rgb;
+        vec3 rgb = eval_texel_normal(normal_slot, base_st, base_dx, base_dy, false).rgb;
         vec3 t = (rgb * 255.0 - 128.0) / 127.0;
         vec3 perturbed = tbn[0] * t.x - tbn[1] * t.y + tbn[2] * max(t.z, 0.001);
         if (dot(perturbed, perturbed) > 1.0e-8)
@@ -623,7 +788,7 @@ Material material_model(uint material, vec2 st, vec2 dx, vec2 dy, mat3 tbn, vec3
     }
     if (orm_slot != 0u)
     {
-        vec4 orm_tex = eval_texel(orm_slot, st * base_scale, dx * base_scale, dy * base_scale, false);
+        vec4 orm_tex = eval_texel_orm(orm_slot, base_st, base_dx, base_dy, false);
         m.roughness = orm_tex.g;
         m.authored_roughness = true;
         if (MATERIAL_PT)
@@ -632,11 +797,27 @@ Material material_model(uint material, vec2 st, vec2 dx, vec2 dy, mat3 tbn, vec3
     return m;
 }
 
+Material material_model(uint material, vec2 st, vec2 dx, vec2 dy, mat3 tbn, vec3 view_axis, vec3 si, vec3 cc)
+{
+    return material_model(material, st, dx, dy, tbn, view_axis, si, cc, 0u);
+}
+
 // ... at base map coordinates uv (the vertex's, unscaled) and their derivatives (environment_coords)
 Material material_environment(uint material, vec2 uv, vec2 dx, vec2 dy, mat3 tbn, vec3 view_axis, uint frame_at)
 {
     return material_environment_at(material, environment_coords(material, uv, dx, dy, frame_at), tbn, view_axis,
         frame_at);
+}
+
+// A scanned clutter stone's linear albedo at a hit, from its corners' colour words (words 4 and 5:
+// red and green, blue; xgpu_vulkan_terrain.c's clutter_emit_scan_stone) and the hit's weights
+vec3 hit_vertex_albedo(uint attributes, uint i0, uint i1, uint i2, vec3 w)
+{
+    uint a0 = attributes + i0 * 6u, a1 = attributes + i1 * 6u, a2 = attributes + i2 * 6u;
+    vec3 c0 = vec3(unpackUnorm2x16(table.words[a0 + 4u]), unpackUnorm2x16(table.words[a0 + 5u]).x);
+    vec3 c1 = vec3(unpackUnorm2x16(table.words[a1 + 4u]), unpackUnorm2x16(table.words[a1 + 5u]).x);
+    vec3 c2 = vec3(unpackUnorm2x16(table.words[a2 + 4u]), unpackUnorm2x16(table.words[a2 + 5u]).x);
+    return w.x * c0 + w.y * c1 + w.z * c2;
 }
 
 #ifndef MATERIAL_NO_HITS
@@ -656,13 +837,18 @@ struct Committed
     mat4x3 to_world;
 };
 
+#ifndef LT2_SBT_MESH
+#define LT2_SBT_STRIDE_SHIFT 2u
+#define LT2_SBT_MESH(sbt) (((sbt) >> LT2_SBT_STRIDE_SHIFT) & (HIT_MESHES - 1u))
+#endif
+
 Committed hit_committed(rayQueryEXT q)
 {
     Committed c;
     c.t = rayQueryGetIntersectionTEXT(q, true);
     c.custom = rayQueryGetIntersectionInstanceCustomIndexEXT(q, true);
     c.geometry = rayQueryGetIntersectionGeometryIndexEXT(q, true);
-    c.sbt = uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, true));
+    c.sbt = LT2_SBT_MESH(uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, true)));
     c.primitive = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, true));
     c.instance = uint(rayQueryGetIntersectionInstanceIdEXT(q, true));
     c.barycentrics = rayQueryGetIntersectionBarycentricsEXT(q, true);
@@ -673,7 +859,7 @@ Committed hit_committed(rayQueryEXT q)
 // a committed hit's triangle: its material, base coordinates st and its corners' (uv), its corners' world positions,
 // its frame (tangent, binormal, normal: world space, the vertices' interpolated), a skinned object's as posed (its
 // instance's record's: lt/hit_skinned.glsl). False where its mesh has no attributes
-bool hit_surface(Committed c, out uint material, out vec2 st, out vec2 uv[3], out vec3 position[3], out mat3 tbn)
+bool hit_surface_ex(Committed c, bool need_tangent, out uint material, out vec2 st, out vec2 uv[3], out vec3 position[3], out mat3 tbn)
 {
     material = 0u;
     st = vec2(0.0);
@@ -699,9 +885,14 @@ bool hit_surface(Committed c, out uint material, out vec2 st, out vec2 uv[3], ou
         uint index = table.words[corners + uint(corner)];
         uint first = attributes + index * 6u;
         uv[corner] = vec2(uintBitsToFloat(table.words[first]), uintBitsToFloat(table.words[first + 1u]));
-        hit_skinned_axes(skinned, attributes, index, normal[corner], tangent[corner]);
-        if ((table.words[first + 5u] & 1u) != 0u)
-            flip = -1.0;
+        if (need_tangent)
+        {
+            hit_skinned_axes(skinned, attributes, index, normal[corner], tangent[corner]);
+            if ((table.words[first + 5u] & 1u) != 0u)
+                flip = -1.0;
+        }
+        else
+            normal[corner] = hit_skinned_normal(skinned, attributes, index);
         position[corner] = to_world * vec4(hit_skinned_position(skinned, positions, index), 1.0);
     }
     vec2 b = c.barycentrics;
@@ -709,12 +900,34 @@ bool hit_surface(Committed c, out uint material, out vec2 st, out vec2 uv[3], ou
     st = w.x * uv[0] + w.y * uv[1] + w.z * uv[2];
     mat3 normal_to_world = mat3(to_world);
     vec3 nn = normalize(normal_to_world * (w.x * normal[0] + w.y * normal[1] + w.z * normal[2]));
-    vec3 tt = normal_to_world * (w.x * tangent[0] + w.y * tangent[1] + w.z * tangent[2]);
-    tt = normalize(tt - nn * dot(nn, tt));
-    // (the binormal: the normal's cross the tangent, its sign the vertex's: xgpu_stream.h's
-    // XGPU_WORLD_RT_VERTEX_BITANGENT_NEGATIVE)
-    tbn = mat3(tt, cross(nn, tt) * flip, nn);
+    if (need_tangent)
+    {
+        vec3 tt = normal_to_world * (w.x * tangent[0] + w.y * tangent[1] + w.z * tangent[2]);
+        tt = normalize(tt - nn * dot(nn, tt));
+        // (the binormal: the normal's cross the tangent, its sign the vertex's: xgpu_stream.h's
+        // XGPU_WORLD_RT_VERTEX_BITANGENT_NEGATIVE)
+        tbn = mat3(tt, cross(nn, tt) * flip, nn);
+    }
+    else
+        tbn = mat3(vec3(1.0, 0.0, 0.0), vec3(0.0, 1.0, 0.0), nn);
     return true;
+}
+
+// (the same, of a committed hit)
+vec3 hit_vertex_albedo(Committed c)
+{
+    uint mesh = c.sbt & (HIT_MESHES - 1u);
+    uint record = mesh << 2, attributes = table.words[record + 1u];
+    uint primitive = c.primitive + (c.geometry == 1 ? table.words[record + 3u] : 0u);
+    uint corners = table.words[record] + primitive * 3u;
+    vec2 b = c.barycentrics;
+    return hit_vertex_albedo(attributes, table.words[corners], table.words[corners + 1u], table.words[corners + 2u],
+        vec3(1.0 - b.x - b.y, b.x, b.y));
+}
+
+bool hit_surface(Committed c, out uint material, out vec2 st, out vec2 uv[3], out vec3 position[3], out mat3 tbn)
+{
+    return hit_surface_ex(c, true, material, st, uv, position, tbn);
 }
 
 // (the same, of q after its proceed loop)
@@ -815,7 +1028,7 @@ Material material_hit_cone_any(rayQueryEXT q, vec3 d, float wide, vec3 view_axis
     {
         vec3 si, cc;
         instance_colours(instances_at, uint(rayQueryGetIntersectionInstanceIdEXT(q, true)), material, si, cc);
-        return material_model(material, st, dx, dy, tbn, d, si, cc);
+        return material_model(material, st, dx, dy, tbn, d, si, cc, frame_at);
     }
     return material_environment(material, st, dx, dy, tbn, view_axis, frame_at);
 }

@@ -1,0 +1,11 @@
+// Isolated Pure-Compute Phase-1 Diffuse Model Shade Stage:
+// Reads 64-byte compacted SHaRC-miss diffuse Model/Scenery hits from WF_BUF_HITS[total_slots-1-i],
+// runs ultra-lean Role-0 diffuse shading (zero GGX/Kulla-Conty/specular BRDF), and enqueues
+// Phase-2 sky/SHaRC multi-bounce rays into WF_BUF_HITS[0..p1_base-1] for ser_b2_pipeline.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#define SER_COMPUTE_SHADE1 1
+#define SER_MODEL_HIT 1
+#define SER_DIFFUSE_ONLY 1
+#define SER_BOUNCE2_TERMINAL 0
+#include "lt2_pt_ser_shade_core.glsl"

@@ -259,8 +259,7 @@ SMAA_BLEND_SOURCE = (
     "\tvec2 texcoord = gl_FragCoord.xy * metrics.xy;\n"
     "\tvec4 offset;\n"
     "\tSMAANeighborhoodBlendingVS(texcoord, offset);\n"
-    "\tresult = vec4(SMAANeighborhoodBlendingPS(texcoord, offset, color_texture, weights_texture).rgb,\n"
-    "\t\ttextureLod(color_texture, texcoord, 0.0).a);\n"
+    "\tresult = SMAANeighborhoodBlendingPS(texcoord, offset, color_texture, weights_texture);\n"
     "}\n"
 )
 SMAA_MAINS = (SMAA_EDGES_SOURCE, SMAA_WEIGHTS_SOURCE, SMAA_BLEND_SOURCE)
@@ -269,7 +268,7 @@ SMAA_PREFIX = (
     "#define SMAA_GLSL_4 1\n"
     "uniform vec4 metrics;\n"
     "#define SMAA_RT_METRICS metrics\n"
-    "#define SMAA_PRESET_HIGH 1\n"
+    "#define SMAA_PRESET_MEDIUM 1\n"
 )
 # each sampler's texture unit, which becomes its binding
 UNITS = {"color_texture": 0, "edges_texture": 0, "area_texture": 1, "search_texture": 2, "weights_texture": 1,
@@ -730,8 +729,12 @@ void main()
 \t\t\tivec2(clamp_rect.xy), ivec2(clamp_rect.zw));
 \telse
 \t\ttexel = ivec2(gl_FragCoord.xy);
-\tif (mode.y > 0.5 && (texelFetch(stencil_texture, texel, 0).r & 1u) == 0u)
-\t\tdiscard;
+\tif (mode.y > 0.5)
+\t{
+\t\tif ((texelFetch(stencil_texture, texel, 0).r & 1u) == 0u)
+\t\t\tdiscard;
+\t\treturn;
+\t}
 \tgl_FragDepth = texelFetch(depth_texture, texel, 0).r;
 }
 """

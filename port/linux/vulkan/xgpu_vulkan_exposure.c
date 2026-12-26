@@ -131,8 +131,17 @@ static VkPipeline exposure_pipeline(const char *source)
 	info.stage.module = module;
 	info.stage.pName = "main";
 	info.layout = exposure.pipeline_layout;
-	if (exposure.vkCreateComputePipelines(exposure.device, exposure.cache, 1, &info, NULL, &pipeline) != VK_SUCCESS)
-		return VK_NULL_HANDLE;
+	{
+		VkResult res;
+
+		if (exposure.cache)
+			xgpu_vulkan_pipeline_cache_rdlock();
+		res = exposure.vkCreateComputePipelines(exposure.device, exposure.cache, 1, &info, NULL, &pipeline);
+		if (exposure.cache)
+			xgpu_vulkan_pipeline_cache_rdunlock();
+		if (res != VK_SUCCESS)
+			return VK_NULL_HANDLE;
+	}
 	return pipeline;
 }
 
@@ -156,6 +165,8 @@ static int exposure_make(void)
 	exposure.failed = 1;
 	exposure.debug = getenv("HALO_RT_EXPOSURE_DEBUG") && atoi(getenv("HALO_RT_EXPOSURE_DEBUG"));
 	xgpu_vulkan_lt2_device(&device);
+	if (!device.device || !device.get_device_proc_addr)
+		return 0;
 	exposure.device = device.device;
 	exposure.cache = device.cache;
 #define F(name) exposure.name = (PFN_##name)device.get_device_proc_addr(device.device, #name); \
@@ -543,4 +554,9 @@ void xgpu_vulkan_exposure_cut(void)
 
 	for (k = 0; k < EXPOSURE_VIEWS; k++)
 		exposure.views[k].snap = 1;
+}
+
+void xgpu_vulkan_exposure_prepare(void)
+{
+	(void)exposure_make();
 }

@@ -17,7 +17,7 @@ ROOT = Path(__file__).resolve().parent.parent
 TABLE = ROOT / "port/assets/rt/materials.toml"
 OUTPUT = ROOT / "port/linux/vulkan/xgpu_vulkan_lt2_materials_table.inc"
 # (xgpu_vulkan_lt2_materials.c's fields and their ranges)
-FIELDS = {"roughness": (0.0, 1.0), "reflection_scale": (0.0, None), "highlight_scale": (0.0, None),
+FIELDS = {"pt_recess": (0.0, 1.0), "roughness": (0.0, 1.0), "reflection_scale": (0.0, None), "highlight_scale": (0.0, None),
           "emission_scale": (0.0, None), "glow_light": (0.0, None), "reflectance": (0.0, 1.0),
           "body": (0.0, 1.0), "bump_scale": (0.0, 1.0),
           "parallax": (0.0, 0.1), "relief_bump": (0.0, 2.0), "relief_ao": (0.0, 1.0)}
@@ -39,6 +39,11 @@ def problems(text: str) -> list:
             if key in ("pt_use_tag_power", "rubber_metal"):
                 if not isinstance(value, bool):
                     found.append(f"{path!r}: {key}: expected true or false")
+                continue
+            if key == "specular_tint":
+                if not (isinstance(value, list) and len(value) == 3 and
+                        all(not isinstance(c, bool) and isinstance(c, (int, float)) and 0.0 <= c <= 1.0 for c in value)):
+                    found.append(f"{path!r}: specular_tint: expected [r, g, b] in 0..1")
                 continue
             if key == "reason":
                 if not isinstance(value, str):

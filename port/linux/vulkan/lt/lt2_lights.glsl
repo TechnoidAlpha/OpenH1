@@ -45,6 +45,15 @@ struct Lt2Light
 // a long glow (a beam, a column: xgpu_vulkan_lt2_lights_grid.c's lt2_lamps): its power spread evenly along a segment,
 // its middle +- extent.z along axis, no gel. Its range (position.w) from the segment, as every distance of it is
 #define LT2_LIGHT_LINE 4
+// physical finite-area emitters (docs/asset-handoff-spec.md §5):
+// - RECTANGLE: forward (axis.xyz) = unit emission normal, m.left = long axis, m.up = short axis,
+//   extent.x = half_width, extent.z = strip_half_len (extent.y == 0, no gel),
+//   extent.w / colour.w = optional inner / outer cone cosines (-1 none).
+// - CAPSULE: m.left = long axis, axis.xyz = optional emission normal (0 omnidirectional),
+//   m.up = short axis, extent.x = tube radius, extent.z = strip_half_len (extent.y == 0),
+//   extent.w / colour.w = optional inner / outer cone cosines (-1 none).
+#define LT2_LIGHT_RECTANGLE 5
+#define LT2_LIGHT_CAPSULE 6
 
 // the rest of a light's row (texels 4 to 7)
 struct Lt2LightMore
@@ -62,10 +71,6 @@ struct Lt2LightMore
 };
 #define LT2_LIGHT_FLAG_FIRST_PERSON 1u
 #define LT2_LIGHT_FLAG_FLASHLIGHT 2u
-// the flashlight's light over its derived power (lt2_light_unshadowed)
-#ifndef LT2_FLASHLIGHT_GAIN
-#define LT2_FLASHLIGHT_GAIN 4.0
-#endif
 #define LT2_LIGHT_FLAG_NO_SPECULAR 4u
 #define LT2_LIGHT_FLAG_PROJECTILE 8u
 #define LT2_LIGHT_FLAG_MODELS_ONLY 16u
@@ -78,9 +83,6 @@ struct Lt2LightMore
 #ifndef LT2_LIGHT_FLAG_GLOWING
 #define LT2_LIGHT_FLAG_GLOWING 512u
 #endif
-#ifndef LT2_GLOWING_GAIN
-#define LT2_GLOWING_GAIN 4.5
-#endif
 // (xgpu_vulkan_lt2_lights_grid.h's LT2_LIGHT_INSTANCES: an object's glow named by its emitter, texel 5's w its
 // glowing instance's id plus one (0 none: its emitter one no ray meets), not its owner: its holder, a held weapon's
 // owner, is lit by it and shadows it, a vehicle's legs about its glowing ring shadow it. Its rays end at its middle)
@@ -91,13 +93,12 @@ struct Lt2LightMore
 // (bit 4096u is LT2_LIGHT_FLAG_STILL_COPY in lt2_pt.comp / lt2_pt_wf_common.glsl)
 // (sky directional light with a lens_flare tag in Halo's .sky: XGPU_LT_LIGHT_SUN_FLARE)
 #define LT2_LIGHT_FLAG_SUN_FLARE 8192u
-// a vehicle's headlight over its derived power (lt2_light_unshadowed) and over the game's term (lt/lt2_direct_classic.
-// glsl's lt2_light_classic): the game's lamp, classic's, is a fortieth of b30's sun on the ground ahead, as real
-// headlights are by day, and its beam and the spot it lights did not read at all where the eye is adapted to the sun;
-// this many times it they read by day, and more in shade and at night, where the eye opens up
-#ifndef LT2_HEADLIGHT_GAIN
-#define LT2_HEADLIGHT_GAIN 16.0
-#endif
+// (xgpu_vulkan_lt2_lights_grid.h's LT2_LIGHT_AREA_MRP: optional Karis MRP GGX comparison mode, HALO_PT_AREA_MRP=1)
+#define LT2_LIGHT_FLAG_AREA_MRP 16384u
+// (xgpu_vulkan_lt2_lights_grid.h's LT2_LIGHT_NO_VOLUME: surface-only micro-emitter excluded from
+// volumetric air grid & beams, the list's XGPU_LT_LIGHT_NO_VOLUME)
+#define LT2_LIGHT_FLAG_NO_VOLUME 32768u
+#include "lt2_light_gain.h"
 
 // (xgpu_vulkan_lt2_lights_grid.h's: the still lights' rows after the suns', as many as there are, the changing
 // lights' after them (their first row the lane's w over 2, its room grown with the still set), as many as there are;
@@ -116,7 +117,11 @@ struct Lt2LightMore
 #ifndef LT2_GELS_DECLARED
 #define LT2_GELS_DECLARED
 // (one a scene texture slot: xgpu_stream.h's XGPU_WORLD_RT_TEXTURES, each slot's cube, a stand-in where it has none)
-layout(set = 1, binding = 4) uniform samplerCube lt2_gel_cubes[512];
+#ifdef HIT_TEXTURES
+layout(set = 1, binding = 4) uniform samplerCube lt2_gel_cubes[HIT_TEXTURES];
+#else
+layout(set = 1, binding = 4) uniform samplerCube lt2_gel_cubes[1024];
+#endif
 #endif
 
 // what this file gives beyond the contract's stub (lane F tests them)
@@ -188,16 +193,22 @@ float lt2_sun_reach(Lt2Light sun)
 }
 
 // a direction toward a point of the sun's disk for xi in [0, 1)^2 (its angular diameter's cone, sampled evenly over
-// its solid angle as the old pass's sun_real: cos = 1 - r^2 (1 - cos(half)))
-vec3 lt2_sun_direction(int index, vec2 xi)
+// its solid angle as the old pass's sun_real: cos = 1 - r^2 (1 - cos(half))).
+// Uses s.colour.w (already precomputed cos(0.5 * diameter)) to avoid cos() SFU + duplicate 64B lt2_sun() fetch.
+vec3 lt2_sun_direction_from(int index, Lt2Light s, vec2 xi)
 {
-    Lt2Light s = lt2_sun(index);
     Lt2LightMore m = lt2_light_more(uint(index));
     vec2 disk = lt2_concentric(xi);
-    float half_cos = cos(0.5 * s.extent.x), r2 = dot(disk, disk), c = 1.0 - r2 * (1.0 - half_cos);
+    float half_cos = s.colour.w > 0.0 ? s.colour.w : cos(0.5 * s.extent.x);
+    float r2 = dot(disk, disk), c = 1.0 - r2 * (1.0 - half_cos);
     float sine = sqrt(max(1.0 - c * c, 0.0));
     vec2 around = r2 > 0.0 ? disk * inversesqrt(r2) : vec2(0.0);
     return normalize(s.axis.xyz * c + (m.left * around.x + m.up * around.y) * sine);
+}
+
+vec3 lt2_sun_direction(int index, vec2 xi)
+{
+    return lt2_sun_direction_from(index, lt2_sun(index), xi);
 }
 
 // ---------- the changing lights that reach a point
@@ -323,7 +334,9 @@ float lt2_range_window(float d, float range)
 {
     if (range <= 0.0)
         return 1.0;
-    float x = d / range, w = clamp(1.0 - x * x * x * x, 0.0, 1.0);
+    if (d >= range)
+        return 0.0;
+    float x = d / range, x2 = x * x, w = clamp(1.0 - x2 * x2, 0.0, 1.0);
     return w * w;
 }
 
@@ -366,6 +379,27 @@ vec3 lt2_light_nearest(Lt2Light l, vec3 p)
     return l.position.xyz + l.axis.xyz * clamp(dot(p - l.position.xyz, l.axis.xyz), -l.extent.z, l.extent.z);
 }
 
+// exact nearest point on any finite-area emitter (rectangle, capsule, line) using its full frame
+vec3 lt2_light_nearest(Lt2Light l, Lt2LightMore m, vec3 p)
+{
+    int shape = int(l.axis.w + 0.5);
+    if (shape == LT2_LIGHT_LINE)
+        return l.position.xyz + l.axis.xyz * clamp(dot(p - l.position.xyz, l.axis.xyz), -l.extent.z, l.extent.z);
+    if (shape == LT2_LIGHT_RECTANGLE)
+    {
+        vec3 d = p - l.position.xyz;
+        float sx = clamp(dot(d, m.left), -max(l.extent.z, 0.0), max(l.extent.z, 0.0));
+        float sy = clamp(dot(d, m.up), -max(l.extent.x, 0.0), max(l.extent.x, 0.0));
+        return l.position.xyz + m.left * sx + m.up * sy;
+    }
+    if (shape == LT2_LIGHT_CAPSULE)
+    {
+        float sx = clamp(dot(p - l.position.xyz, m.left), -max(l.extent.z, 0.0), max(l.extent.z, 0.0));
+        return l.position.xyz + m.left * sx;
+    }
+    return l.position.xyz;
+}
+
 // the distance squared from the emitter (a line's segment, any other's middle) to the box low..high: the two nearest
 // points by turns (each convex: a middle's exact at once, a segment's within a hair after three)
 float lt2_light_box_d2(Lt2Light l, vec3 low, vec3 high)
@@ -379,15 +413,26 @@ float lt2_light_box_d2(Lt2Light l, vec3 low, vec3 high)
     return dot(q - b, q - b);
 }
 
+// Numerically stable asinh(x) = sign(x) * ln(|x| + sqrt(x^2 + 1)): avoids catastrophic
+// FP32 cancellation and log(0) = -Inf -> NaN when x is large and negative.
+float lt2_asinh(float x)
+{
+    float ax = abs(x);
+    float r = log(ax + sqrt(ax * ax + 1.0));
+    return x < 0.0 ? -r : r;
+}
+
 // a line light's light at p as E / pi, unshadowed and before its window: its emission along it P / 2h (1 + k s / h), s
 // from its middle, k its ramp (extent.w, -1 to 1: a beam hottest at its foot and thinning as it rises; its power P
 // whatever k is), each piece a point, cos / d^2 integrated exactly over it, the cosine toward shaded, the part behind
 // the geometric normal's plane cut off (the segment's points relative to p, v + t u: v from p square to the axis, t
-// along it, s = t - along; n.(v + t u) > 0 the part in front). The axis's distance floored by the emitter's body
-// (extent.x) as a sphere's is. Its limit as h goes to 0 is a point's cos / d^2: the same light, made long
+// along it, s = t - along; n.(v + t u) > 0 the part in front). The axis's distance softened smoothly by the emitter's
+// body (extent.x). Its limit as h goes to 0 is a point's cos / d^2: the same light, made long
 float lt2_line_light(Lt2Light l, vec3 p, vec3 n, vec3 shaded)
 {
     vec3 u = l.axis.xyz, c = l.position.xyz - p;
+    if (dot(u, u) < 1.0e-12)
+        return 0.0;
     float h = max(l.extent.z, 1.0e-4), along = dot(c, u);
     vec3 v = c - along * u;
     float t0 = along - h, t1 = along + h, nv = dot(n, v), nu = dot(n, u);
@@ -403,13 +448,14 @@ float lt2_line_light(Lt2Light l, vec3 p, vec3 n, vec3 shaded)
         return 0.0;
     if (!(t1 > t0))
         return 0.0;
-    float d2 = max(dot(v, v), max(l.extent.x * l.extent.x, 1.0e-8)), d = sqrt(d2);
+    float r2_line = max(l.extent.x * l.extent.x, 1.0e-4);
+    float d2 = dot(v, v) + r2_line, d = sqrt(d2);
     float r0 = sqrt(d2 + t0 * t0), r1 = sqrt(d2 + t1 * t1), a = dot(shaded, v), b = dot(shaded, u);
     float k = clamp(l.extent.w, -1.0, 1.0);
     // (of (a + b t) / (d2 + t^2)^(3/2) from t0 to t1, by t^0, t^1, t^2: i0 = t / (d2 r), i1 = -1 / r,
     // i2 = asinh(t / d) - t / r)
     float i0 = t1 / (d2 * r1) - t0 / (d2 * r0), i1 = 1.0 / r0 - 1.0 / r1;
-    float i2 = asinh(t1 / d) - asinh(t0 / d) - t1 / r1 + t0 / r0;
+    float i2 = lt2_asinh(t1 / d) - lt2_asinh(t0 / d) - t1 / r1 + t0 / r0;
     float e = (1.0 - k * along / h) * (a * i0 + b * i1) + (k / h) * (a * i1 + b * i2);
     return max(e, 0.0) / (2.0 * h);
 }
@@ -421,10 +467,13 @@ float lt2_line_light(Lt2Light l, vec3 p, vec3 n, vec3 shaded)
 vec3 lt2_line_peak(Lt2Light l, vec3 p, vec3 n)
 {
     vec3 u = l.axis.xyz, c = l.position.xyz - p;
+    if (dot(u, u) < 1.0e-12)
+        return l.position.xyz;
     float h = max(l.extent.z, 1.0e-4), along = dot(c, u);
     vec3 v = c - along * u;
-    float d2 = max(dot(v, v), max(l.extent.x * l.extent.x, 1.0e-8)), a = dot(n, v), b = dot(n, u);
-    float t = 2.0 * b * d2 / max(3.0 * a + sqrt(9.0 * a * a + 8.0 * b * b * d2), 1.0e-8);
+    float d2 = dot(v, v) + max(l.extent.x * l.extent.x, 1.0e-4), a = dot(n, v), b = dot(n, u);
+    float denom = 3.0 * a + sqrt(max(9.0 * a * a + 8.0 * b * b * d2, 0.0));
+    float t = denom > 1.0e-8 ? (2.0 * b * d2 / denom) : (b > 0.0 ? along + h : along - h);
     float t0 = along - h, t1 = along + h;
     if (abs(b) > 1.0e-6)
     {
@@ -458,8 +507,8 @@ vec3 lt2_light_gel(Lt2Light l, Lt2LightMore m, vec3 p)
     }
     // (the flashlight's gel from where the game projects it, behind the eye, as the cookie is: its lamp is its emitter)
     vec3 v = p - ((m.flags & LT2_LIGHT_FLAG_FLASHLIGHT) != 0u ? m.gel_origin : l.position.xyz);
-    vec3 c = textureLod(lt2_gel_cubes[nonuniformEXT(int(l.extent.y) - 1)], vec3(dot(v, f), dot(v, m.left),
-        dot(v, m.up)), 0.0).rgb;
+    vec3 gel_dir = dot(v, v) > 1.0e-12 ? vec3(dot(v, f), dot(v, m.left), dot(v, m.up)) : vec3(1.0, 0.0, 0.0);
+    vec3 c = textureLod(lt2_gel_cubes[nonuniformEXT(int(l.extent.y) - 1)], gel_dir, 0.0).rgb;
     return pow(max(c, vec3(0.0)), vec3(2.2));
 }
 
@@ -472,17 +521,48 @@ vec3 lt2_light_centre(Lt2Light l, Lt2LightMore m, bool first_person)
         m.gel_origin : l.position.xyz;
 }
 
-// a point of the emitter's disk for xi in [0, 1)^2 (0.5, 0.5: its middle), about centre: a point light's disk faces p,
-// a spot's and a panel's face their axis (the old pass's)
+// a point on the emitter's finite area for xi in [0, 1)^2 (0.5, 0.5: its middle), about centre:
+// - RECTANGLE: uniform sample over [-half_len, +half_len] x [-half_width, +half_width] in (m.left, m.up)
+// - CAPSULE: uniform point along segment [-half_len, +half_len] along m.left + perpendicular tube radius offset facing p
+// - POINT / LINE: concentric disk facing p
+// - SPOT (disk) / PANEL: concentric disk of radius extent.x in (m.left, m.up)
 vec3 lt2_light_point(Lt2Light l, Lt2LightMore m, vec3 centre, vec3 p, vec2 xi)
 {
+    int shape = int(l.axis.w + 0.5);
+    if (shape == LT2_LIGHT_RECTANGLE)
+    {
+        float sx = (xi.x * 2.0 - 1.0) * max(l.extent.z, 0.0);
+        float sy = (xi.y * 2.0 - 1.0) * max(l.extent.x, 0.0);
+        return centre + m.left * sx + m.up * sy;
+    }
+    if (shape == LT2_LIGHT_CAPSULE)
+    {
+        float half_len = max(l.extent.z, 0.0);
+        float rad = max(l.extent.x, 0.0);
+        vec3 q_seg = centre + m.left * ((xi.x * 2.0 - 1.0) * half_len);
+        if (!(rad > 0.0))
+            return q_seg;
+        vec3 to_p = p - q_seg;
+        vec3 perp = to_p - m.left * dot(to_p, m.left);
+        float p2 = dot(perp, perp);
+        vec3 radial = p2 > 1.0e-12 ? (perp * inversesqrt(p2)) : m.up;
+        vec3 tangent = cross(m.left, radial);
+        float t2 = dot(tangent, tangent);
+        tangent = t2 > 1.0e-12 ? (tangent * inversesqrt(t2)) : m.up;
+        float u_rad = fract(xi.y * 1.61803399 + xi.x * 0.75487767);
+        float ang = (xi.y * 2.0 - 1.0) * 1.57079633;
+        float r_off = rad * sqrt(u_rad);
+        return q_seg + radial * (r_off * cos(ang)) + tangent * (r_off * sin(ang));
+    }
     vec2 disk = lt2_concentric(xi) * l.extent.x;
     // (a line's: its disk about its segment's point nearest p)
-    if (int(l.axis.w + 0.5) == LT2_LIGHT_LINE)
+    if (shape == LT2_LIGHT_LINE)
         centre += l.axis.xyz * clamp(dot(p - centre, l.axis.xyz), -l.extent.z, l.extent.z);
-    if (int(l.axis.w) == LT2_LIGHT_POINT || int(l.axis.w + 0.5) == LT2_LIGHT_LINE)
+    if (shape == LT2_LIGHT_POINT || shape == LT2_LIGHT_LINE)
     {
-        vec3 w = normalize(p - centre);
+        vec3 to_p = p - centre;
+        float len2 = dot(to_p, to_p);
+        vec3 w = len2 > 1.0e-12 ? to_p * inversesqrt(len2) : vec3(0.0, 0.0, 1.0);
         vec3 a = normalize(abs(w.z) < 0.9 ? cross(w, vec3(0.0, 0.0, 1.0)) : cross(w, vec3(1.0, 0.0, 0.0)));
         return centre + a * disk.x + cross(w, a) * disk.y;
     }
@@ -502,33 +582,79 @@ vec3 lt2_light_unshadowed(Lt2Light l, Lt2LightMore m, vec3 q, vec3 p, vec3 n, ve
         return lit > 0.0 ? l.colour.rgb * lit : vec3(0.0);
     }
     vec3 to = q - p;
-    float d2 = max(dot(to, to), 1.0e-8), d = sqrt(d2);
-    vec3 dir = to / d;
-    float window = lt2_range_window(d, l.position.w);
-    if (dot(n, dir) <= 0.0 || window <= 0.0)
+    float d2 = dot(to, to);
+    if (!(d2 > 1.0e-12))
         return vec3(0.0);
-    int shape = int(l.axis.w);
-    float r2 = l.extent.x * l.extent.x, e = dot(l.axis.xyz, -dir), profile;
+    float inv_d = inversesqrt(d2);
+    float d = d2 * inv_d;
+    vec3 dir = to * inv_d;
+    float window = lt2_range_window(d, l.position.w);
+    float fl = dot(n, dir);
+    if (fl <= 0.0 || window <= 0.0)
+        return vec3(0.0);
+    int shape = int(l.axis.w + 0.5);
+    float r = max(l.extent.x, 0.0), r2 = r * r, e = dot(l.axis.xyz, -dir), profile;
     if (shape == LT2_LIGHT_SPOT)
     {
         if (e <= 0.0)
             return vec3(0.0);
-        profile = lt2_cone_ramp(e, l.extent.w, l.colour.w) * e / max(d2, r2);
+        // Physical finite-aperture attenuation 1 / (d^2 + r_eff^2) (Lagarde/Frostbite):
+        // preserves 96-99% long-range beam throw while preventing point-blank HDR whiteouts.
+        float r_min = (m.flags & LT2_LIGHT_FLAG_HEADLIGHT) != 0u ? LT2_HEADLIGHT_MIN_RADIUS :
+            (m.flags & LT2_LIGHT_FLAG_FLASHLIGHT) != 0u ? LT2_FLASHLIGHT_MIN_RADIUS :
+            LT2_SPOT_MIN_RADIUS;
+        float r_eff = max(r, r_min);
+        profile = lt2_cone_ramp(e, l.extent.w, l.colour.w) * e / (d2 + r_eff * r_eff);
     }
     else if (shape == LT2_LIGHT_PANEL)
     {
         if (e <= 0.0)
             return vec3(0.0);
-        profile = e * r2 / (r2 + d2);
+        profile = e * r2 / max(r2 + d2, 1.0e-8);
+    }
+    else if (shape == LT2_LIGHT_RECTANGLE)
+    {
+        // Flux-normalized 1-sample Monte Carlo area estimator for total linear RGB power:
+        // uniform PDF 1/A cancels emitter area A = 4*half_len*half_width so resizing the
+        // rectangle preserves total integrated flux while shaping shadows & highlights.
+        // Tiny near-field singularity guard r_min = 0.015 (r_min^2 = 0.000225).
+        if (e <= 0.0)
+            return vec3(0.0);
+        float cone = l.colour.w > -0.99 ? lt2_cone_ramp(e, l.extent.w, l.colour.w) : 1.0;
+        profile = cone * e / (d2 + 0.000225);
+    }
+    else if (shape == LT2_LIGHT_CAPSULE)
+    {
+        // Flux-normalized 1-sample estimator along finite capsule segment + tube cross-section:
+        // uniform segment PDF 1/(2*half_len) cancels segment length so total flux is invariant.
+        float r2_cap = max(r2, 0.0004);
+        if (dot(l.axis.xyz, l.axis.xyz) > 0.5 && l.colour.w > -0.99)
+        {
+            if (e <= 0.0)
+                return vec3(0.0);
+            profile = lt2_cone_ramp(e, l.extent.w, l.colour.w) * e / (d2 + r2_cap);
+        }
+        else
+        {
+            profile = 1.0 / (d2 + r2_cap);
+        }
     }
     else
     {
-        // Cap softening radius on expanding explosion/fireball emitters so large fireballs
-        // don't crush near-field irradiance by 4-10x.
-        float r2_soft = (m.flags & LT2_LIGHT_FLAG_GLOWING) != 0u ? min(r2, 0.25) : r2;
-        profile = 1.0 / max(d2, r2_soft);
+        // Smooth finite-radius attenuation 1 / (d^2 + r2_eff): eliminates 1/d^2 singularities
+        // when projectiles/sparks sit centimeters from geometry, while capping expanding
+        // fireball radius so detonations stay punchy. Check PROJECTILE before GLOWING because
+        // Halo sets GLOWING on projectiles with visible_radius > 0.
+        float r2_eff = (m.flags & LT2_LIGHT_FLAG_PROJECTILE) != 0u ?
+            clamp(r2, LT2_PROJECTILE_MIN_RADIUS2, LT2_GLOWING_MAX_RADIUS2) :
+            (m.flags & LT2_LIGHT_FLAG_GLOWING) != 0u ?
+            clamp(r2, LT2_GLOWING_MIN_RADIUS2, LT2_GLOWING_MAX_RADIUS2) :
+            max(r2, LT2_POINT_MIN_RADIUS2);
+        profile = 1.0 / (d2 + r2_eff);
     }
-    float lit = profile * max(dot(shaded, dir), 0.0) * window;
+    // Tame grazing bump-map shadow terminator when shaded != geometric normal n (identity when shaded == n).
+    float cos_l = mix(fl, max(dot(shaded, dir), 0.0), smoothstep(0.02, 0.35, fl));
+    float lit = profile * cos_l * window;
     if (lit <= 0.0)
         return vec3(0.0);
     // (the flashlight LT2_FLASHLIGHT_GAIN times its derived power: the game's light reads dim beside a torch

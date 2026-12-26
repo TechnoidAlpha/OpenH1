@@ -29,7 +29,7 @@ layout(local_size_x = 64) in;
 
 // (xgpu.h, xgpu_spirv.h: the old light pass's)
 #define HIT_MATERIALS (4096u * 4u)
-#define HIT_TEXTURES 512u
+#define HIT_TEXTURES 1024u
 
 layout(set = 0, binding = 0, std430) buffer States
 {
@@ -130,6 +130,7 @@ void main()
     uint corners = table.words[record] + primitive * 3u, attributes = table.words[record + 1u];
     uint material_word = table.words[table.words[record + 2u] + (primitive >> 1)];
     uint at = HIT_MATERIALS + (((material_word >> ((primitive & 1u) << 4)) & 0xFFFFu) << 4);
+    float reference = uintBitsToFloat(table.words[at + 3u]);
     vec2 scale = vec2(uintBitsToFloat(table.words[at + 5u]), uintBitsToFloat(table.words[at + 6u]));
     uint slot = min(table.words[at + 4u], HIT_TEXTURES - 1u);
     vec2 uv[3];
@@ -140,38 +141,106 @@ void main()
             scale;
     }
     ivec2 size = textureSize(hit_textures[nonuniformEXT(slot)], 0);
+    vec2 fsize = vec2(size);
     uint micro_count = 1u << (2u * level);
     for (uint micro = gl_LocalInvocationID.x; micro < micro_count; micro += 64u)
     {
         vec2 c[3];
         index2bary(micro, level, c[0], c[1], c[2]);
-        // (its corners in the map's coordinates, as the pass interpolates a hit's: uv0 + (uv1 - uv0) b1 + (uv2 - uv0) b2)
-        vec2 st[3];
-        for (int k = 0; k < 3; k++)
-            st[k] = uv[0] + (uv[1] - uv[0]) * c[k].x + (uv[2] - uv[0]) * c[k].y;
-        vec2 low = min(st[0], min(st[1], st[2])), high = max(st[0], max(st[1], st[2]));
+        // (its corners in mip-0 bilinear texel space: uv * size - 0.5, matching textureGrad(..., 0, 0))
+        vec2 p0 = (uv[0] + (uv[1] - uv[0]) * c[0].x + (uv[2] - uv[0]) * c[0].y) * fsize - 0.5;
+        vec2 p1 = (uv[0] + (uv[1] - uv[0]) * c[1].x + (uv[2] - uv[0]) * c[1].y) * fsize - 0.5;
+        vec2 p2 = (uv[0] + (uv[1] - uv[0]) * c[2].x + (uv[2] - uv[0]) * c[2].y) * fsize - 0.5;
+        vec2 low = min(p0, min(p1, p2)), high = max(p0, max(p1, p2));
         bool passes = false, fails = false;
-        // Classify strictly at mip 0 (matching wf_blocks, lt2_direct, lt2_bake, lt2_reflect, lt2_vis cutout tests).
-        // Exact bilinear footprint with 2/256 texel rounding margin keeps thin pine needles, swamp ferns, and
-        // Covenant grates tightly classified as hardware OPAQUE/TRANSPARENT instead of over-padded UNKNOWN halos.
-        ivec2 from = ivec2(floor(low * vec2(size) - 0.508));
-        ivec2 to = ivec2(floor(high * vec2(size) - 0.492)) + 1;
+        // Classify strictly at mip 0 (matching wf_blocks, lt2_direct, lt2_bake, lt2_reflect, lt2_vis,
+        // and lt2_pt_ser_anyhit cutout tests). Exact bilinear footprint with 2/256 texel rounding margin
+        // keeps thin palm fronds, pine needles, swamp ferns, and Covenant grates tightly classified as
+        // hardware OPAQUE/TRANSPARENT instead of over-padded 4x4-window UNKNOWN halos.
+        ivec2 from = ivec2(floor(low - 0.008));
+        ivec2 to = ivec2(floor(high + 0.008)) + 1;
         // (a box wider than the map: every texel)
         to = min(to, from + size - 1);
-        // (the windows from its first texel every 4, then from its last but 3; a map narrower than 4: the
-        // one window from its first, which is the whole map that way, as the box is)
-        for (int y = from.y; !(passes && fails); y += 4)
+        ivec2 span = to - from;
+        int box_texels = (span.x + 1) * (span.y + 1);
+        if (box_texels <= 64 || size.x < 4 || size.y < 4)
         {
-            int wy = size.y < 4 ? from.y : min(y, to.y - 3);
-            for (int x = from.x; !(passes && fails); x += 4)
+            // Exact per-texel mip-0 test (no 4x4 window bloat when span < 4) with conservative 2D SAT
+            // triangle-vs-bilinear-support culling for diagonal micro-triangles along foliage edges.
+            vec2 e0 = p1 - p0, e1 = p2 - p1, e2 = p0 - p2;
+            float area2 = e0.x * (p2.y - p0.y) - e0.y * (p2.x - p0.x);
+            bool use_sat = abs(area2) > 1.0e-10;
+            float sgn = area2 >= 0.0 ? 1.0 : -1.0;
+            vec2 n0 = vec2(-e0.y, e0.x) * sgn;
+            vec2 n1 = vec2(-e1.y, e1.x) * sgn;
+            vec2 n2 = vec2(-e2.y, e2.x) * sgn;
+            float tol0 = -1.0e-4 * (abs(n0.x) + abs(n0.y));
+            float tol1 = -1.0e-4 * (abs(n1.x) + abs(n1.y));
+            float tol2 = -1.0e-4 * (abs(n2.x) + abs(n2.y));
+            for (int y = from.y; y <= to.y && !(passes && fails); y++)
             {
-                int wx = size.x < 4 ? from.x : min(x, to.x - 3);
-                window_read(windows_first, size, wx, wy, passes, fails);
-                if (size.x < 4 || wx == to.x - 3)
+                int wy = ((y % size.y) + size.y) % size.y;
+                float smin_y = float(y) - 1.008;
+                float smax_y = float(y) + 1.008;
+                for (int x = from.x; x <= to.x && !(passes && fails); x++)
+                {
+                    if (use_sat)
+                    {
+                        float smin_x = float(x) - 1.008;
+                        float smax_x = float(x) + 1.008;
+                        vec2 b0 = vec2(n0.x >= 0.0 ? smax_x : smin_x, n0.y >= 0.0 ? smax_y : smin_y);
+                        if (dot(n0, b0 - p0) < tol0)
+                            continue;
+                        vec2 b1 = vec2(n1.x >= 0.0 ? smax_x : smin_x, n1.y >= 0.0 ? smax_y : smin_y);
+                        if (dot(n1, b1 - p1) < tol1)
+                            continue;
+                        vec2 b2 = vec2(n2.x >= 0.0 ? smax_x : smin_x, n2.y >= 0.0 ? smax_y : smin_y);
+                        if (dot(n2, b2 - p2) < tol2)
+                            continue;
+                    }
+                    int wx = ((x % size.x) + size.x) % size.x;
+                    float alpha = texelFetch(hit_textures[nonuniformEXT(slot)], ivec2(wx, wy), 0).a;
+                    if (alpha > reference)
+                        passes = true;
+                    else
+                        fails = true;
+                }
+            }
+        }
+        else if (span.x < 3 || span.y < 3)
+        {
+            // Narrow elongated sliver (> 64 texels, width or height <= 3): exact per-texel scan without
+            // backing a 4x4 window outside [from..to] (early-exits as soon as passes && fails).
+            for (int y = from.y; y <= to.y && !(passes && fails); y++)
+            {
+                int wy = ((y % size.y) + size.y) % size.y;
+                for (int x = from.x; x <= to.x && !(passes && fails); x++)
+                {
+                    int wx = ((x % size.x) + size.x) % size.x;
+                    float alpha = texelFetch(hit_textures[nonuniformEXT(slot)], ivec2(wx, wy), 0).a;
+                    if (alpha > reference)
+                        passes = true;
+                    else
+                        fails = true;
+                }
+            }
+        }
+        else
+        {
+            // Large box (width >= 4 and height >= 4): every 4x4 window lies strictly inside [from..to].
+            for (int y = from.y; !(passes && fails); y += 4)
+            {
+                int wy = min(y, to.y - 3);
+                for (int x = from.x; !(passes && fails); x += 4)
+                {
+                    int wx = min(x, to.x - 3);
+                    window_read(windows_first, size, wx, wy, passes, fails);
+                    if (wx == to.x - 3)
+                        break;
+                }
+                if (wy == to.y - 3)
                     break;
             }
-            if (size.y < 4 || wy == to.y - 3)
-                break;
         }
         uint state = passes && fails ? 3u : passes ? 1u : 0u;
         uint bit = micro * 2u;

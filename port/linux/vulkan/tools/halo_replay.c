@@ -151,10 +151,29 @@ static void vulkan_calls_watch(uint64_t *ticks, uint64_t *counts)
 /* the views' fields */
 static const char *const vulkan_light_view_names[4] = { "r", "g", "b", "a" };
 
+/* Material diagnostics decode directly from PT-native G-buffer (DI_SURF + PT_MAT +
+albedo + emission) or from the ordinary guides in reference/hybrid mode.
+Keep the existing light view numbers stable. */
+int xgpu_vulkan_lt2_pt_native_view_read(int which, float **values, uint32_t *width, uint32_t *height);
+
+static int vulkan_view_index(const char *name)
+{
+	static const char *const names[] = {
+		"lt2", "lt2_mask", "lt2_reflect", "lt2_material", "lt2_normal", "lt2_face",
+		"lt2_albedo", "lt2_specular", "lt2_emission"
+	};
+	int i;
+
+	for (i = 0; name && i < (int)(sizeof(names) / sizeof(names[0])); i++)
+		if (!strcmp(names[i], name))
+			return i;
+	return -1;
+}
+
 /* Request the diagnostic images, including still-light coverage for the PT mask. */
 static const char *vulkan_view_setting(const char *name)
 {
-	return name && (!strcmp(name, "lt2") || !strcmp(name, "lt2_reflect") || !strcmp(name, "lt2_mask")) ?
+	return vulkan_view_index(name) >= 3 ? "HALO_LT2_VIEWS=0" : vulkan_view_index(name) >= 0 ?
 		"HALO_LT2_VIEWS=1" : NULL;
 }
 
@@ -164,16 +183,31 @@ HALO_LT2_REFERENCE, the reference's in lt2's place) */
 static int vulkan_view_read(const char *name, struct host_render_replay_view *view)
 {
 	uint32_t width, height;
+	int which = vulkan_view_index(name);
 
 	memset(view, 0, sizeof(*view));
 	if (!vulkan_view_setting(name) ||
-		!xgpu_vulkan_lt2_view_read(!strcmp(name, "lt2_mask") ? 1 : !strcmp(name, "lt2_reflect") ? 2 : 0, &view->values,
-			&width, &height))
+		(!xgpu_vulkan_lt2_view_read(which, &view->values, &width, &height) &&
+		!(which >= 3 && xgpu_vulkan_lt2_pt_native_view_read(which, &view->values, &width, &height))))
 		return 0;
 	view->width = width;
 	view->height = height;
 	view->fields = 4;
 	view->names = vulkan_light_view_names;
+	return 1;
+}
+
+static void vulkan_shaders_reload_keep_scene(const char *folder)
+{
+	if (folder)
+		xgpu_vulkan_lt_kernels_reload(folder);
+	xgpu_vulkan_lt_settings_set();
+}
+
+static int vulkan_rt_mesh_swap(uint32_t id, const void *data, uint32_t size, int skinned)
+{
+	xgpu_vulkan_rt_mesh_release(id);
+	xgpu_vulkan_rt_mesh_indexed(id, data, size, skinned);
 	return 1;
 }
 
@@ -183,6 +217,7 @@ static const struct host_render_replay_platform vulkan_platform =
 	.initialize = vulkan_initialize,
 	.shutdown = xgpu_vulkan_shutdown,
 	.frame_statistics = vulkan_frame_statistics,
+	.gpu_time_drain = xgpu_vulkan_gpu_time_drain,
 	.read_target = xgpu_vulkan_stream_read,
 	.read_halves = xgpu_vulkan_stream_read_halves,
 	.lt2_baked = xgpu_vulkan_lt2_bake_settled,
@@ -201,6 +236,10 @@ static const struct host_render_replay_platform vulkan_platform =
 	/* (debug: the ray-traced lighting's kernels from HALO_LT_SHADER_DIR's
 	SPIR-V, read again on "reload") */
 	.shaders_reload = xgpu_vulkan_lt_shaders_reload,
+	.shaders_reload_keep_scene = vulkan_shaders_reload_keep_scene,
+	.rt_mesh_swap_begin = xgpu_vulkan_rt_mesh_swap_begin,
+	.rt_mesh_swap = vulkan_rt_mesh_swap,
+	.rt_mesh_swap_end = xgpu_vulkan_rt_mesh_swap_end,
 	/* (debug: lt2's views, rt_view) */
 	.view_read = vulkan_view_read,
 	.view_setting = vulkan_view_setting,

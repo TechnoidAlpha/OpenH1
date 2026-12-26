@@ -1483,6 +1483,124 @@ void xgpu_backend_world_rt_blasts(const void *blasts, unsigned int count)
 	record_body->pad[0] = record_body->pad[1] = 0;
 }
 
+void xgpu_backend_world_rt_vol_effects(const void *effects, unsigned int count)
+{
+	struct xgpu_stream_world_ao_mesh *record_body;
+	unsigned char *place;
+	uint32_t size;
+
+	if (!stream.open)
+		return;
+	if (count > XGPU_WORLD_RT_VOL_EFFECTS)
+		count = XGPU_WORLD_RT_VOL_EFFECTS;
+	if (count && !effects)
+		count = 0;
+	size = (uint32_t)(count * sizeof(struct xgpu_world_rt_vol_effect));
+	record_body = record_data(XGPU_STREAM_WORLD_AO_MESH, sizeof(*record_body), size ? carried_one(size) : 0, &place);
+	record_body->id = 0;
+	record_body->count = count;
+	record_body->size = size;
+	record_body->data = size ? carry_one(&place, effects, size) : 0;
+	record_body->kind = XGPU_WORLD_AO_MESH_VOL_EFFECTS;
+	record_body->pad[0] = record_body->pad[1] = 0;
+}
+
+void xgpu_backend_world_rt_sky_atmo(const void *atmo);
+
+void xgpu_backend_world_rt_sky_atmo(const void *atmo)
+{
+	struct xgpu_stream_world_ao_mesh *record_body;
+	unsigned char *place;
+	uint32_t size;
+
+	if (!stream.open)
+		return;
+	size = atmo ? (uint32_t)sizeof(struct xgpu_world_rt_sky_atmo) : 0u;
+	record_body = record_data(XGPU_STREAM_WORLD_AO_MESH, sizeof(*record_body), size ? carried_one(size) : 0, &place);
+	record_body->id = 0;
+	record_body->count = atmo ? 1u : 0u;
+	record_body->size = size;
+	record_body->data = size ? carry_one(&place, atmo, size) : 0;
+	record_body->kind = XGPU_WORLD_AO_MESH_SKY_ATMO;
+	record_body->pad[0] = record_body->pad[1] = 0;
+}
+
+void xgpu_backend_world_rt_blood_decals(const void *decals, unsigned int count)
+{
+	struct xgpu_stream_world_ao_mesh *record_body;
+	unsigned char *place;
+	uint32_t size;
+
+	if (!stream.open)
+		return;
+	if (count > XGPU_WORLD_RT_BLOOD_DECALS)
+		count = XGPU_WORLD_RT_BLOOD_DECALS;
+	if (count && !decals)
+		count = 0;
+	size = (uint32_t)(count * sizeof(struct xgpu_world_rt_blood_decal));
+	record_body = record_data(XGPU_STREAM_WORLD_AO_MESH, sizeof(*record_body), size ? carried_one(size) : 0, &place);
+	record_body->id = 0;
+	record_body->count = count;
+	record_body->size = size;
+	record_body->data = size ? carry_one(&place, decals, size) : 0;
+	record_body->kind = XGPU_WORLD_AO_MESH_BLOOD_DECALS;
+	record_body->pad[0] = record_body->pad[1] = 0;
+}
+
+void xgpu_backend_world_rt_sim_agents(const void *agents, unsigned int count)
+{
+	struct xgpu_stream_world_ao_mesh *record_body;
+	unsigned char *place;
+	uint32_t size;
+
+	if (!stream.open)
+		return;
+	if (count > XGPU_WORLD_RT_SIM_AGENTS)
+		count = XGPU_WORLD_RT_SIM_AGENTS;
+	if (count && !agents)
+		count = 0;
+	size = (uint32_t)(count * sizeof(struct xgpu_world_rt_sim_agent));
+	record_body = record_data(XGPU_STREAM_WORLD_AO_MESH, sizeof(*record_body), size ? carried_one(size) : 0, &place);
+	record_body->id = 0;
+	record_body->count = count;
+	record_body->size = size;
+	record_body->data = size ? carry_one(&place, agents, size) : 0;
+	record_body->kind = XGPU_WORLD_AO_MESH_SIM_AGENTS;
+	record_body->pad[0] = record_body->pad[1] = 0;
+}
+
+void xgpu_backend_world_rt_cluster_pvs(const void *data, unsigned long size)
+{
+	struct xgpu_stream_world_ao_mesh *record_body;
+	unsigned char *place;
+	uint32_t bytes, words;
+
+	if (!stream.open)
+		return;
+	if (!data || size == 0ul)
+	{
+		bytes = 0u;
+		words = 0u;
+	}
+	else
+	{
+		uint32_t min_bytes = XGPU_WORLD_RT_CLUSTER_PVS_HEADER_WORDS * 4u;
+		uint32_t max_bytes = XGPU_WORLD_RT_CLUSTER_PVS_MAX_WORDS * 4u;
+
+		if (size < min_bytes || size > max_bytes || (size & 3ul) != 0ul)
+			return;
+		bytes = (uint32_t)size;
+		words = bytes / 4u;
+	}
+	record_body = record_data(XGPU_STREAM_WORLD_AO_MESH, sizeof(*record_body), bytes ? carried_one(bytes) : 0, &place);
+	record_body->id = 0;
+	record_body->count = words;
+	record_body->size = bytes;
+	record_body->data = bytes ? carry_one(&place, data, bytes) : 0;
+	record_body->kind = XGPU_WORLD_AO_MESH_CLUSTER_PVS;
+	record_body->pad[0] = record_body->pad[1] = 0;
+}
+
 static void world_rt_mesh_kind(unsigned long id, const void *data, unsigned long size, uint32_t kind);
 
 void xgpu_backend_world_ao_mesh_indexed(unsigned long id, const void *data, unsigned long size)
@@ -1523,6 +1641,27 @@ void xgpu_backend_world_ao_mesh_indexed_owned(unsigned long id, void *data, unsi
 void xgpu_backend_world_rt_skinned_mesh(unsigned long id, const void *data, unsigned long size)
 {
 	world_rt_mesh_kind(id, data, size, XGPU_WORLD_AO_MESH_SKINNED);
+}
+
+void xgpu_backend_world_rt_skinned_parts(unsigned long id, const struct xgpu_world_rt_skinned_part *parts,
+	unsigned long count)
+{
+	struct xgpu_stream_world_ao_mesh *record_body;
+	unsigned char *place;
+	uint32_t size;
+
+	if (!stream.open || !id || id >= XGPU_STREAM_WORLD_AO_MESHES || !parts || !count)
+		return;
+	if (count > XGPU_WORLD_RT_SKINNED_PARTS_MAX)
+		count = XGPU_WORLD_RT_SKINNED_PARTS_MAX;
+	size = (uint32_t)(count * sizeof(*parts));
+	record_body = record_data(XGPU_STREAM_WORLD_AO_MESH, sizeof(*record_body), carried_one(size), &place);
+	record_body->id = (uint32_t)id;
+	record_body->count = (uint32_t)count;
+	record_body->size = size;
+	record_body->data = carry_one(&place, parts, size);
+	record_body->kind = XGPU_WORLD_AO_MESH_SKINNED_PARTS;
+	record_body->pad[0] = record_body->pad[1] = 0;
 }
 
 void xgpu_backend_world_rt_poses(const struct xgpu_world_rt_pose *poses, unsigned long count)
@@ -3090,7 +3229,8 @@ void xgpu_backend_visibility_rays(unsigned long slot, unsigned long test, const 
 	memcpy(record_body->down, down, sizeof(record_body->down));
 }
 
-void xgpu_backend_lt_effects(const struct xgpu_lt_effect *effects, unsigned long count, const float eye[3])
+void xgpu_backend_lt_effects_textured(const struct xgpu_lt_effect *effects, unsigned long count,
+	const float eye[3], uint32_t texture_header)
 {
 	struct xgpu_stream_lt_effects *record_body;
 	unsigned char *place;
@@ -3101,8 +3241,9 @@ void xgpu_backend_lt_effects(const struct xgpu_lt_effect *effects, unsigned long
 	/* (a record of at most XGPU_STREAM_LT_EFFECTS_MOST at a time) */
 	if (count > XGPU_STREAM_LT_EFFECTS_MOST)
 	{
-		xgpu_backend_lt_effects(effects, XGPU_STREAM_LT_EFFECTS_MOST, eye);
-		xgpu_backend_lt_effects(effects + XGPU_STREAM_LT_EFFECTS_MOST, count - XGPU_STREAM_LT_EFFECTS_MOST, eye);
+		xgpu_backend_lt_effects_textured(effects, XGPU_STREAM_LT_EFFECTS_MOST, eye, texture_header);
+		xgpu_backend_lt_effects_textured(effects + XGPU_STREAM_LT_EFFECTS_MOST, count - XGPU_STREAM_LT_EFFECTS_MOST,
+			eye, texture_header);
 		return;
 	}
 	size = (uint32_t)(count * sizeof(effects[0]));
@@ -3111,7 +3252,12 @@ void xgpu_backend_lt_effects(const struct xgpu_lt_effect *effects, unsigned long
 	record_body->size = size;
 	record_body->data = carry_one(&place, effects, size);
 	memcpy(record_body->eye, eye, sizeof(record_body->eye));
-	record_body->pad = 0;
+	record_body->pad = texture_header;
+}
+
+void xgpu_backend_lt_effects(const struct xgpu_lt_effect *effects, unsigned long count, const float eye[3])
+{
+	xgpu_backend_lt_effects_textured(effects, count, eye, 0u);
 }
 
 void xgpu_backend_lt_material_names(const struct xgpu_lt_material_name *names, unsigned long count)

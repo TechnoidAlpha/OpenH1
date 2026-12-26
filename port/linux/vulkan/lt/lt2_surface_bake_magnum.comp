@@ -1,0 +1,40 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "magnum_bake.glsl"
+layout(local_size_x=8,local_size_y=8) in;
+layout(set=0,binding=0,rgba16f) uniform writeonly image2D out_normal;
+layout(set=0,binding=1,rgba8) uniform writeonly image2D out_orm;
+layout(set=0,binding=2) uniform sampler2D src_base;
+layout(set=0,binding=3) uniform sampler2D src_multi;
+layout(push_constant) uniform Push { uvec4 params; } pc;
+vec4 mg7_src(vec2 uv,vec2 inv_sz){
+    return textureLod(src_base,clamp(uv,.5*inv_sz,1.-.5*inv_sz),0.);
+}
+void main(){
+    ivec2 xy=ivec2(gl_GlobalInvocationID.xy),dim=ivec2(pc.params.xy);
+    if(any(greaterThanEqual(xy,dim))) return;
+    uint p=pc.params.z;
+    uint cell=mg7_layout(p).x;
+    ivec2 dst=xy+ivec2(cell&1u,cell>>1u)*dim;
+    if(pc.params.w==0u){
+        imageStore(out_normal,dst,vec4(128./255.,128./255.,1.,0.));
+        imageStore(out_orm,dst,vec4(1.,.65,0.,0.));
+        return;
+    }
+    vec2 uv=(vec2(xy)+.5)/vec2(dim);
+    if(p>=4u){
+        vec4 n,o,b=vec4(0,0,0,1);
+        mg7_bake(p,uv,b,vec3(0),b,b,b,b,n,o);
+        imageStore(out_normal,dst,n);
+        imageStore(out_orm,dst,o);
+        return;
+    }
+    vec2 inv_b=1./vec2(max(textureSize(src_base,0),ivec2(1)));
+    vec2 inv_m=1./vec2(max(textureSize(src_multi,0),ivec2(1)));
+    vec4 n,o;
+    mg7_bake(p,uv,mg7_src(uv,inv_b),(p==1u || p==2u)?vec3(0.):textureLod(src_multi,clamp(uv,.5*inv_m,1.-.5*inv_m),0.).rgb,
+             mg7_src(uv-vec2(inv_b.x,0.),inv_b),mg7_src(uv+vec2(inv_b.x,0.),inv_b),
+             mg7_src(uv-vec2(0.,inv_b.y),inv_b),mg7_src(uv+vec2(0.,inv_b.y),inv_b),n,o);
+    imageStore(out_normal,dst,n);
+    imageStore(out_orm,dst,o);
+}

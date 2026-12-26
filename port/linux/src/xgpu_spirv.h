@@ -84,7 +84,7 @@ from XGPU_SPIRV_RT_HIT_MATERIALS, sixteen each; the textures' slots; the
 level an alpha map is sampled at) */
 #define XGPU_SPIRV_RT_HIT_MESHES 4096u
 #define XGPU_SPIRV_RT_HIT_MATERIALS (4096u * 4u)
-#define XGPU_SPIRV_RT_HIT_TEXTURES 512u
+#define XGPU_SPIRV_RT_HIT_TEXTURES 1024u
 /* (a material's flags' transparent bit, its third word's: xgpu_stream.h's
 XGPU_WORLD_RT_MATERIAL_TRANSPARENT, a candidate never taken) */
 #define XGPU_SPIRV_RT_HIT_TRANSPARENT 4u
@@ -343,6 +343,21 @@ struct xgpu_spirv_options
 	added to the light the compose multiplies the albedo by; a 1 where a
 	decal drew) */
 	int decal_gbuffer;
+	/* Layer 3 Phase 1 (pure linear HDR 3D transparents, XGPU_SPIRV_LINEAR_*):
+	0 = off (classic/sRGB target), else linearize the NV2A combiner output
+	before blending into a linear HDR RGBA16F render target (or encode back
+	when copying a linear HDR target into an 8-bit scratch target). */
+	unsigned char linear_target;
+};
+
+enum
+{
+	XGPU_SPIRV_LINEAR_NONE,
+	XGPU_SPIRV_LINEAR_RGB,
+	XGPU_SPIRV_LINEAR_PREMULT,
+	XGPU_SPIRV_LINEAR_DOUBLE_MUL,
+	XGPU_SPIRV_LINEAR_SCREEN,
+	XGPU_SPIRV_LINEAR_ENCODE
 };
 
 /* a decal's blend on the material pass's targets (xgpu_spirv_options'

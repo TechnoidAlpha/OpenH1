@@ -53,6 +53,7 @@ VULKAN_HEADERS = {
     "vk_video/vulkan_video_codec_vp9std_decode.h": "1ceb1a8d0e3370e508cf688a6e57dc314cd82186b60f3cef420ea4b1b483865d",
 }
 VULKAN_DIR = Path("port/linux/vulkan")
+VULKAN_PT_DIR = VULKAN_DIR / "pt"
 # the renderer's parts the hosts build from port/linux/src (the SPIR-V
 # emitter, and the Xbox's texture decoding, VULKAN_DECODE_SOURCES), beside a
 # stand-in for the guest's platform.h (port/linux/vulkan/
@@ -212,8 +213,8 @@ def dlss_module_windows(n: Writer, build: Path, host_cflags: str, cross_prefix: 
 
 # AMD FSR 4 on Linux (port/linux/vulkan/xgpu_vulkan_fsr4.c): ffx-vk-linux (port/third_party/ffx-vk-linux), a loader
 # of AMD's signed Windows DLLs with no Wine, built beside the game as libffx_vk_linux.so where the computer has what it
-# links (OpenSSL's libcrypto, libdrm and libdrm_amdgpu, SPIRV-Tools: pkg-config's); else not, and the game's FSR is
-# FSR 3.1 alone. Its two files from Khronos the Vulkan headers do not have, fetched at the headers' tag: the registry
+# links (OpenSSL's libcrypto, libdrm and libdrm_amdgpu, SPIRV-Tools: pkg-config's); else not, and FSR 4 is
+# unavailable. Its two files from Khronos the Vulkan headers do not have, fetched at the headers' tag: the registry
 # its thunks are made from, and SPIR-V's C++ header
 FFX_BRIDGE_DIR = Path("port/third_party/ffx-vk-linux/ffx-vk-linux")
 FFX_BRIDGE_SOURCES = ["pe.cpp", "teb.cpp", "win32.cpp", "win32_runtime.cpp", "win32_security.cpp", "adapter.cpp",
@@ -537,20 +538,33 @@ def host_vulkan_renderer(n: Writer, prefix: str, label: str, build: Path, host_c
     n.build(outputs=shared_dir / "xdk_enums.h", rule=f"{prefix}_vulkan_xdk_enums",
             inputs=[xdk / "xdk_pdb.h", xdk / "xdk_d3d8.h"])
     shared_copies += [shared_dir / "platform.h", shared_dir / "xdk_enums.h", lt_shaders(n, prefix, label, shared_dir)]
-    vulkan_cflags = f"-I{shared_dir} -I{VULKAN_DIR} -I{vulkan_headers} {host_cflags}"
+    vulkan_cflags = f"-I{shared_dir} -I{VULKAN_DIR} -I{VULKAN_PT_DIR} -I{vulkan_headers} {host_cflags}"
     if astc_cxx:
         vulkan_cflags += f" -DHALO_ASTC=1 -I{ASTC_DIR}"
     vulkan_sources = [shared_dir / name for name in shared_names if name.endswith(".c")]
     vr_sources = {"host_vulkan_vr.c", "xgpu_vulkan_vr_shaders.c"}
     vulkan_sources += sorted(source for source in VULKAN_DIR.glob("*.c")
                              if not source.name.startswith("guest_") and (vr or source.name not in vr_sources))
+    if VULKAN_PT_DIR.is_dir():
+        vulkan_sources += sorted(VULKAN_PT_DIR.glob("*.c"))
     if vr:
         vulkan_sources += VR_STREAM_SOURCES
     for source in vulkan_sources:
-        obj = host_obj_dir / "vulkan" / (source.name + ".o")
+        if source.parent == VULKAN_PT_DIR:
+            obj = host_obj_dir / "vulkan" / "pt" / (source.name + ".o")
+        else:
+            obj = host_obj_dir / "vulkan" / (source.name + ".o")
         # (AMD's FidelityFX API headers, xgpu_vulkan_fsr4.c's, mark structs with C23's [[deprecated]]: a clang
-        # before 18 takes [[...]] attributes in C only in C2x mode, so that file is compiled as gnu2x)
-        cflags = vulkan_cflags + (" -std=gnu2x" if source.name == "xgpu_vulkan_fsr4.c" else "")
+        # before 18 takes [[...]] attributes in C only in C2x mode, so that file is compiled as gnu2x;
+        # rt_mesh_refine.c and pt_camera.c use C11 with deterministic FP contraction disabled for cross-machine parity)
+        if source.name == "xgpu_vulkan_fsr4.c":
+            cflags = vulkan_cflags + " -std=gnu2x"
+        elif source.name in ("rt_mesh_refine.c", "rt_mesh_cache.c", "rt_mesh_report.c",
+                             "rt_recipe_pistol_r42.c", "rt_recipe_sniper_r9.c", "pt_camera.c",
+                             "pt_transient_pool.c"):
+            cflags = vulkan_cflags + " -std=gnu11 -ffp-contract=off"
+        else:
+            cflags = vulkan_cflags
         n.build(outputs=obj, rule=host_cc, inputs=source, order_only=shared_copies,
                 variables={"cflags": cflags})
         host_objects.append(obj)

@@ -67,7 +67,7 @@ float weather_hg(float cos_theta, float g)
 float weather_depth_at(ivec2 in_px)
 {
     uvec4 w = lt2_fetch_uint(LT2_IMAGE_FULL_INPUTS, in_px);
-    if ((w.y & LT2_INPUT_PRESENT) == 0u)
+    if (w.z == 0u)
         return 1.0e6;
     if (lt2_first_person(w.w))
         return 0.28;
@@ -462,6 +462,8 @@ void main()
         }
     }
 
+    bool linear_target = (own.params.w & 1u) != 0u;
+    uint weather_src = (own.params.w & 2u) != 0u ? (LT2_IMAGE_OWN_EFFECTS + 7u) : LT2_WEATHER_TARGET;
     if (tile_needs_visor)
     {
         uint tid = gl_LocalInvocationIndex;
@@ -472,8 +474,8 @@ void main()
             int lx = int(idx % 14u);
             int ly = int(idx / 14u);
             ivec2 sp = clamp(group_origin + ivec2(lx - 3, ly - 3), cmin, cmax);
-            vec3 enc = texelFetch(lt2_float[LT2_WEATHER_TARGET], sp, 0).rgb;
-            vec3 lin = pow(max(enc, vec3(0.0)), vec3(2.2));
+            vec3 enc = texelFetch(lt2_float[nonuniformEXT(weather_src)], sp, 0).rgb;
+            vec3 lin = linear_target ? max(enc, vec3(0.0)) : pow(max(enc, vec3(0.0)), vec3(2.2));
             if (any(isnan(lin)) || any(isinf(lin)))
                 lin = vec3(0.0);
             s_tile[ly][lx] = lin;
@@ -490,7 +492,7 @@ void main()
         return;
 
     vec2 tile_center = vec2(lid) + 3.0;
-    vec4 orig_px = texelFetch(lt2_float[LT2_WEATHER_TARGET], pixel, 0);
+    vec4 orig_px = texelFetch(lt2_float[nonuniformEXT(weather_src)], pixel, 0);
     vec3 bg_lin;
     if (tile_needs_visor)
     {
@@ -498,7 +500,7 @@ void main()
     }
     else
     {
-        bg_lin = pow(max(orig_px.rgb, vec3(0.0)), vec3(2.2));
+        bg_lin = linear_target ? max(orig_px.rgb, vec3(0.0)) : pow(max(orig_px.rgb, vec3(0.0)), vec3(2.2));
         if (any(isnan(bg_lin)) || any(isinf(bg_lin)))
             bg_lin = vec3(0.0);
     }
@@ -522,7 +524,7 @@ void main()
     vec2 in_size = vec2(max(own.inputs_rect.zw - own.inputs_rect.xy, ivec2(1)));
     ivec2 in_px = clamp(ivec2(vec2(in_min) + uv * in_size), in_min, in_max);
     uvec4 words = lt2_fetch_uint(LT2_IMAGE_FULL_INPUTS, in_px);
-    bool has_surface = (words.y & LT2_INPUT_PRESENT) != 0u;
+    bool has_surface = words.z != 0u;
     bool is_fp = has_surface && lt2_first_person(words.w);
     float t_surf = has_surface ? (is_fp ? 0.28 : uintBitsToFloat(words.z)) : 1.0e6;
     if (isnan(t_surf) || t_surf < 0.0)
@@ -623,32 +625,83 @@ void main()
     }
     else if (kind == 2)
     {
-        // Pinpoint 1px HDR snow-crystal micro-sparkle on bright exposed snow.
-        if (has_surface && !is_fp && t_surf < 24.0 && n_geom.z > 0.55)
+        // Pinpoint ~1px HDR snow-crystal micro-sparkle on bright exposed dielectric snow.
+        if (has_surface && !is_fp && words.w == 0u && t_surf < 18.0 && n_geom.z > 0.60 && surf_inten > 0.05)
         {
             float surf_vis = lt2_weather_sky_exposure(p_surf);
-            float bg_lum = weather_luma(bg_lin);
-            if (surf_vis > 0.50 && bg_lum > 0.32)
+            if (surf_vis > 0.55)
             {
-                vec3 cell = floor(p_surf * 28.0);
-                vec3 h = weather_hash33(cell);
-                if (h.z > 0.86)
+                // Gate strictly to bright cool-white matte dielectric snow — never metallic
+                // Forerunner roofs, concrete decks, or colored floor panels.
+                bool is_snow_mat = false;
+                if (textureSize(lt2_float[LT2_IMAGE_FULL_DIFFUSE_ALBEDO], 0).x > 1)
                 {
-                    vec3 jitter = (h * 2.0 - 1.0) * 0.55;
-                    vec3 m_n = normalize(n_geom + jitter);
-                    vec3 l_dir = normalize(vec3(0.25, 0.15, 0.95));
-                    vec3 l_col = vec3(1.0, 0.98, 0.96);
-                    if (lt2_sun_count() > 0)
+                    vec4 alb = lt2_fetch(LT2_IMAGE_FULL_DIFFUSE_ALBEDO, in_px);
+                    float alb_min = min(alb.r, min(alb.g, alb.b));
+                    float alb_max = max(alb.r, max(alb.g, alb.b));
+                    if (alb.a >= 0.5 && alb_min > 0.44 && (alb_max - alb_min) < 0.14 && alb.b >= alb.g - 0.025)
                     {
-                        Lt2Light sun = lt2_sun(0);
-                        l_dir = normalize(sun.axis.xyz);
-                        l_col = max(sun.colour.rgb, vec3(0.45));
+                        is_snow_mat = true;
+                        if ((words.y & 0x20u) != 0u && textureSize(lt2_uint[LT2_IMAGE_FULL_GUIDES], 0).x > 1)
+                        {
+                            float surf_rough = float((words.y >> 7u) & 0xFFu) * (1.0 / 255.0);
+                            uint f0_bits = lt2_fetch_uint(LT2_IMAGE_FULL_GUIDES, in_px).y;
+                            vec3 surf_f0 = vec3(
+                                float(f0_bits & 1023u),
+                                float((f0_bits >> 10u) & 1023u),
+                                float((f0_bits >> 20u) & 1023u)) * (1.0 / 1023.0);
+                            float f0_peak = max(surf_f0.r, max(surf_f0.g, surf_f0.b));
+                            if (surf_rough < 0.32 || f0_peak > 0.14)
+                                is_snow_mat = false;
+                        }
                     }
-                    vec3 half_v = normalize(l_dir - ray_dir);
-                    float glint = pow(max(dot(m_n, half_v), 0.0), 96.0);
-                    float dist_fade = smoothstep(24.0, 3.0, t_surf);
-                    if (glint > 0.02)
-                        precip_add += l_col * (glint * 2.2 * surf_vis * dist_fade);
+                }
+                else
+                {
+                    float bg_lum = weather_luma(bg_lin);
+                    float bg_min = min(bg_lin.r, min(bg_lin.g, bg_lin.b));
+                    float bg_max = max(bg_lin.r, max(bg_lin.g, bg_lin.b));
+                    float bg_sat = (bg_max - bg_min) / max(bg_max, 1.0e-4);
+                    is_snow_mat = (bg_lum > 0.42 && bg_sat < 0.22 && bg_lin.b >= bg_lin.g * 0.94);
+                }
+
+                if (is_snow_mat)
+                {
+                    // Sub-cell circular Gaussian kernel bounded to ~1 display pixel (never a
+                    // constant-fill world-axis cube that blows up into tilted white squares).
+                    vec3 p_cell = p_surf * 32.0;
+                    vec3 cell = floor(p_cell);
+                    vec3 h = weather_hash33(cell);
+                    if (h.z > 0.86)
+                    {
+                        vec3 f = p_cell - cell;
+                        vec3 c = vec3(0.20) + 0.60 * h;
+                        float snow_px_wu = (2.0 * length(pass.camera[2].xyz)) /
+                            max(vp_size.x * max(length(pass.camera[1].xyz), 1.0e-4), 1.0);
+                        float r_c = clamp(snow_px_wu * t_surf * 32.0 * 0.95, 0.055, 0.16);
+                        vec3 dp = f - c;
+                        dp -= n_geom * dot(dp, n_geom);
+                        float d2 = dot(dp, dp);
+                        if (d2 < 5.0 * r_c * r_c)
+                        {
+                            vec3 jitter = (h * 2.0 - 1.0) * 0.55;
+                            vec3 m_n = normalize(n_geom + jitter);
+                            vec3 l_dir = normalize(vec3(0.25, 0.15, 0.95));
+                            vec3 l_col = vec3(1.0, 0.98, 0.96);
+                            if (lt2_sun_count() > 0)
+                            {
+                                Lt2Light sun = lt2_sun(0);
+                                l_dir = normalize(sun.axis.xyz);
+                                l_col = max(sun.colour.rgb, vec3(0.45));
+                            }
+                            vec3 half_v = normalize(l_dir - ray_dir);
+                            float glint = pow(max(dot(m_n, half_v), 0.0), 96.0);
+                            float crystal = exp(-d2 / (r_c * r_c));
+                            float dist_fade = smoothstep(18.0, 2.5, t_surf);
+                            if (glint * crystal > 0.02)
+                                precip_add += l_col * (glint * crystal * 1.10 * surf_vis * dist_fade);
+                        }
+                    }
                 }
             }
         }
@@ -695,8 +748,10 @@ void main()
 
     bool has_visor = (visor_bead_mask > 0.004 || visor_trail_mask > 0.004 || visor_frost > 0.004);
 
-    // Skip global store when this pixel received zero precipitation/visor contribution.
-    if (!has_visor && precip_alpha < 1.0e-4 &&
+    // Skip global store when in-place and this pixel received zero precipitation/visor contribution.
+    // When reading from DLSS-RR's denoised image (bit 1), we must always write LT2_WEATHER_TARGET
+    // so downstream passes never observe stale previous-frame pixels.
+    if ((own.params.w & 2u) == 0u && !has_visor && precip_alpha < 1.0e-4 &&
         !any(greaterThan(precip_add, vec3(1.0e-5))))
         return;
 
@@ -767,6 +822,6 @@ void main()
     if (any(isnan(out_lin)) || any(isinf(out_lin)))
         out_lin = bg_lin;
 
-    vec3 out_enc = pow(max(out_lin, vec3(0.0)), vec3(1.0 / 2.2));
-    imageStore(lt2_float_out[LT2_WEATHER_TARGET], pixel, vec4(out_enc, orig_px.a));
+    vec3 out_enc = linear_target ? max(out_lin, vec3(0.0)) : pow(max(out_lin, vec3(0.0)), vec3(1.0 / 2.2));
+    imageStore(lt2_float_out[LT2_WEATHER_TARGET], pixel, vec4(min(out_enc, vec3(65504.0)), orig_px.a));
 }

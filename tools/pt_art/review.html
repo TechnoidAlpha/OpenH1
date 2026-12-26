@@ -1,0 +1,75 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>GOAT H1 • Material review</title>
+<style>
+:root{color-scheme:dark;font:16px system-ui;background:#0c1219;color:#d5e1f1}
+body{max-width:1300px;margin:auto;padding:1em}
+header,footer{display:flex;gap:1em;flex-wrap:wrap;align-items:center;margin:.75em 0}
+select,button{background:#192531;padding:.55em;color:inherit;border:1px solid #455565;border-radius:5px;font:inherit}
+a,output{color:#86e6c7}b{letter-spacing:.08em}#stage{position:relative;cursor:crosshair;line-height:0}
+#stage img{width:100%;user-select:none}#left,#line{position:absolute;top:0;left:0;height:100%}
+#line{border-right:1px solid white;pointer-events:none}
+input{width:100%;margin:1em 0;accent-color:#86e6c7}#notes{line-height:1.55;min-height:5em}
+small{color:#9db1c6}
+</style>
+<header><b>GOAT H1</b><select id="pose" aria-label="Camera"></select>
+<select id="source" aria-label="Left image"><option value="before">Existing PT</option><option value="classic">Classic</option></select>
+<span>vs</span>
+<select id="target" aria-label="Right image"><option value="after">Authored PT</option><option value="overlay">Shader overlay</option>
+<option value="albedo">Base albedo</option><option value="normal">Shading normal</option><option value="face">Face normal</option>
+<option value="mask">Reflection mask R</option><option value="authored-roughness">Authored roughness before filtering</option>
+<option value="authored-f0">Authored F0 red</option><option value="lightness">Lightness change</option></select>
+<a id="sheet">Three-way view</a><a id="all">All angles</a></header>
+<div id="stage"><img id="right" alt="Right image"><img id="left" alt="Left image"><div id="line"></div></div>
+<input id="slider" type="range" aria-label="Image divider" min="0" max="100" value="50" step=".1">
+<small>Slide to compare. Click the scene for the underlying PT material. IDs follow opaque surfaces through glass and HUD overlays.</small>
+<div id="notes"><output id="shader"></output><div id="description"></div></div>
+<script>
+const {views,materials}=REVIEW_DATA
+const el=id=>document.getElementById(id)
+const pose=el('pose'), slider=el('slider'), stage=el('stage'), lookup=new Map()
+const canvas=document.createElement('canvas'), ctx=canvas.getContext('2d',{willReadFrequently:true})
+for (const key of Object.keys(views)) pose.add(new Option(key.replace('/','   ·   Camera '),key))
+function split(){
+  el('left').style.clipPath='inset(0 '+(100-slider.value)+'% 0 0)'
+  el('line').style.left=slider.value+'%'
+}
+function load(){
+  const dir=pose.value, view=views[dir]
+  el('left').src=dir+'/'+el('source').value+'.png'
+  el('right').src=dir+'/'+el('target').value+'.png'
+  el('sheet').href=dir+'/compare.jpg'
+  el('all').href=dir.split('/')[0]+'.jpg'
+  el('shader').textContent=el('description').textContent=''
+  lookup.clear()
+  const ids=new Image()
+  ids.onload=()=>{
+    if(pose.value!==dir)return
+    canvas.width=ids.width
+    canvas.height=ids.height
+    ctx.drawImage(ids,0,0)
+    for(const [code,name] of Object.entries(view.labels))lookup.set(code,name)
+  }
+  ids.src=view.image
+  location.hash=dir
+}
+stage.onclick=e=>{
+  if(!lookup.size)return
+  const box=stage.getBoundingClientRect()
+  const x=Math.floor((e.clientX-box.left)*canvas.width/box.width)
+  const y=Math.floor((e.clientY-box.top)*canvas.height/box.height)
+  const key=lookup.get([...ctx.getImageData(x,y,1,1).data].slice(0,3).join())
+  const m=materials[key]
+  el('shader').textContent=(key||'Unknown')+'   ·   '+x+', '+y
+  el('description').textContent=m?[m.family.replaceAll('_',' '),'F0 '+m.f0.toFixed(3),
+    'Roughness '+m.roughness.toFixed(3)+(m.roughness!==m.recess?' – '+m.recess.toFixed(3):''),
+    m.confidence+' confidence',m.why].join('   ·   '):'Existing renderer fallback'
+}
+if(Object.hasOwn(views,location.hash.slice(1)))pose.value=location.hash.slice(1)
+else if(Object.hasOwn(views,'chillout/5'))pose.value='chillout/5'
+for(const select of document.querySelectorAll('select'))select.onchange=load
+slider.oninput=split
+load()
+split()
+</script>

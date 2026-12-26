@@ -608,7 +608,7 @@ static char const *goat_state_reason(char const *term, unsigned long length, boo
 		{ "vrr_system", "Only while the system's variable refresh is on.",
 			"Not while the system's variable refresh is on." },
 		{ "weapon_held", "Only with a weapon held, during a game.", "Not with a weapon held." },
-		{ "temporal_upscale", "This graphics card or its driver cannot run AMD FSR.", "Not with AMD FSR." },
+		{ "temporal_upscale", "This graphics card or its driver cannot run AMD FSR 4.", "Not with AMD FSR 4." },
 		{ "temporal_dlss", "Only with NVIDIA DLSS.", "Not with NVIDIA DLSS." },
 		{ "temporal_metalfx", "Only with Apple's MetalFX.", "Not with Apple's MetalFX." },
 		{ "soft_effects", "Only with the Vulkan renderer.", "Not with the Vulkan renderer." },
@@ -1321,14 +1321,43 @@ setting's own */
 static void goat_choice_take(struct pc_menu_setting const *setting, short next)
 {
 	char stored[96];
+	boolean keep_explicit_aa = FALSE;
 
-	if (setting_text(setting->setting, stored, sizeof(stored), FALSE) &&
+	/* If the user explicitly switches Temporal AA back to its stored value
+	while Path Tracing is being turned on in the same Apply, keep it in
+	settings_pending so Pass 1 overrides Pass 0's auto-enabling of DLSS/FSR. */
+	if (!strcmp(setting->setting, "display.temporal_aa"))
+	{
+		char const *pending_pt = settings_pending_value("display.ray_traced_lighting");
+
+		if (pending_pt && !strcmp(pending_pt, "true"))
+			keep_explicit_aa = TRUE;
+	}
+
+	if (!keep_explicit_aa && setting_text(setting->setting, stored, sizeof(stored), FALSE) &&
 		settings_values_same(stored, setting->values[next]))
 	{
 		settings_pending_remove(setting->setting);
 	}
 	else
 		settings_pending_set(setting->setting, setting->values[next]);
+
+	/* Match visual_setup.c: turning Path Tracing ON in Settings > Graphics
+	auto-enables DLSS (NVIDIA) or FSR (AMD/Intel) when Temporal AA is off,
+	so the user immediately sees it update and avoids raw 1-SPP PT noise. */
+	if (!strcmp(setting->setting, "display.ray_traced_lighting") &&
+		!strcmp(setting->values[next], "true"))
+	{
+		char aa[64] = "";
+		char const *best_aa = pt_default_temporal_aa();
+
+		if (best_aa && (!settings_value("display.temporal_aa", aa, sizeof(aa)) || !aa[0] || !strcmp(aa, "off")))
+		{
+			settings_pending_set("display.temporal_aa", best_aa);
+			if (settings_pending_find("display.render_scale") == NONE)
+				settings_pending_set("display.render_scale", "0");
+		}
+	}
 }
 
 /* whether a choice row of count values wraps past either end to the

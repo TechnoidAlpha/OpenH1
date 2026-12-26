@@ -27,6 +27,8 @@ struct platform_input_state
 	unsigned char keys[SDL_SCANCODE_COUNT];
 	unsigned char mouse_buttons[PLATFORM_MOUSE_BUTTON_COUNT]; /* SDL_BUTTON_* */
 	float mouse_dx, mouse_dy;
+	float mouse_x, mouse_y;
+	BOOL mouse_pos_valid;
 	float mouse_wheel;
 	BOOL focused;
 	BOOL mouse_released;

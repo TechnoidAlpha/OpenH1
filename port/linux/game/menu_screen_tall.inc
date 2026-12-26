@@ -5416,10 +5416,9 @@ static void tall_panel_frame(struct screen_tall *tall, struct screen_open *open)
 				{
 					char label[MENU_SCREEN_MAXIMUM_TEXT];
 					char text[MENU_SCREEN_MAXIMUM_TEXT];
-					/* (the panel's last outlined (tall_build_panel): its key while
-					it has the focus) */
-					boolean plain = touch || button < panel->button_count - 1 ||
-						!(prompt->filled || tall->body->focused_child == panel->bars[button]);
+					/* (outlined buttons keep plain centered text without injecting a
+					keycap glyph on hover/focus, avoiding horizontal label jump) */
+					boolean plain = touch || !prompt->filled;
 
 					tall_text(tall, prompt->block->label, label, sizeof(label));
 					snprintf(text, sizeof(text), plain ? "%s%s" : "%s %s", plain ? "" : tall_key_picture(prompt->key), label);
@@ -5433,7 +5432,14 @@ static void tall_panel_frame(struct screen_tall *tall, struct screen_open *open)
 	{
 		struct widget_instance *focused = tall->body->focused_child;
 
-		if (tall->panel_shown != NONE && shown_panel > 0)
+		if (tall->panel_shown == NONE && shown_panel == 0 && tall->lanes > 1)
+		{
+			struct widget_instance *first = tall_panel_first(tall, 0);
+
+			if (first)
+				tall_focus(tall->body, first);
+		}
+		else if (tall->panel_shown != NONE && shown_panel > 0)
 		{
 			struct widget_instance *first = tall_panel_first(tall, shown_panel);
 
@@ -7012,19 +7018,28 @@ static boolean tall_do(struct screen_open *open, struct widget_instance *widget,
 			return target->action && screen_action_run(widget, event, target->action, deleted);
 		case _target_choice:
 		{
-			/* (A, or a click or a tap on its right half: its right; on its
-			left half, its left) */
+			/* (if the choice has a do action (e.g. MAP/MODE picker), clicking
+			the left/right arrow cycles it while clicking the center or pressing
+			A/Enter runs do; otherwise left half steps left, right half right) */
 			struct screen_line const *line = &tall->lines[target->index];
 			short x, y;
-			char const *action = line->block->right_action;
+			char const *action = line->block->action ? line->block->action : line->block->right_action;
 
 			if (line->widget->disabled)
 				return FALSE;
 			if (ui_widget_port_take_click(&x, &y))
 			{
 				struct screen_box const *box = tall_box_of(tall, line->widget);
+				short width = tall_width(tall, line->widget);
 
-				if (box && x < box->at_x + tall_width(tall, line->widget) / 2 + PANEL_CHOICE_VALUE_X / 2)
+				if (box && line->block->action)
+				{
+					if (x >= box->at_x + PANEL_CHOICE_VALUE_X - 4 && x < box->at_x + PANEL_CHOICE_VALUE_X + 18)
+						action = line->block->left_action;
+					else if (x > box->at_x + width - 22)
+						action = line->block->right_action;
+				}
+				else if (box && x < box->at_x + width / 2 + PANEL_CHOICE_VALUE_X / 2)
 					action = line->block->left_action;
 			}
 			result = screen_action_run(widget, event, action, deleted);

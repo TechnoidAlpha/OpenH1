@@ -55,7 +55,7 @@ from .build_common import (JOLT_CXX_FLAGS, JOLT_GUEST_DEFINES, JOLT_HOST_SOURCES
 from .guest_arch import X32
 from .guest_toolchain import LLVM_VERSION, GuestToolchain, guest_toolchain
 from .ninja_syntax import Writer
-from .vulkan_build import (VULKAN_DIR, dlss_module_windows, fetch_dlss_sdk, fetch_vulkan_headers,
+from .vulkan_build import (VULKAN_DIR, VULKAN_PT_DIR, dlss_module_windows, fetch_dlss_sdk, fetch_vulkan_headers,
                            fetch_fsr4_dlls, fsr4_stage,
                            host_vulkan_renderer)
 from .windows_cross_build import cross_toolchain_prefix
@@ -132,7 +132,8 @@ HOST_FLAGS = [
 
 
 def windows_configure_inputs() -> List[Path]:
-    return [Path(__file__), Path(__file__).with_name("windows_cross_build.py"), PORT_DIR, WINDOWS_DIR / "src"]
+    return [Path(__file__), Path(__file__).with_name("windows_cross_build.py"), PORT_DIR, WINDOWS_DIR / "src",
+            VULKAN_PT_DIR]
 
 
 def windows_requested(sln: Any) -> bool:
@@ -437,7 +438,9 @@ def _generate_host(n: Writer, sln: Any, guest: Dict[str, Path]) -> None:
         replay_objects.append(obj)
     replay_host = {"host_render_stream.c.o", "host_render_record.c.o", "host_screenshot.c.o", "host_posix_win.c.o"}
     replay_objects += [obj for obj in objects if obj.name in replay_host]
-    replay_objects += [obj for obj in objects if obj.parent.name == "vulkan" and obj.name != "host_vulkan.c.o"]
+    replay_objects += [obj for obj in objects
+                       if (obj.parent.name == "vulkan" or obj.parent.parent.name == "vulkan")
+                       and obj.name != "host_vulkan.c.o"]
     replay_ldflags = ["--target=x86_64-pc-windows-msvc", "-fuse-ld=lld", "-g", *lto, "-Wl,/DYNAMICBASE",
                       "-Wl,/HIGHENTROPYVA", "-Wl,/LARGEADDRESSAWARE", "-Wl,/SUBSYSTEM:CONSOLE"]
     replay = BUILD / "halo_replay.exe"

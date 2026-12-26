@@ -67,6 +67,7 @@ static struct
 	unsigned long changes;
 	/* the note as last read: its bitmaps, and whether it was read */
 	int noted;
+	int missing_logged;
 	long bitmap_count;
 	struct noted_bitmap *bitmaps;
 	/* the state as last looked at, and when */
@@ -255,12 +256,31 @@ static void note_load(void)
 	mcc_import.noted = 1;
 	note_path(path, sizeof(path));
 	text = file_text(path, MAXIMUM_NOTE);
-	if (!text || strncmp(text, NOTE_HEAD " ", strlen(NOTE_HEAD) + 1) ||
+	if (!text)
+	{
+		if (!mcc_import.running && !mcc_import.missing_logged && mcc_import_enabled())
+		{
+			struct posix_file_information information;
+			int has_folder = posix_stat(import_folder(), &information) == 0 &&
+				(information.flags & _posix_file_is_directory);
+
+			mcc_import.missing_logged = 1;
+			if (!has_folder)
+				platform_log("mcc import: display.mcc_import is enabled, but %s does not exist (0 MCC bitmaps loaded)",
+					import_folder());
+			else
+				platform_log("mcc import: display.mcc_import is enabled, but %s is missing (0 MCC bitmaps loaded)",
+					path);
+		}
+		return;
+	}
+	if (strncmp(text, NOTE_HEAD " ", strlen(NOTE_HEAD) + 1) ||
 		!(mcc_import.bitmaps = calloc(MAXIMUM_NOTED_BITMAPS, sizeof(*mcc_import.bitmaps))))
 	{
 		free(text);
 		return;
 	}
+	mcc_import.missing_logged = 0;
 	for (line = text; line && *line; line = next)
 	{
 		unsigned int crc;

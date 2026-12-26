@@ -1,19 +1,35 @@
 // LT2_VISBUF.FRAG
 //
-// #4 GPU-Driven Compact VisBuf fragment shader: performs per-material backface culling
-// (one-sided surfaces discarded on backfaces; two-sided kept) and bindless alpha testing,
-// then writes uvec2(built_instance_id + 1, prim_id) into the RG32_UINT visibility buffer.
+// Wave 3A: Cutout / two-sided / neg-det / FP VisBuf fragment shader (Streams 2 & 3).
+// Performs per-material backface culling (handling BSP CW winding and negative-determinant
+// mirrored transforms) and bindless animated-UV alpha testing, then writes
+// uvec2(v_instance, v_prim_id) where v_instance = (built_id + 1) | (is_fp ? 0x80000000u : 0u).
 
 #version 460
 #extension GL_EXT_nonuniform_qualifier : require
 
 #define HIT_MATERIALS (4096u * 4u)
-#define HIT_EVALS (4096u * 4u + 4096u * 16u)
-#define EVAL_CLASS_ENVIRONMENT 1u
-#define HIT_TEXTURES 512u
+#define HIT_TEXTURES 1024u
 #define VISBUF_MAT_ALPHA_TESTED 1u
 #define VISBUF_MAT_TWO_SIDED 2u
 #define VISBUF_MAT_TRANSPARENT 4u
+
+layout(set = 0, binding = 0, std140) uniform PrimaryUniforms
+{
+    vec4 camera[4];
+    ivec4 corners;
+    ivec4 rectangle;
+    uvec4 scene_at;
+    vec4 world_to_clip[4];
+    vec4 prev_world_to_clip[4];
+    vec4 frustum[6];
+    vec4 depth_motion;
+    uvec4 counts;
+    vec4 fp_camera[4];
+    vec4 fp_world_to_clip[4];
+    vec4 fp_prev_world_to_clip[4];
+    vec4 fp_depth_range;
+} primary_u;
 
 layout(set = 1, binding = 0, std430) readonly buffer HitTable
 {
@@ -32,15 +48,19 @@ layout(location = 0) out uvec2 out_vis;
 void main()
 {
     uint mat_id = v_mat_kind & 0xFFFFu;
-    uint kind = v_mat_kind >> 16u;
+    bool neg_det = (v_mat_kind & (1u << 24u)) != 0u;
+    bool is_bsp = (v_mat_kind & (1u << 25u)) != 0u;
+    if (mat_id >= 4096u)
+        discard;
     uint m_at = HIT_MATERIALS + (mat_id << 4u);
     uint m_flags = table.words[m_at + 2u];
 
     if ((m_flags & VISBUF_MAT_TRANSPARENT) != 0u)
         discard;
-    uint ev_class = table.words[HIT_EVALS + mat_id * 32u + 1u] & 15u;
-    bool is_bsp = (kind == 0u && ev_class == EVAL_CLASS_ENVIRONMENT);
+
     bool front_facing = is_bsp ? !gl_FrontFacing : gl_FrontFacing;
+    if (neg_det)
+        front_facing = !front_facing;
     if (!front_facing && (m_flags & VISBUF_MAT_TWO_SIDED) == 0u)
         discard;
 
@@ -49,9 +69,15 @@ void main()
         uint alpha_slot = min(table.words[m_at + 4u], HIT_TEXTURES - 1u);
         vec2 alpha_scale = vec2(uintBitsToFloat(table.words[m_at + 5u]), uintBitsToFloat(table.words[m_at + 6u]));
         float alpha_cutoff = uintBitsToFloat(table.words[m_at + 3u]);
-        if (texture(hit_textures[nonuniformEXT(alpha_slot)], v_uv * alpha_scale).a <= alpha_cutoff)
+        vec2 uv = v_uv;
+        if (primary_u.scene_at.z != 0u)
+        {
+            uint frame = primary_u.scene_at.z + mat_id * 8u;
+            uv += vec2(uintBitsToFloat(table.words[frame + 1u]), uintBitsToFloat(table.words[frame + 2u]));
+        }
+        if (texture(hit_textures[nonuniformEXT(alpha_slot)], uv * alpha_scale).a <= alpha_cutoff)
             discard;
     }
 
-    out_vis = uvec2(v_instance + 1u, v_prim_id);
+    out_vis = uvec2(v_instance, v_prim_id);
 }

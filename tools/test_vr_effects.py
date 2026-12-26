@@ -82,7 +82,7 @@ def test_stream_looks_the_thickness_up_again_once_destroyed(tmp_path):
     if not cc:
         pytest.skip("needs a C compiler")
     text = (ROOT / "port/linux/vulkan/xgpu_vulkan_stream.c").read_text()
-    function = text[text.index("static int effect_textures(struct xgpu_vulkan_texture textures[XGPU_VULKAN_TEXTURES])"):
+    function = text[text.index("static int effect_textures(struct xgpu_vulkan_texture textures[XGPU_VULKAN_TEXTURES], int writes_depth)"):
                     text.index("/* a draw of the current pipeline, made and drawn")]
     _build_and_run(cc, tmp_path, "effect_textures", r"""
 #include <assert.h>
@@ -122,10 +122,11 @@ static struct
 } stream;
 static struct stream_target depth_target = { 1, NULL, NULL };
 static struct xgpu_vulkan_image images[2], depth_image, depth_copy;
-static int copies, copy_fails;
+static int copies, copy_fails, readonly_depth;
 static struct xgpu_vulkan_image *cached = &images[0];
 static unsigned lookups;
 static uint32_t epoch;
+static int xgpu_vulkan_readonly_depth_active(void) { return readonly_depth; }
 static struct stream_target *target_get(uint32_t number) { return number ? &depth_target : NULL; }
 static void target_resolve(struct stream_target *target) { (void)target; }
 static struct xgpu_vulkan_image *target_depth_sampled(struct stream_target *target)
@@ -156,24 +157,30 @@ int main(void)
     /* the depth sampled is its copy, never the attachment drawn against
     (#1247): no pass of its own; where no copy can be made, the attachment
     in a pass that writes none of it */
-    assert(effect_textures(textures) == 0 && copies == 1);
+    assert(effect_textures(textures, 0) == 0 && copies == 1);
     assert(lookups == 1 && textures[XGPU_SPIRV_EFFECT_THICKNESS_BINDING].image == &images[0]);
     assert(textures[XGPU_SPIRV_EFFECT_DEPTH_BINDING].image == &depth_copy);
     copy_fails = 1;
-    assert(effect_textures(textures) == 1 && textures[XGPU_SPIRV_EFFECT_DEPTH_BINDING].image == &depth_image);
+    assert(effect_textures(textures, 0) == 1 && textures[XGPU_SPIRV_EFFECT_DEPTH_BINDING].image == &depth_image);
     copy_fails = 0;
+    /* readonly depth active: non-depth-writing draw reads attachment directly
+    without copying; depth-writing draw still copies */
+    readonly_depth = 1;
+    assert(effect_textures(textures, 0) == 1 && copies == 2 && textures[XGPU_SPIRV_EFFECT_DEPTH_BINDING].image == &depth_image);
+    assert(effect_textures(textures, 1) == 0 && copies == 3 && textures[XGPU_SPIRV_EFFECT_DEPTH_BINDING].image == &depth_copy);
+    readonly_depth = 0;
     /* the same stage, serial and epoch: kept */
-    effect_textures(textures);
+    effect_textures(textures, 0);
     assert(lookups == 1 && textures[XGPU_SPIRV_EFFECT_THICKNESS_BINDING].image == &images[0]);
     /* the texture let go of (its thickness destroyed), the same stage drawn
     again, the serial as it was: looked up again, the new one drawn */
     images[0].destroyed = 1;
     epoch++;
     cached = &images[1];
-    effect_textures(textures);
+    effect_textures(textures, 0);
     assert(lookups == 2 && textures[XGPU_SPIRV_EFFECT_THICKNESS_BINDING].image == &images[1]);
     assert(!textures[XGPU_SPIRV_EFFECT_THICKNESS_BINDING].image->destroyed);
-    effect_textures(textures);
+    effect_textures(textures, 0);
     assert(lookups == 2);
     /* the eyes' depth is their layers; a flat screen's (display.soft_particles,
     a pipeline of no views) its one 2D image, as its shader samples it */
@@ -183,11 +190,11 @@ int main(void)
 
         flat.key.views = XGPU_MULTIVIEW_NONE;
         stream.definition = &flat;
-        assert(effect_textures(textures) == 0);
+        assert(effect_textures(textures, 0) == 0);
         assert(textures[XGPU_SPIRV_EFFECT_DEPTH_BINDING].kind == XGPU_VULKAN_IMAGE_2D);
         assert(textures[XGPU_SPIRV_EFFECT_DEPTH_BINDING].image == &depth_copy);
         flat.key.views = 1;
-        effect_textures(textures);
+        effect_textures(textures, 0);
         assert(textures[XGPU_SPIRV_EFFECT_DEPTH_BINDING].kind == XGPU_VULKAN_IMAGE_2D_ARRAY);
     }
     return 0;

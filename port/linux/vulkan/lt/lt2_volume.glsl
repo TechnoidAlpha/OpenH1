@@ -70,4 +70,64 @@ Fog lt2_volume_fog()
     return Fog(own.plane, own.atmospheric, own.planar);
 }
 
+// Exact slice view-distance bounds [z_prev, z_cur] for froxel slice s in [0, LT2_VOLUME_D - 1].
+// Slice 0 integrates from the eye (0.0) to slice 0's midpoint; slice s > 0 integrates from
+// slice (s - 1)'s midpoint to slice s's midpoint. Shared verbatim by lt2_volume_grid.comp and
+// lt2_volume_sun.comp so slice coverage & height-stratification weights cancel identically.
+vec2 lt2_volume_slice_z_bounds(int s, float near, float far)
+{
+    float z_prev = s > 0 ? lt2_volume_z(float(s) - 0.5, near, far) : 0.0;
+    float z_cur = lt2_volume_z(float(s) + 0.5, near, far);
+    return vec2(z_prev, z_cur);
+}
+
+// Exact height-stratification density factor for the slice segment [z_prev, z_cur] along ray.
+float lt2_volume_slice_rho_h(float eye_z, float ray_z, float z_prev, float z_cur, Lt2VolumeStrat st)
+{
+    if (!st.enabled)
+        return 1.0;
+    return lt2_volume_height_rho(eye_z + ray_z * (0.5 * (z_prev + z_cur)), st);
+}
+
+// Exact non-negative extinction-preserving incremental fog weights (da + dp == T_before - T_after >= 0)
+// and height-stratified effective atmospheric weight da_eff = da * rho_h.
+struct Lt2VolumeStep
+{
+    float da;
+    float da_eff;
+    float dp;
+};
+
+Lt2VolumeStep lt2_volume_step_weights(vec2 before, vec2 after, float eye_z, float ray_z,
+    float z_prev, float z_cur, Lt2VolumeStrat st)
+{
+    Lt2VolumeStep w;
+    w.da = max(after.x - before.x, 0.0) * (1.0 - before.y);
+    w.dp = max(after.y - before.y, 0.0) * (1.0 - after.x);
+    float rho_h = (st.enabled && w.da > 1.0e-6)
+        ? lt2_volume_slice_rho_h(eye_z, ray_z, z_prev, z_cur, st)
+        : 1.0;
+    w.da_eff = w.da * rho_h;
+    return w;
+}
+
+// Exact height-stratified open-air step denominator shared by lt2_volume_grid.comp and lt2_volume_sun.comp.
+// Using da_eff in BOTH scattered and open_scattered preserves exact uniform-light conservation
+// (scattered / open_scattered == 1.0 at every pitch angle & height) and exact sun-edge cancellation.
+vec3 lt2_volume_step_open(vec3 atm_raw, vec3 planar, Lt2VolumeStep w)
+{
+    return atm_raw * w.da_eff + planar * w.dp;
+}
+
+// Exact first-order Henyey-Greenstein sun-in-fog relative radiance per unit sun visibility,
+// shared verbatim between lt2_volume_grid.comp and lt2_volume_sun.comp for exact cancellation.
+vec3 lt2_volume_sun_relative(vec3 sun_power, vec3 sun_dir, vec3 view_unit, vec3 open, float lit_share, float phase_g)
+{
+    /* Physical horizon extinction: smoothly damp volumetric sun-shaft contrast below ~8 deg
+       elevation so grazing canyon-rim froxel aliasing never strobes white across distant cliffs. */
+    float horizon_fade = smoothstep(0.015, 0.14, sun_dir.z);
+    return clamp(lit_share, 0.0, 1.0) * horizon_fade * 0.25 * max(sun_power, vec3(0.0)) *
+        max(1.0 + 3.0 * phase_g * dot(sun_dir, view_unit), 0.0) / max(open, vec3(1.0e-6));
+}
+
 #endif

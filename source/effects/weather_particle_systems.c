@@ -1458,6 +1458,7 @@ static boolean weather_rt_pvs_has_exterior_weather(
 	unsigned long *cluster_pvs;
 	short cluster_index;
 	boolean saw_sky_cluster = FALSE;
+	boolean use_live_vis;
 
 	if (!bsp || render.cluster_index == NONE ||
 		render.cluster_index < 0 || render.cluster_index >= bsp->clusters.count ||
@@ -1468,14 +1469,25 @@ static boolean weather_rt_pvs_has_exterior_weather(
 	cluster_pvs = structure_bsp_get_cluster_pvs(bsp, (short)render.cluster_index);
 	if (!cluster_pvs)
 		return FALSE;
+	/* Prefer Halo's live frustum+portal-clipped visible_cluster_flags (populated by
+	 * structure_visibility_compute() before world_rt_frame()) so indoor hallways turned away
+	 * from outdoor canyons or behind closed blast doors skip all GPU weather passes cleanly. */
+	use_live_vis = BIT_VECTOR_TEST_FLAG(render.visible_cluster_flags, render.cluster_index) ? TRUE : FALSE;
 
 	for (cluster_index = 0; cluster_index < bsp->clusters.count; cluster_index++)
 	{
 		struct structure_cluster const *cluster;
 		short pal;
 
-		if (!BIT_VECTOR_TEST_FLAG(cluster_pvs, cluster_index))
+		if (use_live_vis)
+		{
+			if (!BIT_VECTOR_TEST_FLAG(render.visible_cluster_flags, cluster_index))
+				continue;
+		}
+		else if (!BIT_VECTOR_TEST_FLAG(cluster_pvs, cluster_index))
+		{
 			continue;
+		}
 		cluster = TAG_BLOCK_GET_ELEMENT(
 			&bsp->clusters,
 			cluster_index,

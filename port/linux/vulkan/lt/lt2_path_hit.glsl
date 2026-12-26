@@ -10,7 +10,9 @@
 
 uint lt2_path_mask(uint owner)
 {
-    return LT2_PATH_MASK_PHYSICAL & ~(lt2_first_person(owner) ? LT2_PATH_MASK_PLAYER : LT2_PATH_MASK_FIRST_PERSON);
+    uint omit = lt2_first_person(owner) ? LT2_PATH_MASK_PLAYER
+        : (lt2_player_legs(owner) ? (LT2_PATH_MASK_PLAYER | LT2_PATH_MASK_FIRST_PERSON) : LT2_PATH_MASK_FIRST_PERSON);
+    return LT2_PATH_MASK_PHYSICAL & ~omit;
 }
 
 // The hit table's current draw records are sorted by submitted instance. The TLAS contains only the built instances.
@@ -53,7 +55,7 @@ vec3 lt2_path_glow(vec3 origin, vec3 d, float t_max, vec2 cone, float nearest_gl
         Committed c;
         c.t = rayQueryGetIntersectionTEXT(q, false);
         c.geometry = rayQueryGetIntersectionGeometryIndexEXT(q, false);
-        c.sbt = uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, false));
+        c.sbt = LT2_SBT_MESH(uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, false)));
         c.custom = rayQueryGetIntersectionInstanceCustomIndexEXT(q, false);
         c.instance = uint(rayQueryGetIntersectionInstanceIdEXT(q, false));
         c.primitive = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, false));

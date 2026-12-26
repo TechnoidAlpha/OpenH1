@@ -135,6 +135,7 @@ their handlers open opens.
 #include "network_chat.h"
 #include "network_party.h"
 #include "network_host_controls.h"
+#include "network_time_of_day.h"
 #include "network_admin.h"
 #include "network_host_rules.h"
 #include "network_host_game.h"
@@ -844,6 +845,17 @@ static boolean setting_text(char const *name, char *text, unsigned int size, boo
 	return FALSE;
 }
 
+static short settings_pending_find(char const *name);
+
+static char const *pt_default_temporal_aa(void)
+{
+	if (halo_temporal_dlss_drawn())
+		return "dlss";
+	if (halo_temporal_upscale_drawn())
+		return "fsr";
+	return NULL;
+}
+
 static boolean setting_write(char const *name, char const *value)
 {
 	char folder[1024];
@@ -857,6 +869,26 @@ static boolean setting_write(char const *name, char const *value)
 		return settings_weapon_write(settings_weapon_value(name), value);
 	if (!strcmp(name, RENDER_RESOLUTION_SETTING))
 		return render_resolution_write(value);
+	if (!strcmp(name, "display.ray_traced_lighting"))
+	{
+		boolean enabling = !strcmp(value, "true");
+
+		if (!setting_config_write("display.graphics", enabling ? "enhanced" : "classic"))
+			return FALSE;
+		if (enabling && settings_pending_find("display.temporal_aa") == NONE)
+		{
+			char aa[64] = "";
+			char const *best_aa = pt_default_temporal_aa();
+
+			if (best_aa && (!config_text("display.temporal_aa", aa, sizeof(aa)) || !aa[0] || !strcmp(aa, "off")))
+			{
+				setting_config_write("display.temporal_aa", best_aa);
+				if (settings_pending_find("display.render_scale") == NONE)
+					setting_config_write("display.render_scale", "0");
+			}
+		}
+		return setting_config_write(name, value);
+	}
 	if (strncmp(name, "profile.", 8))
 		return setting_config_write(name, value);
 	for (index = 0; index < NUMBEROF(profile_settings); index++)
@@ -2968,7 +3000,8 @@ static void settings_pending_write(boolean finish)
 		{
 			struct settings_pending const *entry = &settings_pending.entries[index];
 
-			if ((pass == 0) != !strcmp(entry->name, "display.graphics"))
+			if ((pass == 0) != (!strcmp(entry->name, "display.graphics") ||
+				!strcmp(entry->name, "display.ray_traced_lighting")))
 				continue;
 			if (setting_write(entry->name, entry->value))
 				platform_log("menus: %s = %s", entry->name, entry->value);
@@ -3308,8 +3341,9 @@ static boolean settings_condition_term(struct widget_instance *list, char const 
 	/* (the renderer draws display.soft_particles: Vulkan's) */
 	if (!strcmp(name, "soft_effects"))
 		return halo_soft_effects_drawn() != 0;
-	/* (the renderer upscales with display.temporal_aa "fsr": Vulkan's; and
-	it is on, its row on another page than the anti-aliasing it replaces) */
+	/* (the renderer upscales with display.temporal_aa "fsr": AMD FSR 4 on
+	Vulkan; and it is on, its row on another page than the anti-aliasing it
+	replaces) */
 	if (!strcmp(name, "temporal_upscale"))
 		return halo_temporal_upscale_drawn() != 0;
 	/* (display.high_res_hud on, its row on another page: the headshot
@@ -5945,9 +5979,10 @@ static struct
 	{ "controls.hide_hud", L"HIDE HUD", 2, FALSE },
 	{ "controls.photo_mode", L"PHOTO MODE", 2, FALSE },
 	/* (WEAPONS' last rows, after SWITCH GRENADE: MCC's steps of the zoom, in
-	and out, beside its cycle, player_control.c) */
+	and out, beside its cycle, player_control.c, and CS2-style weapon inspect) */
 	{ "controls.zoom_in", L"ZOOM IN", 1, FALSE },
 	{ "controls.zoom_out", L"ZOOM OUT", 1, FALSE },
+	{ "controls.inspect", L"INSPECT WEAPON", 1, FALSE },
 	/* (VEHICLES': a seat's, which shares its keys with the others: the right
 	click is Zoom's on foot, Vehicle Secondary's in a seat with a second
 	trigger, source/input/input_abstraction.c) */
@@ -6907,6 +6942,14 @@ int pc_menu_visual_setup_open(void)
 	return main_menu_question_open("pc\\screens\\visual_setup");
 }
 
+/* theater_menu.c's: reopen Theater (screens/theater.xml) when exiting a film */
+int pc_menu_theater_open(void)
+{
+	if (!menu_screen_open_ready("theater"))
+		return 1;
+	return main_menu_question_open("pc\\screens\\theater");
+}
+
 /* updater.c's, the macOS app's: 1 while a game is played (its pause menu
 too), 0 at the main menu, where the app's updater may show its window
 (port/macos/host_app.m) */
@@ -7052,6 +7095,10 @@ void network_game_server_port_set_cooperative_player_collisions(boolean player_c
 void network_game_server_port_set_cooperative_ally_friendly_fire(boolean ally_friendly_fire);
 void *global_network_game_client_get(void);
 void *global_network_game_server_get(void);
+void dispose_global_network_game_client(void);
+void dispose_global_network_game_server(void);
+void network_game_accept_remote_connections(boolean accept_remote_connections);
+boolean saved_game_file_retrieve_last_used_multiplayer_map(char *map_name);
 boolean network_game_is_splitscreen_local(void);
 struct advertised_game *network_game_client_get_available_games(void *client);
 boolean network_game_client_advertised_game_is_valid(struct advertised_game *game);
@@ -7090,6 +7137,9 @@ static short const maximum_players[] = { 2, 4, 8, 12, 16, 24, 32, 48, 64, 96, 12
 static struct
 {
 	short mode;
+	/* last multiplayer host network mode chosen (_multiplayer_mode_host_*),
+	NONE until chosen in this session */
+	short last_host_mode;
 	/* Create Game's ONLINE CO-OP: the map list opens on the campaign's
 	levels (map_list_initialize) */
 	boolean campaign_first;
@@ -7130,7 +7180,16 @@ static struct
 	/* Server Setup's PASSWORD (a public internet game's; empty: none), kept
 	while the game runs, never written down */
 	char game_password[PASSWORD_LENGTH + 1];
-} multiplayer = { .maximum_players_index = NUMBEROF(maximum_players) - 1 };
+} multiplayer = { .last_host_mode = NONE, .maximum_players_index = 4 };
+
+static boolean host_quick_apply_defaults(void);
+static void host_setup_mark_from_lobby(void);
+static void host_setup_picker_returned_map(void);
+static void host_setup_picker_returned_gametype(void);
+static boolean host_lobby_open_map_picker(struct widget_instance *widget, struct event_record *event, boolean *deleted);
+static boolean host_lobby_open_gametype_picker(struct widget_instance *widget, struct event_record *event, boolean *deleted);
+static boolean host_setup_has_remote_players(void);
+static wchar_t const *stock_campaign_level_name(short level);
 
 /* ---- a text field (Direct Link's link, the game's name): the keyboard
 types into it (Ctrl+V pastes), its row's A is done, B (escape) cancels.
@@ -8091,7 +8150,11 @@ the server made: an internet one (an invite, Discord), a LAN one, or
 static boolean multiplayer_host(struct widget_instance *widget, struct event_record *event, short controller,
 	boolean *widget_deleted)
 {
+	boolean hosted;
+
 	multiplayer_mode_set(widget);
+	if (!multiplayer.campaign_first)
+		multiplayer.last_host_mode = multiplayer.mode;
 	if (!multiplayer_player(controller))
 		return FALSE;
 	p2p_set_hosting_allowed(multiplayer.mode == _multiplayer_mode_host_internet);
@@ -8102,8 +8165,22 @@ static boolean multiplayer_host(struct widget_instance *widget, struct event_rec
 	p2p_friends_set_game_closed(FALSE);
 	multiplayer.cooperative_maximum_players_set = FALSE;
 	if (multiplayer.mode == _multiplayer_mode_host_local)
-		return ui_widget_port_host_local(widget, event, widget_deleted);
-	return ui_widget_port_host(widget, event, widget_deleted);
+		hosted = ui_widget_port_host_local(widget, event, widget_deleted);
+	else
+		hosted = ui_widget_port_host(widget, event, widget_deleted);
+	if (!hosted || *widget_deleted)
+		return hosted;
+	/* Under the new menu engine, skip the sequential map/gametype/setup wizard
+	and open the lobby directly with the last-used map, gametype, and settings
+	pre-populated (all customizable via Lobby's GAME SETTINGS / HOST CONTROLS). */
+	if (!multiplayer.campaign_first && menu_screen_open_ready("lobby"))
+	{
+		if (!host_quick_apply_defaults())
+			return campaign_fail();
+		ui_play_audio_feedback_sound(SOUND_FORWARD);
+		return ui_widget_port_open(widget, LOBBY_NAME, widget_deleted);
+	}
+	return TRUE;
 }
 
 /* ---- the map list (the Map screen's): its chooser's SINGLEPLAYER levels,
@@ -9111,6 +9188,108 @@ static boolean server_start(void)
 	return global_network_game_server_get() != NULL;
 }
 
+/* case-insensitive substring check for sensible default map selection */
+static boolean host_name_has_ci(char const *haystack, char const *needle)
+{
+	long i, j;
+
+	if (!haystack || !needle || !needle[0])
+		return FALSE;
+	for (i = 0; haystack[i]; i++)
+	{
+		for (j = 0; needle[j] && haystack[i + j]; j++)
+		{
+			char a = haystack[i + j];
+			char b = needle[j];
+
+			if (a >= 'A' && a <= 'Z')
+				a = (char)(a + ('a' - 'A'));
+			if (b >= 'A' && b <= 'Z')
+				b = (char)(b + ('a' - 'A'));
+			if (a != b)
+				break;
+		}
+		if (!needle[j])
+			return TRUE;
+	}
+	return FALSE;
+}
+
+/* sensible default multiplayer map index (Blood Gulch if present, else 0) */
+static short host_find_default_map_index(char const *const *names, short count)
+{
+	short index;
+
+	for (index = 0; index < count; index++)
+	{
+		if (host_name_has_ci(names[index], "bloodgulch"))
+			return index;
+	}
+	return 0;
+}
+
+/* Pre-populate a newly created host server with the player's last-used map
+(defaulting to Blood Gulch on a fresh profile), last-used gametype (defaulting
+to Slayer), server name, and server settings so quick-hosting lands straight in
+a ready-to-launch lobby. */
+static boolean host_quick_apply_defaults(void)
+{
+	char saved_map[256];
+	boolean has_saved_map;
+	boolean map_chosen = FALSE;
+	long gametypes[MAXIMUM_GAMETYPES];
+	short last_gt = 0;
+	short gt_count;
+
+	custom_edition_maps_look_again();
+	gametype_setup_end();
+	saved_map[0] = 0;
+	has_saved_map = saved_game_file_retrieve_last_used_multiplayer_map(saved_map) && saved_map[0] != 0;
+	if (has_saved_map && mcc_level_name(saved_map))
+	{
+		mcc_maps_rescan();
+		map_chosen = ui_widget_port_mcc_multiplayer_map_choose(saved_map);
+	}
+	if (!map_chosen)
+	{
+		char const *const *names;
+		short last_used = 0;
+		short count = ui_widget_port_multiplayer_maps(&names, &last_used);
+
+		if (count > 0)
+		{
+			short default_index = host_find_default_map_index(names, count);
+			short chosen = has_saved_map ? (short)PIN(last_used, 0, count - 1) : default_index;
+
+			map_chosen = ui_widget_port_multiplayer_map_choose(chosen);
+			if (!map_chosen && chosen != default_index)
+				map_chosen = ui_widget_port_multiplayer_map_choose(default_index);
+			if (!map_chosen && chosen != 0 && default_index != 0)
+				map_chosen = ui_widget_port_multiplayer_map_choose(0);
+		}
+	}
+	if (!map_chosen)
+		return FALSE;
+
+	gt_count = ui_widget_port_gametypes(gametypes, MAXIMUM_GAMETYPES, &last_gt);
+	if (gt_count <= 0)
+		return FALSE;
+	if (!ui_widget_port_gametype_choose(gametypes[PIN(last_gt, 0, gt_count - 1)]) &&
+		(last_gt == 0 || !ui_widget_port_gametype_choose(gametypes[0])))
+	{
+		return FALSE;
+	}
+
+	if (!multiplayer.game_name[0] && player_ui_get_active_player_profile_index(0) != NONE)
+	{
+		struct player_profile profile;
+
+		player_ui_get_active_player_profile(0, &profile);
+		ustrncpy(multiplayer.game_name, profile.player_name, NUMBEROF(multiplayer.game_name) - 1);
+	}
+	return server_start();
+}
+
 /* ---- the browser (Join Game > Server Browser, LAN, Direct Link): the
 games found on the LAN, or (Direct Link) from internet play's peers
 (reached by an invite link, the clipboard, or Discord) */
@@ -9747,11 +9926,25 @@ static void coop_join_end(void);
 static boolean browser_initialize(struct widget_instance *screen, struct event_record *event,
 	boolean *widget_deleted)
 {
-	char const *title = multiplayer.mode == _multiplayer_mode_lan ? "header_lan" :
-		multiplayer.mode == _multiplayer_mode_direct_link ? "header_direct_link" : "header_server_browser";
+	char const *title;
 	char const *const titles[] = { "header_lan", "header_direct_link", "header_server_browser" };
-	boolean link = multiplayer.mode == _multiplayer_mode_direct_link;
+	boolean link;
 	short index;
+
+	/* Returning from a hosted lobby restores server browser mode and disposes
+	any paused host server/client so browsing restarts cleanly. */
+	if (multiplayer.mode != _multiplayer_mode_lan && multiplayer.mode != _multiplayer_mode_direct_link)
+		multiplayer.mode = _multiplayer_mode_server_browser;
+	if (global_network_game_server_get())
+	{
+		p2p_set_hosting_allowed(FALSE);
+		p2p_set_hosting_public(FALSE);
+		dispose_global_network_game_client();
+		dispose_global_network_game_server();
+	}
+	title = multiplayer.mode == _multiplayer_mode_lan ? "header_lan" :
+		multiplayer.mode == _multiplayer_mode_direct_link ? "header_direct_link" : "header_server_browser";
+	link = multiplayer.mode == _multiplayer_mode_direct_link;
 
 	/* (the server browser's own list, never the co-op list's) */
 	coop_join_end();
@@ -9930,10 +10123,15 @@ static void map_display_name(char const *map_name, wchar_t *text)
 	if ((index = campaign_level_of(map_name)) != NONE)
 	{
 		string_get("pc\\main_menu\\map_list", index, text);
+		if (!text[0])
+		{
+			ustrncpy(text, stock_campaign_level_name(index), ROW_TEXT_LENGTH - 1);
+			text[ROW_TEXT_LENGTH - 1] = 0;
+		}
 		return;
 	}
-	/* (a stock map's variant, named <map>@<variant> (bloodgulch@ce+): the
-	map's own name) */
+	/* (a stock map's variant, named <map>@<variant> (bloodgulch@ce+ or a30@ce+):
+	the map's own name) */
 	if (strchr(scenario_name(map_name), '@'))
 	{
 		char base[ROW_TEXT_LENGTH];
@@ -9949,6 +10147,16 @@ static void map_display_name(char const *map_name, wchar_t *text)
 				string_get("pc\\main_menu\\mp_map_list", index, text);
 				return;
 			}
+		}
+		if (length && (index = campaign_level_of(base)) != NONE)
+		{
+			string_get("pc\\main_menu\\map_list", index, text);
+			if (!text[0])
+			{
+				ustrncpy(text, stock_campaign_level_name(index), ROW_TEXT_LENGTH - 1);
+				text[ROW_TEXT_LENGTH - 1] = 0;
+			}
+			return;
 		}
 	}
 	for (index = 0; map_name[index] && index < ROW_TEXT_LENGTH - 1; index++)
@@ -13994,7 +14202,12 @@ int pc_menu_browser_value(char const *name, char *value, unsigned long size)
 			settings_wide_copy(text, L"1", NUMBEROF(text));
 	}
 	else if (!strcmp(name, "browser.host"))
-		settings_wide_copy(text, pc_menu_browser_visit_kind() == 2 ? L"HOST CO-OP" : L"HOST & MORE", NUMBEROF(text));
+		settings_wide_copy(text, pc_menu_browser_visit_kind() == 2 ? L"HOST CO-OP" : L"HOST SERVER", NUMBEROF(text));
+	else if (!strcmp(name, "browser.more"))
+	{
+		if (multiplayer.mode == _multiplayer_mode_server_browser && pc_menu_browser_visit_kind() != 2)
+			settings_wide_copy(text, L"1", NUMBEROF(text));
+	}
 	else if (!strcmp(name, "browser.tab"))
 		snprintf(value, size, "%s", browser_tab_words[PIN(browser_tab, 0, NUMBER_OF_BROWSER_TABS - 1)]);
 	else if (!strcmp(name, "browser.sort"))
@@ -14102,6 +14315,41 @@ boolean pc_menu_browser_select(struct widget_instance *widget, struct event_reco
 {
 	*deleted = FALSE;
 	return browser_select_row(widget, event_controller(widget, event), row, row == NONE, deleted);
+}
+
+/* Server Browser's HOST SERVER button: start a pre-populated hosted server and
+open the Game Lobby in one click (Map, Gametype, Network, and all Server/Rule
+options remain 1 click away inside Lobby's GAME SETTINGS / HOST CONTROLS). */
+boolean pc_menu_browser_quick_host(struct widget_instance *widget, struct event_record *event, boolean *deleted)
+{
+	short controller = event_controller(widget, event);
+	short host_mode;
+	boolean hosted;
+
+	*deleted = FALSE;
+	host_mode = multiplayer.last_host_mode != NONE ? multiplayer.last_host_mode :
+		config_boolean("network.online") ? _multiplayer_mode_host_internet : _multiplayer_mode_host_lan;
+	multiplayer.mode = host_mode;
+	multiplayer.last_host_mode = host_mode;
+	multiplayer.campaign_first = FALSE;
+	if (!multiplayer_player(controller))
+		return FALSE;
+	p2p_set_hosting_allowed(multiplayer.mode == _multiplayer_mode_host_internet);
+	multiplayer.game_private = !config_boolean("network.host_public");
+	p2p_set_hosting_public(multiplayer.mode == _multiplayer_mode_host_internet && !multiplayer.game_private);
+	p2p_friends_set_game_closed(FALSE);
+	multiplayer.cooperative_maximum_players_set = FALSE;
+	if (multiplayer.mode == _multiplayer_mode_host_local)
+		hosted = ui_widget_port_host_local(widget, event, deleted);
+	else
+		hosted = ui_widget_port_host(widget, event, deleted);
+	if (!hosted || *deleted)
+		return campaign_fail();
+	if (!host_quick_apply_defaults())
+		return campaign_fail();
+	platform_log("menus: quick host opened lobby (mode %d)", (int)multiplayer.mode);
+	ui_play_audio_feedback_sound(SOUND_FORWARD);
+	return ui_widget_port_open(widget, LOBBY_NAME, deleted);
 }
 
 /* ---- the hand-written Select Profile's (screens/profile_select.xml:

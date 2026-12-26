@@ -9,6 +9,7 @@ smooth-scrolling tabbed screen using goat_settings.xml's plate control-table
 pattern. */
 
 #define HOST_SETUP_LOBBY_SCREEN "main_menu/multiplayer_type_select/lobby/lobby_screen"
+#define HOST_SETUP_MAP_SCREEN "main_menu/multiplayer_type_select/connected/connected_map_select_wrapper"
 #define HOST_SETUP_MAX_ROWS 48
 
 enum
@@ -28,6 +29,9 @@ enum
 enum
 {
 	HOST_SETUP_ROW_HEADING = 0,
+	HOST_SETUP_ROW_MAP,
+	HOST_SETUP_ROW_GAMETYPE,
+	HOST_SETUP_ROW_NETWORK,
 	HOST_SETUP_ROW_GAME_NAME,
 	HOST_SETUP_ROW_MAX_PLAYERS,
 	HOST_SETUP_ROW_GAME_MODE,
@@ -63,9 +67,37 @@ static struct
 	boolean refocus;
 	short refocus_target;
 	short editing_kind;
+	boolean from_lobby;
+	boolean pending_from_lobby;
+	boolean returning_from_picker;
+	short return_row_kind;
+	/* snapshot taken when opening Server Setup so BACK restores cleanly */
+	boolean has_snapshot;
+	short snap_mode;
+	short snap_max_players_index;
+	boolean snap_private;
+	wchar_t snap_game_name[16];
+	char snap_game_password[PASSWORD_LENGTH + 1];
 	short row_count;
 	struct host_setup_row rows[HOST_SETUP_MAX_ROWS];
 } host_setup;
+
+static void host_setup_mark_from_lobby(void)
+{
+	host_setup.pending_from_lobby = TRUE;
+}
+
+static void host_setup_picker_returned_map(void)
+{
+	host_setup.returning_from_picker = TRUE;
+	host_setup.return_row_kind = HOST_SETUP_ROW_MAP;
+}
+
+static void host_setup_picker_returned_gametype(void)
+{
+	host_setup.returning_from_picker = TRUE;
+	host_setup.return_row_kind = HOST_SETUP_ROW_GAMETYPE;
+}
 
 static struct menu_scroll host_setup_scroll;
 static short host_setup_scroll_told = NONE;
@@ -140,6 +172,18 @@ static void host_setup_rows_build(void)
 	switch (host_setup.tab)
 	{
 	case HOST_SETUP_TAB_SERVER:
+		host_setup_row_add(HOST_SETUP_ROW_MAP, "MAP", NULL,
+			"The map to play. Press Enter or A to browse all maps (Stock, Custom, MCC, Co-op), or Left/Right to cycle.",
+			0, 0);
+		if (!hosting_cooperative())
+		{
+			host_setup_row_add(HOST_SETUP_ROW_GAMETYPE, "GAMETYPE", NULL,
+				"The game mode and rule preset. Press Enter or A to browse all gametypes, or Left/Right to cycle.",
+				0, 0);
+		}
+		host_setup_row_add(HOST_SETUP_ROW_NETWORK, "NETWORK", NULL,
+			"Internet hosts online with an invite link, Local Network hosts on LAN, and Offline plays locally with split screen or bots.",
+			0, 0);
 		host_setup_row_add(HOST_SETUP_ROW_GAME_NAME, "GAME NAME", NULL,
 			"The name shown for this game in the server browser and LAN list. Press Enter or A to edit.", 0, 0);
 		host_setup_row_add(HOST_SETUP_ROW_MAX_PLAYERS, "MAXIMUM PLAYERS", NULL,
@@ -755,9 +799,59 @@ static void host_setup_scroll_to(float offset)
 	host_setup_scroll.offset = host_setup_scroll.target;
 }
 
+static short host_setup_row_of_kind(short kind)
+{
+	short i;
+
+	for (i = 0; i < host_setup.row_count; i++)
+	{
+		if (host_setup.rows[i].kind == kind)
+			return i;
+	}
+	return host_setup_first_selectable();
+}
+
+static boolean host_setup_has_remote_players(void)
+{
+	void *server = global_network_game_server_get();
+	struct network_game const *game = server ? network_game_server_get_game(server) : NULL;
+	short local_machine = network_game_client_get_local_machine_index();
+	long index;
+
+	if (!game)
+		return FALSE;
+	for (index = 0; index < (long)NUMBEROF(game->players); index++)
+	{
+		if (network_player_is_valid(&game->players[index]) &&
+			(short)game->players[index].machine_index != local_machine)
+		{
+			return TRUE;
+		}
+	}
+	return FALSE;
+}
+
 static void host_setup_opened(void)
 {
-	if (!hosting_cooperative())
+	boolean from_picker = host_setup.returning_from_picker;
+	short return_kind = host_setup.return_row_kind;
+
+	host_setup.returning_from_picker = FALSE;
+	host_setup.return_row_kind = NONE;
+	if (!from_picker)
+	{
+		host_setup.from_lobby = host_setup.pending_from_lobby;
+		host_setup.pending_from_lobby = FALSE;
+		host_setup.has_snapshot = TRUE;
+		host_setup.snap_mode = multiplayer.mode;
+		host_setup.snap_max_players_index = *server_settings_maximum_players_index();
+		host_setup.snap_private = server_settings_private();
+		csmemcpy(host_setup.snap_game_name, multiplayer.game_name, sizeof(host_setup.snap_game_name));
+		csmemcpy(host_setup.snap_game_password, multiplayer.game_password, sizeof(host_setup.snap_game_password));
+	}
+	if (hosting_cooperative())
+		gametype_setup_end();
+	else
 		gametype_setup_begin();
 	if (!multiplayer.game_name[0] && player_ui_get_active_player_profile_index(0) != NONE)
 	{
@@ -772,7 +866,8 @@ static void host_setup_opened(void)
 	host_setup.editing_kind = NONE;
 	host_setup_rows_build();
 	host_setup.refocus = TRUE;
-	host_setup.refocus_target = host_setup_first_selectable();
+	host_setup.refocus_target = from_picker && return_kind != NONE ?
+		host_setup_row_of_kind(return_kind) : host_setup_first_selectable();
 }
 
 static void host_setup_update(struct menu_table_view *view)
@@ -869,6 +964,41 @@ static void host_setup_cell(short index, char const *column, int focused, struct
 	text[0] = 0;
 	switch (row->kind)
 	{
+	case HOST_SETUP_ROW_MAP:
+	{
+		void *server = global_network_game_server_get();
+		struct network_game const *game = server ? network_game_server_get_game(server) : NULL;
+		wchar_t map_wide[ROW_TEXT_LENGTH];
+
+		cell->opens = MENU_TABLE_OPENS_LIST;
+		if (game && game->map.name[0])
+		{
+			lobby_board_map_text(game->map.name, map_wide, NUMBEROF(map_wide));
+			host_map_wide_to_utf8(map_wide, text, sizeof(text), FALSE);
+		}
+		if (!text[0])
+			snprintf(text, sizeof(text), "SELECT MAP");
+		break;
+	}
+
+	case HOST_SETUP_ROW_GAMETYPE:
+	{
+		struct game_variant *variant = edit_variant();
+
+		cell->opens = MENU_TABLE_OPENS_LIST;
+		if (variant && variant->human_readable_game_description[0])
+			host_map_wide_to_utf8(variant->human_readable_game_description, text, sizeof(text), FALSE);
+		if (!text[0])
+			snprintf(text, sizeof(text), "SELECT GAMETYPE");
+		break;
+	}
+
+	case HOST_SETUP_ROW_NETWORK:
+		snprintf(text, sizeof(text), "%s",
+			server_settings_local_game() ? "OFFLINE" :
+			server_settings_internet_host() ? "INTERNET" : "LOCAL NETWORK");
+		break;
+
 	case HOST_SETUP_ROW_GAME_NAME:
 		cell->opens = MENU_TABLE_OPENS_PLAIN;
 		if (host_setup.editing_kind == HOST_SETUP_ROW_GAME_NAME && text_field_editing(NULL))
@@ -1055,10 +1185,64 @@ int pc_menu_host_setup_value(char const *name, char *value, unsigned long size)
 		snprintf(value, size, "No options available.");
 		return 1;
 	}
+	if (!strcmp(name, "host_setup.accept"))
+	{
+		snprintf(value, size, "%s", host_setup.from_lobby ? "APPLY" : "START GAME");
+		return 1;
+	}
 	if (host_setup.chosen >= 0 && host_setup.chosen < host_setup.row_count && !host_setup_is_heading(host_setup.chosen))
 	{
 		struct host_setup_row const *row = &host_setup.rows[host_setup.chosen];
 
+		if (!strcmp(name, "host_setup.panel.picture"))
+		{
+			if (row->kind == HOST_SETUP_ROW_MAP)
+			{
+				void *server = global_network_game_server_get();
+				struct network_game const *game = server ? network_game_server_get_game(server) : NULL;
+
+				if (game && game->map.name[0] && campaign_level_of(game->map.name) == NONE)
+				{
+					snprintf(value, size, "%d", (int)lobby_map_frame(game->map.name));
+					return 1;
+				}
+			}
+			return 0;
+		}
+		if (!strcmp(name, "host_setup.panel.mission"))
+		{
+			if (row->kind == HOST_SETUP_ROW_MAP)
+			{
+				void *server = global_network_game_server_get();
+				struct network_game const *game = server ? network_game_server_get_game(server) : NULL;
+
+				if (game && game->map.name[0])
+				{
+					short level = campaign_level_of(game->map.name);
+
+					if (level != NONE)
+					{
+						snprintf(value, size, "%d", (int)level);
+						return 1;
+					}
+				}
+			}
+			return 0;
+		}
+		if (!strcmp(name, "host_setup.panel.gametype"))
+		{
+			if (row->kind == HOST_SETUP_ROW_GAMETYPE && !hosting_cooperative())
+			{
+				struct game_variant *variant = edit_variant();
+
+				if (variant)
+				{
+					snprintf(value, size, "%d", (int)gametype_picture_frame(variant->game_engine_index));
+					return 1;
+				}
+			}
+			return 0;
+		}
 		if (!strcmp(name, "host_setup.panel.title"))
 		{
 			snprintf(value, size, "%s", row->label ? row->label : "");
@@ -1104,7 +1288,8 @@ static short host_setup_action_index(short row)
 	return (short)(host_setup.first + row);
 }
 
-static boolean host_setup_step_row(struct widget_instance *widget, short index, short delta, boolean activate)
+static boolean host_setup_step_row(struct widget_instance *widget, struct event_record *event, short index, short delta,
+	boolean activate, boolean *widget_deleted)
 {
 	struct host_setup_row const *row;
 
@@ -1114,6 +1299,132 @@ static boolean host_setup_step_row(struct widget_instance *widget, short index, 
 
 	switch (row->kind)
 	{
+	case HOST_SETUP_ROW_MAP:
+		if (activate)
+		{
+			if (text_field_editing(NULL))
+			{
+				text_field_end(TRUE);
+				host_setup.editing_kind = NONE;
+			}
+			host_map.picker = TRUE;
+			host_map.picker_from_lobby = FALSE;
+			host_setup.returning_from_picker = TRUE;
+			host_setup.return_row_kind = HOST_SETUP_ROW_MAP;
+			ui_play_audio_feedback_sound(SOUND_FORWARD);
+			return menu_tags_open(widget, event, HOST_SETUP_MAP_SCREEN, widget_deleted);
+		}
+		if (hosting_cooperative())
+			return FALSE;
+		{
+			void *server = global_network_game_server_get();
+			struct network_game const *game = server ? network_game_server_get_game(server) : NULL;
+			char const *const *names;
+			short last_used = 0;
+			short count = ui_widget_port_multiplayer_maps(&names, &last_used);
+			short cur = last_used, next, i;
+
+			if (count <= 1)
+				return FALSE;
+			if (game && game->map.name[0])
+			{
+				for (i = 0; i < count; i++)
+				{
+					if (!_stricmp(names[i], game->map.name))
+					{
+						cur = i;
+						break;
+					}
+				}
+			}
+			next = (short)((cur + delta + count) % count);
+			if (!ui_widget_port_multiplayer_map_choose(next))
+				return campaign_fail();
+			ui_play_audio_feedback_sound(SOUND_CURSOR);
+			return TRUE;
+		}
+
+	case HOST_SETUP_ROW_GAMETYPE:
+		if (activate)
+		{
+			if (text_field_editing(NULL))
+			{
+				text_field_end(TRUE);
+				host_setup.editing_kind = NONE;
+			}
+			host_gt.picker = TRUE;
+			host_gt.picker_from_lobby = FALSE;
+			host_setup.returning_from_picker = TRUE;
+			host_setup.return_row_kind = HOST_SETUP_ROW_GAMETYPE;
+			ui_play_audio_feedback_sound(SOUND_FORWARD);
+			return menu_tags_open(widget, event, HOST_MAP_GAMETYPE_SCREEN, widget_deleted);
+		}
+		{
+			long indices[MAXIMUM_GAMETYPES];
+			short last_used = 0;
+			short count = ui_widget_port_gametypes(indices, MAXIMUM_GAMETYPES, &last_used);
+			struct game_variant *cur_variant = edit_variant();
+			short cur = last_used, next, i;
+
+			if (count <= 1)
+				return FALSE;
+			if (cur_variant && cur_variant->human_readable_game_description[0])
+			{
+				for (i = 0; i < count; i++)
+				{
+					struct game_variant candidate;
+
+					if (playlist_profile_get(indices[i], &candidate) &&
+						!ustrcmp(candidate.human_readable_game_description, cur_variant->human_readable_game_description))
+					{
+						cur = i;
+						break;
+					}
+				}
+			}
+			next = (short)((cur + delta + count) % count);
+			gametype_setup_end();
+			if (!ui_widget_port_gametype_choose(indices[next]))
+			{
+				gametype_setup_begin();
+				return campaign_fail();
+			}
+			gametype_setup_begin();
+			ui_play_audio_feedback_sound(SOUND_CURSOR);
+			return TRUE;
+		}
+
+	case HOST_SETUP_ROW_NETWORK:
+	{
+		static short const modes[] =
+		{
+			_multiplayer_mode_host_internet,
+			_multiplayer_mode_host_lan,
+			_multiplayer_mode_host_local
+		};
+		short cur = server_settings_local_game() ? 2 : server_settings_internet_host() ? 0 : 1;
+		short count = (short)NUMBEROF(modes);
+		short next = (short)((cur + delta + count) % count);
+		short next_mode;
+
+		if (next == 2 && host_setup_has_remote_players())
+			next = (short)((next + delta + count) % count);
+		next_mode = modes[next];
+		if (next_mode != _multiplayer_mode_host_internet &&
+			host_setup.editing_kind == HOST_SETUP_ROW_PASSWORD && text_field_editing(NULL))
+		{
+			text_field_end(FALSE);
+			host_setup.editing_kind = NONE;
+		}
+		multiplayer.mode = next_mode;
+		multiplayer.last_host_mode = next_mode;
+		network_game_accept_remote_connections(next_mode != _multiplayer_mode_host_local);
+		p2p_set_hosting_allowed(next_mode == _multiplayer_mode_host_internet);
+		p2p_set_hosting_public(next_mode == _multiplayer_mode_host_internet && !server_settings_private());
+		ui_play_audio_feedback_sound(SOUND_CURSOR);
+		return TRUE;
+	}
+
 	case HOST_SETUP_ROW_GAME_NAME:
 		if (!activate)
 			return FALSE;
@@ -1365,7 +1676,27 @@ int pc_menu_host_setup_action(struct widget_instance *widget, struct event_recor
 			return TRUE;
 		}
 		gametype_setup_end();
-		menu_tags_back(widget, event, &widget_deleted);
+		if (host_setup.has_snapshot)
+		{
+			host_setup.has_snapshot = FALSE;
+			multiplayer.mode = host_setup.snap_mode;
+			multiplayer.last_host_mode = host_setup.snap_mode;
+			*server_settings_maximum_players_index() = host_setup.snap_max_players_index;
+			server_settings_private_set(host_setup.snap_private);
+			csmemcpy(multiplayer.game_name, host_setup.snap_game_name, sizeof(multiplayer.game_name));
+			csmemcpy(multiplayer.game_password, host_setup.snap_game_password, sizeof(multiplayer.game_password));
+			network_game_accept_remote_connections(multiplayer.mode != _multiplayer_mode_host_local);
+			p2p_set_hosting_allowed(multiplayer.mode == _multiplayer_mode_host_internet);
+			p2p_set_hosting_public(multiplayer.mode == _multiplayer_mode_host_internet && !server_settings_private());
+		}
+		if (host_setup.from_lobby)
+		{
+			host_setup.from_lobby = FALSE;
+			ui_play_audio_feedback_sound(SOUND_BACK);
+			ui_widget_port_switch(widget, LOBBY_NAME, &widget_deleted);
+		}
+		else
+			menu_tags_back(widget, event, &widget_deleted);
 		*deleted = widget_deleted;
 		return TRUE;
 	}
@@ -1378,15 +1709,38 @@ int pc_menu_host_setup_action(struct widget_instance *widget, struct event_recor
 		}
 		if (!server_start())
 			return FALSE;
-		menu_tags_open(widget, event, HOST_SETUP_LOBBY_SCREEN, &widget_deleted);
+		host_setup.has_snapshot = FALSE;
+		if (host_setup.from_lobby)
+		{
+			host_setup.from_lobby = FALSE;
+			ui_play_audio_feedback_sound(SOUND_FORWARD);
+			ui_widget_port_switch(widget, LOBBY_NAME, &widget_deleted);
+		}
+		else
+			menu_tags_open(widget, event, HOST_SETUP_LOBBY_SCREEN, &widget_deleted);
 		*deleted = widget_deleted;
 		return TRUE;
 	}
 	if (!strcmp(name, "host_setup row"))
-		return host_setup_step_row(widget, host_setup_action_index(row), 1, TRUE);
+	{
+		boolean result = host_setup_step_row(widget, event, host_setup_action_index(row), 1, TRUE, &widget_deleted);
+
+		*deleted = widget_deleted;
+		return result;
+	}
 	if (!strcmp(name, "host_setup left"))
-		return host_setup_step_row(widget, host_setup_action_index(row), -1, FALSE);
+	{
+		boolean result = host_setup_step_row(widget, event, host_setup_action_index(row), -1, FALSE, &widget_deleted);
+
+		*deleted = widget_deleted;
+		return result;
+	}
 	if (!strcmp(name, "host_setup right"))
-		return host_setup_step_row(widget, host_setup_action_index(row), 1, FALSE);
+	{
+		boolean result = host_setup_step_row(widget, event, host_setup_action_index(row), 1, FALSE, &widget_deleted);
+
+		*deleted = widget_deleted;
+		return result;
+	}
 	return FALSE;
 }

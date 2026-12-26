@@ -11,7 +11,7 @@ Windows DLLs with no Wine, built beside the game as libffx_vk_linux.so.
 Anywhere they are missing, the GPU has no FSR 4 (AMD's own check: the
 Radeon RX 6000, 7000 and 9000 series, and some of AMD's integrated GPUs),
 FSR 4's picture is found black where the view is not, or anything fails,
-FSR 3.1, ours (xgpu_vulkan_fsr.c), upscales as before. Render thread alone,
+FSR 4 is disabled (no upscaler; native fallback). Render thread alone,
 as the core.
 */
 
@@ -26,11 +26,18 @@ then asked for (device_make): else none of it changes the device */
 int xgpu_vulkan_fsr4_wanted(uint32_t vendor);
 /* (the device made) what of FSR 4's wants it was made with: the
 cooperative matrices' conversions (VK_EXT_cooperative_matrix_maintenance_1,
-which the bridge's shaders are told of) */
+which the bridge's shaders are told of), whether the device has integer dot
+products + FP16 (DP4A: RDNA 2/3/3.5/4, including Steam Deck / Van Gogh —
+FSR4L-i8 uses DP4A and zero cooperative matrix ops), and whether it is an
+integrated GPU (auto-selects FSR 4 Lite on AMD iGPUs such as Radeon 8060S and
+Steam Deck / Van Gogh unless overridden by HALO_FSR4_MODEL / FFXVK_FSR4_MODEL) */
 void xgpu_vulkan_fsr4_device(const struct xgpu_vulkan_fsr_device *device, VkPhysicalDevice physical,
-	int matrix_conversions);
+	int matrix_conversions, int has_dot, int integrated);
+/* whether AMD's DLLs and this GPU actually offer FSR 4 (checked once, instant
+0 when not wanted or no DLLs were found) */
+int xgpu_vulkan_fsr4_available(void);
 /* the window's view upscaled by FSR 4 into its destination; 0 where it is
-not (FSR 4 not here, or failed: FSR 3.1 then) */
+not (FSR 4 not here, or failed: linear blit fallback in xgpu_vulkan_fsr.c) */
 int xgpu_vulkan_fsr4_upscale(int window, const struct xgpu_vulkan_fsr_frame *frame);
 /* (the device idle) its contexts let go of; _stop: its check of its
 picture's readback alone (before the core's readbacks stop) */

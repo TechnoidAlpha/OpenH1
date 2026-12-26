@@ -43,7 +43,7 @@ from .ffmpeg_fetch import fetch_ffmpeg, ffmpeg_sources, ffmpeg_tree
 from .embed_assets import assets_file, hud_assets_build, hud_configure_inputs, server_ui_build
 from .linux_package import ROOT as REPO_ROOT, notices as release_notices
 from .ninja_syntax import Writer
-from .vulkan_build import VULKAN_DIR, fetch_vulkan_headers, host_vulkan_renderer
+from .vulkan_build import VULKAN_DIR, VULKAN_PT_DIR, fetch_vulkan_headers, host_vulkan_renderer
 
 PORT_DIR = Path("port/android")
 GUEST_ARCH_SCRIPT = Path("tools/guest_arch.py")
@@ -68,6 +68,7 @@ ZLIB_DEFINES = ("-DZ_PREFIX", "-Dz_errmsg=z_port_errmsg")
 MUSL_VERSION = "1.2.5"
 MUSL_DIR = THIRD_PARTY / f"musl-{MUSL_VERSION}"
 MUSL_URL = f"https://musl.libc.org/releases/musl-{MUSL_VERSION}.tar.gz"
+MUSL_FALLBACK_URL = f"https://deb.debian.org/debian/pool/main/m/musl/musl_{MUSL_VERSION}.orig.tar.gz"
 # (the download's SHA-256, and the tag's commit, when they were pinned)
 MUSL_SHA256 = "a9a118bbe84d8764da0ea0d28b3ab3fae8477fc7e4085d90102b8596fc7c75e4"
 # (as tools/windows_build.py's SDL_VERSION)
@@ -250,7 +251,7 @@ def fetch_third_party(third_party: Path = THIRD_PARTY) -> None:
     if not musl_dir.is_dir():
         print(f"Downloading {MUSL_URL}")
         archive = third_party / f"musl-{MUSL_VERSION}.tar.gz"
-        archive.write_bytes(download([MUSL_URL], MUSL_SHA256))
+        archive.write_bytes(download([MUSL_URL, MUSL_FALLBACK_URL], MUSL_SHA256))
         # (unpacked beside it and then moved, so that an interrupted unpacking
         # leaves no folder that a later configure would take as complete)
         unpacked = third_party / f"musl-{MUSL_VERSION}.unpacked"
@@ -341,7 +342,7 @@ def android_configure_inputs() -> List[Path]:
     # (app/src's folders, so that adding or removing a file there re-runs it)
     app_folders = [APP_SOURCES, *sorted(path for path in APP_SOURCES.rglob("*") if path.is_dir())]
     return [Path(__file__), GUEST_ARCH_SCRIPT, GUEST_TOOLCHAIN_SCRIPT, SDL_ANDROID_MOUSE_PATCH, SDL_WAYLAND_REFERENCE_PATCH, SDL_STEAMDECK_WATCHDOG_PATCH, PORT_DIR / "guest" / "runtime", PORT_DIR / "host",
-            LINUX_DIR / "src", Path("tools/vulkan_build.py"), VULKAN_DIR, *app_folders, *hud_configure_inputs()]
+            LINUX_DIR / "src", Path("tools/vulkan_build.py"), VULKAN_DIR, VULKAN_PT_DIR, *app_folders, *hud_configure_inputs()]
 
 
 def generate_guest_image(n: Writer, sln: Any, config: Dict[str, Any], *, arch: GuestArch, prefix: str, label: str,

@@ -71,6 +71,16 @@
   toolbar): outlines of glyphs of [Mobile Controls](https://kenney.nl/assets/mobile-controls)
   1.0 by Kenney (www.kenney.nl), CC0
   (`port/assets/touch/kenney-mobile-controls`).
+- **The path tracer's beach scans** (b30's sand, its ripples and drifts, and
+  its stones, made into `HALO_PT_BEACH_SCAN`'s files by `tools/beach_scan`):
+  CC0 scans from [Poly Haven](https://polyhaven.com). The ground: Aerial Beach
+  01 and Shell Floor 01 by Rob Tuytel, Sand 03 by Charlotte Baglioni, Damp
+  Beach Sand 02 and Low Tide Rocks by Dimitrios Savva, Coast Sand 04 by Rob
+  Tuytel and Dario Barresi. The stones: Namaqualand Stones 01 and
+  Namaqualand Rocks 01 by Greg Zaal and Jenelle van Heerden, Moon Rock 01
+  to 07 by Greg Zaal, Rico Cilliers and Jenelle van Heerden (01 also with
+  Dario Barresi), Stone 01 by Dario Barresi and Rico Cilliers, Rock 07 by
+  Jenelle van Heerden, Rock Moss Set 01 and 02 by Kless Gyzen.
 - **The additional controller button styles** (`port/assets/controller_buttons`,
   the Gamepads menu's button styles): supplied by chestahh (OpenCE), their
   original artist unverified.

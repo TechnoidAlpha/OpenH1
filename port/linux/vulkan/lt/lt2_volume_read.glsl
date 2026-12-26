@@ -10,6 +10,7 @@
 #define LT2_VOLUME_READ_GLSL
 
 #include "fog.glsl"
+#include "lt2_fog_sim.glsl"
 
 #define LT2_VOLUME_W 160
 #define LT2_VOLUME_H 90
@@ -26,12 +27,49 @@ float lt2_volume_z(float s, float near, float far)
     return near * pow(far / near, s / float(LT2_VOLUME_D));
 }
 
+// Canonical height-stratified outdoor aerosol density profile (single source of truth across
+// lt2_volume_grid.comp, lt2_volume_sun.comp, lt2_pt_volume.comp, and lt2_pt_media.glsl):
+//   above z_floor: rho(z) = rho_base + rho_ground * exp(-max(0, z - z_floor) / H)
+//   below z_floor: bounded smooth valley-basin enrichment up to +35% of rho_ground
+// Normalized so rho(z_floor) == 1.0; returns 1.0 identically when inactive (indoors / neutral).
+struct Lt2VolumeStrat
+{
+    float rho_base;
+    float rho_ground;
+    float inv_scale_h_log2;
+    float z_floor;
+    bool enabled;
+};
+
+Lt2VolumeStrat lt2_volume_strat_make(float strat_ground, float inv_scale_h, float z_floor)
+{
+    Lt2VolumeStrat st;
+    float sg = clamp(strat_ground, 0.0, 2.0);
+    float ih = clamp(inv_scale_h, 0.0, 0.5);
+    st.enabled = (sg > 1.0e-4) && (ih > 1.0e-5);
+    st.rho_base = st.enabled ? (1.0 / (1.0 + sg)) : 1.0;
+    st.rho_ground = st.enabled ? (1.0 - st.rho_base) : 0.0;
+    st.inv_scale_h_log2 = ih * 1.44269504;
+    st.z_floor = z_floor;
+    return st;
+}
+
+float lt2_volume_height_rho(float z_world, Lt2VolumeStrat st)
+{
+    if (!st.enabled)
+        return 1.0;
+    float dz = z_world - st.z_floor;
+    return dz >= 0.0
+        ? (st.rho_base + st.rho_ground * exp2(-dz * st.inv_scale_h_log2))
+        : (1.0 + 0.35 * st.rho_ground * (1.0 - exp2(dz * st.inv_scale_h_log2)));
+}
+
 vec4 lt2_volume_at(ivec2 pixel)
 {
     if (textureSize(lt2_float[LT2_VOLUME_GRID], 0).x != 4 * LT2_VOLUME_W)
         return vec4(0.0, 0.0, 0.0, 1.0);
     uvec4 words = lt2_fetch_uint(LT2_IMAGE_INPUTS, pixel);
-    if ((words.y & LT2_INPUT_PRESENT) == 0u || any(lessThan(pixel, pass.corners.xy)) ||
+    if (words.z == 0u || any(lessThan(pixel, pass.corners.xy)) ||
         any(greaterThanEqual(pixel, pass.corners.zw)))
         return vec4(0.0, 0.0, 0.0, 1.0);
     int last = LT2_VOLUME_ROWS - 1;
@@ -58,6 +96,20 @@ vec4 lt2_volume_at(ivec2 pixel)
         vec3 w = mix(vec3(1.0) - f, f, vec3(o));
         scattered += w.x * w.y * w.z * texelFetch(lt2_float[LT2_VOLUME_GRID],
             ivec2(2 * LT2_VOLUME_W + c.x, c.z * LT2_VOLUME_H + c.y), 0).rgb;
+    }
+    if (fog.planar.y > 1.0e-5 && lt2_pt_volume_active())
+    {
+        vec4 pt_vol = lt2_fetch(LT2_IMAGE_PT_VOLUME, pixel);
+        float T_pln = clamp(pt_vol.a, 0.0, 1.0);
+        vec3 S_pln = max(pt_vol.rgb, vec3(0.0));
+        vec4 open_dom = texelFetch(lt2_float[LT2_VOLUME_GRID], ivec2(LT2_VOLUME_FOG_TEXEL + 3, last), 0);
+        vec3 atm_col = texelFetch(lt2_float[LT2_VOLUME_GRID], ivec2(LT2_VOLUME_FOG_TEXEL + 5, last), 0).rgb;
+        float f_a = fog_coverage(fog, eye, p, z).x;
+        float e_a = fog_eye_share(fog, eye, open_dom.w);
+        float T_tot = (1.0 - f_a) * T_pln;
+        vec3 S_tot = atm_col * (f_a * (1.0 - (1.0 - e_a) * (1.0 - T_pln))) * max(scattered, vec3(0.0)) +
+            S_pln * (1.0 - e_a * f_a);
+        return vec4(max(S_tot, vec3(0.0)), T_tot);
     }
     return vec4(max(scattered, vec3(0.0)), fog_transmittance(fog, eye, p, z));
 }

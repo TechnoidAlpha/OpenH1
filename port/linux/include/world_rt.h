@@ -60,6 +60,10 @@ enum
 	tree's emitters alone (xgpu_stream.h's XGPU_WORLD_AO_INSTANCE_GLOW: no ray
 	meets them), lit by the frame's glows (halo_world_rt_glows) */
 	WORLD_RT_GLOW = 32,
+	/* fully active-camouflaged skinned object: posed by GPU skinning so
+	active-camo refraction renders the canonical refined mesh, while kept
+	out of opaque TLAS and opaque VisBuf (xgpu_stream.h's XGPU_WORLD_AO_INSTANCE_CAMO) */
+	WORLD_RT_CAMO = 64,
 	/* (a GLOW instance's pad) the structure's own additive surfaces (its
 	glows), still: lt2's bake lights them, not the objects' glow lights
 	(xgpu_stream.h's XGPU_WORLD_AO_INSTANCE_STILL_GLOW) */
@@ -96,9 +100,12 @@ enum
 	XGPU_WORLD_RT_POSES) */
 	WORLD_RT_POSES = 512,
 	/* the materials and textures' slots of a map (xgpu_stream.h's
-	XGPU_WORLD_RT_MATERIALS, _TEXTURES: slot 0 none) */
+	XGPU_WORLD_RT_MATERIALS, _TEXTURES: slot 0 none; guest map textures cap at
+	WORLD_RT_GUEST_TEXTURES so host-managed Track 4 bindless textures own
+	[640..1023] without colliding with guest slots [1..639]) */
 	WORLD_RT_MATERIALS = 4096,
-	WORLD_RT_TEXTURES = 512,
+	WORLD_RT_TEXTURES = 1024,
+	WORLD_RT_GUEST_TEXTURES = 640,
 	/* a model's details (world_rt_source_detail's: its levels, models.c's
 	NUMBER_OF_DETAIL_LEVELS_PER_MODEL, by model_detail.h's three rules, by
 	the choices of permutations its objects use, at most
@@ -211,6 +218,16 @@ struct world_rt_source_material
 	unsigned int transmission;
 };
 
+/* a part of a model's render mesh (world_rt_source_model_mesh): its vertex
+buffer's mirror ID (halo_world_rt_vb_id: 0 none), its first vertex in the
+concatenated mesh, and its vertex count */
+struct world_rt_source_part
+{
+	unsigned int vb_id;
+	unsigned int first_vertex;
+	unsigned int vertex_count;
+};
+
 /* a render mesh as the game has it: its counts (the first opaque_count
 triangles opaque, the rest alpha-tested; left_out the transparent ones not
 in it), and where the arrays are given (room for the counts a call without
@@ -223,16 +240,37 @@ struct world_rt_source_mesh
 	unsigned long (*triangles)[3];
 	unsigned short *triangle_materials;
 	struct world_rt_source_material *materials;
+	long part_count;
+	struct world_rt_source_part *parts;
 };
 
 /* a mesh as drawn as the renderer takes it (halo_world_rt_mesh; as
 xgpu_stream.h's struct xgpu_world_rt_mesh, _vertex, _material, laid out
 alike): the header, then the positions, corners, vertices, triangles'
-materials (two bytes each, padded to four) and the materials named first */
+materials (two bytes each, padded to four) and the materials named first;
+for rigid per-node model uploads whose header->pad[3] sets
+WORLD_RT_MESH_META_FLAG_RIGID_EXT, a versioned struct world_rt_rigid_ext
+follows immediately after the materials */
+#define WORLD_RT_MESH_META_MAGIC              0x5732u
+#define WORLD_RT_MESH_META_FLAG_FP            (1u << 16)
+#define WORLD_RT_MESH_META_FLAG_RIGID_EXT     (1u << 17)
+
+#define WORLD_RT_RIGID_EXT_MAGIC              0x52544E31u /* "RTN1" */
+#define WORLD_RT_RIGID_EXT_VERSION            1u
+#define WORLD_RT_RIGID_EXT_HAS_NODE_FROM_BIND (1u << 0)
+
 struct world_rt_mesh_header
 {
 	unsigned int vertex_count, triangle_count, opaque_count, material_count;
 	unsigned int pad[4];
+};
+struct world_rt_rigid_ext
+{
+	unsigned int magic;
+	unsigned int version;
+	unsigned int byte_length;
+	unsigned int flags;
+	float node_from_bind[12];
 };
 struct world_rt_vertex
 {
@@ -460,6 +498,32 @@ long world_rt_source_shard_mesh(short bsp_index, short pane, struct world_rt_sha
 /* whether a particle definition is a breakable surface's shard (its
 particles world_rt_source_shards') */
 int world_rt_source_shard_particle(long definition_index);
+/* ejected bullet/shell casings traced as 3D metallic meshes in PT mode
+(world_rt_casings_add): the four retail particle definitions (AR 7.62mm,
+Pistol .50 AE, Shotgun 8-gauge crimson/brass, Warthog .50 BMG) */
+enum
+{
+	WORLD_RT_CASING_NONE = 0,
+	WORLD_RT_CASING_AR = 1,
+	WORLD_RT_CASING_PISTOL = 2,
+	WORLD_RT_CASING_SHOTGUN = 3,
+	WORLD_RT_CASING_WARTHOG = 4,
+	WORLD_RT_CASING_KINDS = 4
+};
+struct world_rt_casing
+{
+	long definition_index;
+	float position[3];
+	float direction[3];
+	float rotation;
+	float radius;
+	float age;
+	unsigned int seed;
+	short kind;
+	short at_rest;
+};
+int world_rt_source_casing_kind(long definition_index);
+long world_rt_source_casings(struct world_rt_casing *casings, long most);
 /* the same's transparent surfaces the scene leaves out alone (those that
 let all light through: the additive ones, b40's energy column; world_rt.c's
 structure glows) */
@@ -584,6 +648,8 @@ change colour (stage 2's c0), D3DCOLOR words quantized as uploaded (FALSE:
 not a shader a model's draw evaluates, or no such object) */
 long world_rt_source_definition_shaders(long definition, long *shaders, long maximum);
 int world_rt_source_model_colours(long id, long shader, double game_time, unsigned int *si, unsigned int *cc);
+int world_rt_source_model_colours_with_shading(long id, long shader, double game_time,
+	struct world_rt_source_shading const *shading, unsigned int *si, unsigned int *cc);
 /* the frame's instances' colours (halo_world_rt_instance_colours; as
 xgpu_stream.h's XGPU_WORLD_AO_MESH_INSTANCE_COLOURS): a word pair per
 instance, in the instances' order (its entries' first word past the pairs,
@@ -649,6 +715,8 @@ struct xgpu_world_rt_weather): 0=none, 1=rain, 2=snow; flags bit 0 = 1P visor */
 #define WORLD_RT_WEATHER_RAIN 1u
 #define WORLD_RT_WEATHER_SNOW 2u
 #define WORLD_RT_WEATHER_FLAG_VISOR 1u
+#define WORLD_RT_WEATHER_FLAG_SKY_VALID 2u
+#define WORLD_RT_WEATHER_FLAG_SKY_VISIBLE 4u
 struct world_rt_weather
 {
 	unsigned int kind;
@@ -676,6 +744,7 @@ enum
 	WORLD_RT_BLAST_WRAITH = 3u,
 	WORLD_RT_BLAST_NEEDLER = 4u,
 	WORLD_RT_BLAST_VEHICLE = 5u,
+	WORLD_RT_BLAST_FRAG = 6u,
 };
 struct world_rt_blast
 {
@@ -691,6 +760,110 @@ unsigned int world_rt_source_blasts(struct world_rt_blast *blasts, unsigned int 
 void world_rt_source_blasts_reset(void);
 void halo_world_rt_blast(float x, float y, float z, float cutoff_radius, float damage_upper,
 	char const *effect_name, char const *damage_name);
+/* unified 3D emissive & volumetric effect primitives (xgpu_stream.h's
+XGPU_WORLD_AO_MESH_VOL_EFFECTS, struct xgpu_world_rt_vol_effect): up to
+WORLD_RT_VOL_EFFECTS active capsules, beams, smoke tubes, and arcs per frame */
+#define WORLD_RT_VOL_EFFECTS 512u
+enum
+{
+	WORLD_RT_VOL_EFFECT_CAPSULE = 0u,
+	WORLD_RT_VOL_EFFECT_BEAM = 1u,
+	WORLD_RT_VOL_EFFECT_SMOKE_TUBE = 2u,
+	WORLD_RT_VOL_EFFECT_ARC = 3u,
+};
+#define WORLD_RT_VOL_EFFECT_FLAG_FIRST_PERSON (1u << 8)
+#define WORLD_RT_VOL_EFFECT_FLAG_TURBULENT    (1u << 9)
+#define WORLD_RT_VOL_EFFECT_FLAG_ADDITIVE     (1u << 10)
+struct world_rt_vol_effect
+{
+	float p0[3];
+	float r0;
+	float p1[3];
+	float r1;
+	float color0[3];
+	float alpha0;
+	float color1[3];
+	float alpha1;
+	unsigned int kind_flags;
+	unsigned int seed;
+	float phase;
+	float param;
+};
+void halo_world_rt_vol_effects(struct world_rt_vol_effect const *effects, unsigned int count);
+unsigned int world_rt_source_vol_effects(struct world_rt_vol_effect *effects, unsigned int maximum);
+void world_rt_source_vol_effects_reset(void);
+/* world-space path-traced PBR fluid blood decals (xgpu_stream.h's
+XGPU_WORLD_AO_MESH_BLOOD_DECALS, struct xgpu_world_rt_blood_decal) */
+#define WORLD_RT_BLOOD_DECALS 512u
+enum
+{
+	WORLD_RT_BLOOD_HUMAN = 0u,
+	WORLD_RT_BLOOD_ELITE = 1u,
+	WORLD_RT_BLOOD_GRUNT = 2u,
+	WORLD_RT_BLOOD_HUNTER = 3u,
+	WORLD_RT_BLOOD_HUNTER_GLOW = 4u,
+	WORLD_RT_BLOOD_FLOOD = 5u,
+	WORLD_RT_BLOOD_JACKAL = 6u
+};
+#define WORLD_RT_BLOOD_FLAG_SMEAR (1u << 8)
+#define WORLD_RT_BLOOD_FLAG_BOOTPRINT (1u << 9)
+#define WORLD_RT_BLOOD_FLAG_BOOT_RIGHT (1u << 10)
+#define WORLD_RT_BLOOD_FLAG_TIRE (1u << 11)
+struct world_rt_blood_decal
+{
+	float pos[3];
+	float radius;
+	float normal[3];
+	float age_sec;
+	float tangent[3];
+	float aspect;
+	unsigned int species_flags;
+	unsigned int seed;
+	float intensity;
+	float slab_depth;
+};
+void halo_world_rt_blood_decals(struct world_rt_blood_decal const *decals, unsigned int count);
+/* Hillaire (EGSR 2020) physical atmosphere & volumetric cloud skybox parameters
+(xgpu_stream.h's XGPU_WORLD_AO_MESH_SKY_ATMO, struct xgpu_world_rt_sky_atmo) */
+#define WORLD_RT_SKY_ATMO_FLAG_ON 1u
+#define WORLD_RT_SKY_ATMO_FLAG_CLOUDS 2u
+#define WORLD_RT_SKY_ATMO_FLAG_NIGHT 4u
+#define WORLD_RT_SKY_ATMO_FLAG_OVERCAST 8u
+#define WORLD_RT_SKY_ATMO_FLAG_HAS_SUN 16u
+#define WORLD_RT_SKY_ATMO_ARCHETYPE_SHIFT 8u
+#define WORLD_RT_SKY_ATMO_ARCHETYPE_MASK 15u
+#define WORLD_RT_SKY_ATMO_ARCH_TEMPERATE 0u
+#define WORLD_RT_SKY_ATMO_ARCH_TROPICAL 1u
+#define WORLD_RT_SKY_ATMO_ARCH_DESERT 2u
+#define WORLD_RT_SKY_ATMO_ARCH_TWILIGHT 3u
+#define WORLD_RT_SKY_ATMO_ARCH_ALPINE 4u
+#define WORLD_RT_SKY_ATMO_ARCH_SWAMP 5u
+struct world_rt_sky_atmo
+{
+	unsigned int enabled_flags;
+	unsigned int sky_gen;
+	float time_sec;
+	float night_factor;
+	float sun_dir[3];
+	float sun_angular_radius;
+	float sun_color[3];
+	float sun_power;
+	float ambient_tint[3];
+	float ambient_power;
+	float horizon_fog_color[3];
+	float fog_density;
+	float rayleigh_scale;
+	float mie_scale;
+	float ozone_scale;
+	float mie_g;
+	float cloud_coverage;
+	float cloud_density;
+	float cloud_altitude;
+	float cloud_thickness;
+	float cloud_tint[3];
+	float wind_speed;
+};
+void halo_world_rt_sky_atmo(struct world_rt_sky_atmo const *atmo);
 /* a definition's nodes (at most WORLD_RT_NODES), its bounding sphere in
 its model's space (centre, radius) and whether it is an item (a weapon,
 equipment or garbage); 0 if it has none */

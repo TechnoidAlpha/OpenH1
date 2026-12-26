@@ -303,6 +303,10 @@ right step through, sideways (its port flag wheel_sideways) */
 unsigned char ui_widget_port_wheel_sideways(long flags);
 /* the screen's pixels to the Xbox's one (port/linux/src/d3d8_device.c) */
 float halo_screen_scale(void);
+/* active-camouflage object datum handle active during rasterizer_active_camouflage_draw
+(0 outside; encoded into draw uniforms so the Vulkan host can substitute the canonical
+posed refined RT skinned mesh instead of Halo's low-poly stock VB: port/linux/src/d3d8_device.c) */
+void halo_camo_object_key(unsigned long key);
 /* the number of the last visibility test ended (D3DDevice_EndVisibilityTest;
 0: none), which D3DDevice_GetVisibilityTestResult gives as the time stamp
 of the test a slot's count is of (port/linux/src/d3d8_device.c) */
@@ -317,6 +321,7 @@ int d3d8_visibility_rays(unsigned long index, float const eye[3], float const co
 /* whether the light-transport pass lights the frame (display.ray_traced_
 lighting with ray queries: port/linux/game/lt_lights.c) */
 int lt_lights_pass_on(void);
+int world_rt_source_effects_extract(float const eye[3], float const forward[3], float const up[3]);
 /* the viewport's depth range (D3DVIEWPORT8's MinZ and MaxZ), the rest of
 it kept, and the range it had in previous (NULL: not wanted): a range in
 the last step before 1 draws behind everything drawn, still clipped at the
@@ -438,6 +443,7 @@ port/linux/src/d3d8_device.c): query fitted params for a sky shader and bind
 them into draw_material[0..7] around its draw (NULL to clear) */
 int sky_planets_shader_params(const void *shader, float out_params[8]);
 void halo_sky_planet_draw(const float params[8]);
+void halo_decal_blood_draw(int sprite_seed);
 /* (display.ray_traced_lighting) the sky render_sky draws for the light
 pass's sky light where the view sees none (lt_lights.c: the level's sky,
 the one its light list's suns are of), NONE where none is (the pass off,
@@ -496,7 +502,7 @@ void halo_effect_soft(int soft);
 int halo_soft_effects_drawn(void);
 /* the renderer draws display.contact_shadows (d3d8_device.c: Vulkan's) */
 int halo_contact_shadows_drawn(void);
-/* display.temporal_aa "fsr": the renderer upscales with AMD FSR (port/linux/src/d3d8_device.c) */
+/* display.temporal_aa "fsr": the renderer upscales with AMD FSR 4 (port/linux/src/d3d8_device.c) */
 int halo_temporal_upscale_drawn(void);
 /* display.temporal_aa "dlss": the renderer upscales with NVIDIA DLSS (its
 module beside the game, an NVIDIA GPU: port/linux/src/d3d8_device.c) */
@@ -713,12 +719,53 @@ surface lighting (either during the single pre-pass walk or after it), so
 opaque-only objects' classic 2001 Xbox CPU lighting in render_objects.c is
 unused by material_draw.frag and compose.frag (port/linux/src/d3d8_device.c) */
 int halo_world_rt_pt_opaque_lit(void);
+/* whether Mode 2 VisBuf PT owns primary opaque world models (rt.meshes[] via
+lt2_visbuf) for the current primary window, so redundant opaque D3D8 MODELS
+submission can be evicted while preserving active-camo, transparent/decal
+parts, modifier shields, mirrors, Photo Mode, and first-person weapons
+(port/linux/src/d3d8_device.c; kill-switch HALO_PT_SKIP_D3D8_MODELS=0) */
+int halo_world_rt_pt_skip_d3d8_models(void);
+/* whether Mode 2 VisBuf PT owns primary opaque BSP structure visibility
+(lt2_visbuf) for the current primary window, so redundant D3D8
+structure_render_materials() submission can be evicted at the guest
+(port/linux/src/d3d8_device.c; kill-switch HALO_PT_COLLAPSE_D3D8=0) */
+int halo_world_rt_pt_skip_d3d8_bsp(void);
+/* whether pure PT physical water optics (lt2_pt_water_under.comp +
+lt2_pt_ser_water.rgen) own underwater Snell refraction and far-horizon
+atmospheric extinction for the current primary window, so redundant legacy
+D3D8 water_fog_beyond_world and water_refraction passes can be evicted while
+preserving water bumpmap ripples, Fresnel alpha mask, base tint, depth, and
+HALO_RT_REFLECTION_WATER layer + composite (port/linux/src/d3d8_device.c;
+kill-switch HALO_PT_SKIP_D3D8_WATER=0) */
+int halo_world_rt_pt_skip_d3d8_water(void);
+/* per-object toggle telling rasterizer_xbox_models.c to evict opaque D3D8
+model part draws and defer bone/lighting constant uploads for a VisBuf-owned
+world model while still submitting transparent parts, alpha-blended decals,
+and active modifier shields (source/rasterizer/xbox/rasterizer_xbox_models.c) */
+void rasterizer_models_pt_skip_opaque_set(int skip);
+/* whether a model's modifier_shader (e.g. energy shield plasma) will actually
+emit transparent geometry for the current animation function values
+(source/rasterizer/xbox/rasterizer_xbox_models.c) */
+int rasterizer_model_modifier_shader_active(void const *modifier_shader, float const *function_values);
 /* whether a tagged BSP lightmap draw during the world_ao pre-pass walk will
 be dropped by compose_left_out (its material draw supplies the pre-pass
 inputs instead), so the lightmap draw's D3D8/shader setup can be skipped
 early while keeping untagged shaders' twins intact
 (port/linux/src/d3d8_device.c) */
 int halo_world_rt_prepass_lightmap_skips(void const *shader, short permutation);
+/* whether the single-walk world_ao pre-pass can skip the entire guest
+structure_render_lightmaps() BSP walk because the material pass replaces
+all BSP lightmap draws (port/linux/game/world_rt.c) */
+int world_rt_skip_prepass_lightmaps(void);
+/* passes the window's camera basis into world_ao before world_ao_prepass_begin
+so the backend can run frustum-aware RT skinning ahead of Mode 0 G-buffer
+rasterization (port/linux/game/world_ao.c) */
+void world_ao_prepass_camera(float const camera[4][4]);
+/* whether the current fog-screen pass needs the environment BSP walk
+(source/rasterizer/xbox/rasterizer_xbox_environment_fog.c): 0 skip (no active
+fog screen, environment multipass off, or compose already received its ramp
+draw), 1 full pass, 2 single-chunk probe for RT/PT compose */
+int rasterizer_environment_fog_screen_draws_environment(void);
 /* injects a circular expanding water impact ripple into the live RT water wake
 ring buffer for projectile splashes and explosions near/in water
 (port/linux/game/world_rt_game.c); render-only, no-op when RT wakes are off */
@@ -728,6 +775,31 @@ blasts ring buffer for AOE detonations on land, air, and water
 (port/linux/game/world_rt_game.c); render-only */
 void halo_world_rt_blast(float x, float y, float z, float cutoff_radius, float damage_upper,
 	char const *effect_name, char const *damage_name);
+/* unified GPU 3D emissive & volumetric effects (port/linux/game/world_rt_game.c):
+returns 1 when the given active light volume, contrail instance, or lightning widget
+was cleanly emitted into LT2_BUFFER_VOL_EFFECTS this frame so its classic 2D billboard
+/ ribbon / strip draw is skipped without double-drawing */
+int halo_world_rt_vol_light_volume_replaced(long object_index, long light_volume_index);
+int halo_world_rt_vol_contrail_replaced(long contrail_index, short instance_index);
+int halo_world_rt_vol_lightning_replaced(long object_index, long widget_index);
+/* read-only accessors for world_rt_game.c (source/objects/widgets/light_volumes.c, lightning.c) */
+long light_volume_port_definition_index(long light_volume_index);
+/* world-space path-traced PBR blood collector (source/rasterizer/xbox/rasterizer_xbox_decals.c):
+reads live blood decals from global_decal_data + cached quad geometry into out_decals
+(struct world_rt_blood_decal[maximum]) and marks classic 2D blood quads suppressed for this frame */
+unsigned int rasterizer_decals_port_collect_blood_pbr(void *out_decals, unsigned int maximum, int enable);
+int lightning_port_extract_arcs(
+	long object_index,
+	long widget_index,
+	float (*out_p0)[3],
+	float (*out_p1)[3],
+	float *out_r0,
+	float *out_r1,
+	float (*out_color0)[4],
+	float (*out_color1)[4],
+	float *out_jitter,
+	unsigned int *out_seed,
+	int max_segments);
 /* render-only ray/segment and area-of-effect impulses against settled or awake
 ragdoll limbs (port/linux/game/ragdolls.c): wakes and kicks visible ragdolls
 whose simulated pose has drifted from Halo's frozen death-animation hitboxes

@@ -1,0 +1,389 @@
+// Wavefront PT Stage 2A: Dedicated Primary Bounce RayGen & Compaction.
+// Pure ALU compute pass (ZERO rayQueryEXT, ZERO lamps/BVH/ReGIR/sun/changing lights).
+// Dispatched with nobarrier concurrently alongside Stage 1C (lt2_pt_wf_di_vis.comp) so
+// RT-core shadow traversal overlaps ALU bounce ray generation & compaction.
+//
+// In 2x1 checkerboard half-res mode (!SPEC_RR && half_res_buf && checker && !quad_di),
+// workgroups are split into even-row (100% anchor, 0% warp divergence, 4x denser
+// WF_IMG_HALF_SURF_CURR reads) and odd-row bands; odd-row workgroups containing only
+// sky / matte static BSP early-exit in ~10 cycles without touching PT_MAT, PIXEL_MAP,
+// or ray-compaction atomics, while preserving exact odd-row mirrors, smooth chrome,
+// foliage, and model/glossy pixel-map flags for reblur_temporal & resolve.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_vote : require
+#extension GL_KHR_shader_subgroup_shuffle : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
+#define WF_HAVE_FP16 1
+#define LT2_OWN uvec4 seed; ivec4 full_corners; ivec4 read; uvec4 wf;
+#include "lt2_common.glsl"
+#include "lt2_material.glsl"
+#define WF_NO_PRIMARY_VIS
+#include "lt2_pt_wf_common.glsl"
+#define WF_QUEUE_BUCKETS WF_RAY_BUCKETS
+#include "lt2_pt_wf_budget.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+// Specialization constant bitmask (xgpu_vulkan_lt2.c "@<hex>"):
+//   bit 0 (1): PRIM_RAD      - skip non-anchor matte/sky WF_BUF_PIXEL_MAP writes
+//   bit 1 (2): RAY_SORT      - compile 128-bin global ray-sort histogram path
+//   bit 2 (4): RR            - compile DLSS-RR path (disables half-res row-split)
+//   bit 3 (8): QUAD_HALF_MAT - Wave 61A: quad_di + compact WF_IMG_HALF_MAT (0 DI_SURF_CURR, 0 PT_MAT reads)
+layout(constant_id = 0) const uint LT2_SPEC_FLAGS = 0xFFFFFFFFu;
+#define SPEC_PRIM_RAD      ((LT2_SPEC_FLAGS & 1u) != 0u)
+#define SPEC_RAY_SORT      ((LT2_SPEC_FLAGS & 2u) != 0u)
+#define SPEC_RR            ((LT2_SPEC_FLAGS & 4u) != 0u)
+#define SPEC_QUAD_HALF_MAT ((LT2_SPEC_FLAGS & 0x80000008u) == 8u)
+
+#ifndef WF_READ_FLAG_ADAPTIVE_BOUNCE
+#define WF_READ_FLAG_ADAPTIVE_BOUNCE 16384
+#endif
+#ifndef WF_READ_FLAG_ADAPTIVE_QUAD
+#define WF_READ_FLAG_ADAPTIVE_QUAD   32768
+#endif
+
+shared uint s_bucket_base[WF_RAY_BUCKETS];
+shared uint s_hist[WF_RAY_SORT_BINS];
+shared uint s_sg_odd[4];
+shared uint s_sg_any[4];
+
+#define PT_DI_NEED_BOUNCE
+#include "pt_di_core.glsl"
+
+// Kulla-Conty / Turquin multiscatter GGX energy compensation for primary glossy bounce rays:
+//   M_ms = 1 + F0 * (1 / E_ss(NoV, roughness) - 1)
+// Recovers single-scatter GGX specular energy loss on rough metals & glossy dielectrics
+// without double-counting ReSTIR Specular (which stores unweighted radiance in WF_IMG_SPEC_INIT_RAD).
+void bounce_apply_ggx_multiscatter(vec3 f_ms, inout uvec4 r_pack, inout uint r_w1)
+{
+    if ((r_pack.x & (WF_RAY_FLAG_SPECULAR | WF_RAY_FLAG_DELTA)) != WF_RAY_FLAG_SPECULAR)
+        return;
+    vec2 w_rg = unpackHalf2x16(r_pack.w);
+    vec2 w_b_cy = unpackHalf2x16(r_w1);
+    vec3 w_comp = clamp(vec3(w_rg, w_b_cy.x) * f_ms, vec3(0.0), vec3(65504.0));
+    r_pack.w = packHalf2x16(w_comp.rg);
+    r_w1 = packHalf2x16(vec2(w_comp.b, w_b_cy.y));
+}
+
+// Wave 43A: Decode primary surface vertex from MALL-hot 8 B/px WF_IMG_HALF_MAT (4.15 MB @ 1080p)
+// instead of 2x2-strided 16 B/px full-res WF_IMG_PT_MAT (33.18 MB, 4x cache-line overfetch).
+// Only lazily queries WF_IMG_PT_MAT.y[30] on two-sided / rough-dielectric non-FP pixels that could
+// carry thin-sheet foliage transmission (0% on indoor BSP, FP weapons, and metallic/glossy surfaces).
+bool bounce_primary_vertex_from_surf(ivec2 pixel, ivec2 half_px, bool use_half_mat, uvec4 surf, out PtVertex v)
+{
+    if (surf.z == 0u)
+        return false;
+    if (!use_half_mat)
+    {
+        uvec4 w_unused, g_unused;
+        return wf_primary_vertex_from_surf(pixel, surf, v, w_unused, g_unused);
+    }
+    if ((surf.y & WF_SURF_FLAG_HAS_MAT) == 0u)
+    {
+        uvec4 w_unused, g_unused;
+        return wf_primary_vertex_surf_only(pixel, surf, v, w_unused, g_unused);
+    }
+    float depth = uintBitsToFloat(surf.z);
+    if (!(depth > 0.0) || isnan(depth) || isinf(depth))
+        return false;
+    uvec2 hmat = lt2_fetch_uint(WF_IMG_HALF_MAT, half_px).xy;
+    bool two_sided = wf_surf_two_sided(surf);
+    v.owner = surf.w;
+    vec3 ray_dir = lt2_pixel_ray(pixel, v.owner);
+    v.p = pass.camera[0].xyz + ray_dir * depth;
+    v.v = -ray_dir;
+    v.face = lt2_unfold(unpackSnorm2x16(surf.x));
+    if (any(isnan(v.face)) || any(isinf(v.face)) || !(dot(v.face, v.face) > 1.0e-8))
+        v.face = v.v;
+    float fv = dot(v.face, v.v);
+    if (fv < 0.0)
+        v.face = two_sided ? -v.face : normalize(v.face + v.v * (0.02 - fv));
+    if ((hmat.x & 0x80000000u) == 0u)
+        return false;
+    vec2 oct_base = unpackSnorm4x8(surf.y >> 16u).xy;
+    vec2 oct_fine = vec2(float((hmat.x >> 24u) & 0x7Fu), float((hmat.y >> 24u) & 0x7Fu));
+    v.n = lt2_unfold(clamp(oct_base + (oct_fine - 64.0) * (1.0 / (124.0 * 127.0)), -1.0, 1.0));
+    if (any(isnan(v.n)) || any(isinf(v.n)) || !(dot(v.n, v.n) > 1.0e-8))
+        v.n = v.face;
+    float nv = dot(v.n, v.v);
+    if (nv <= 0.0)
+        v.n = normalize(v.n + v.v * (0.02 - nv));
+    if (dot(v.n, v.face) <= 0.0)
+        v.n = v.face;
+    vec3 s_f0 = unpackUnorm4x8(hmat.x).rgb;
+    vec3 s_f90 = unpackUnorm4x8(hmat.y).rgb;
+    v.f0 = s_f0 * s_f0;
+    v.f90 = s_f90 * s_f90;
+    v.roughness = wf_surf_roughness(surf);
+    v.instance = 0xffffffffu;
+    v.triangle = LT2_BAKE_NO_TRIANGLE;
+    v.diffuse = vec3(1.0);
+    v.cone = vec2(max(depth * 2.0 / max(float(pass.size.y), 1.0), 1.0e-4), 0.0);
+    // Wave 61A: is_foliage is packed directly in WF_IMG_HALF_MAT.y[31] by di_fused_decoupled
+    // (eliminating the cold full-res WF_IMG_PT_MAT read completely on half-res anchors).
+    v.foliage = (hmat.y & 0x80000000u) != 0u;
+    v.foliage_trans = v.foliage ? wf_decode_foliage_trans(pixel) : 0.0;
+    v.glint = false;
+    return true;
+}
+
+void main()
+{
+    bool checker = SPEC_QUAD_HALF_MAT ? true : ((own.seed.w & WF_FLAG_CHECKER_DI) != 0u);
+    bool quad_di = SPEC_QUAD_HALF_MAT ? true : ((own.seed.w & WF_FLAG_QUAD_DI) != 0u);
+    bool half_res_buf = SPEC_QUAD_HALF_MAT ? true : (!SPEC_RR && (own.seed.w & WF_FLAG_HALF_RES_BUF) != 0u);
+    bool ray_sort = SPEC_RAY_SORT && (own.seed.w & WF_FLAG_RAY_SORT) != 0u;
+    bool restir_gi = (own.seed.w & WF_FLAG_RESTIR_GI) != 0u;
+    bool restir_spec = (own.seed.w & WF_FLAG_RESTIR_SPEC) != 0u;
+    ivec2 half_size = (pass.rectangle.zw - pass.rectangle.xy + 1) >> 1;
+    bool row_split = !SPEC_QUAD_HALF_MAT && half_res_buf && checker && !quad_di;
+
+    ivec2 pixel;
+    ivec2 half_px = ivec2(0);
+    bool in_stripe;
+    bool is_odd_wg = false;
+    bool use_half_surf = false;
+    if (quad_di)
+    {
+        uvec2 swz_wg = wf_swizzle_wg(gl_WorkGroupID.xy, gl_NumWorkGroups.xy);
+        uvec2 swz_gid = swz_wg * gl_WorkGroupSize.xy + gl_LocalInvocationID.xy;
+        half_px = ivec2(swz_gid);
+        pixel = min(pass.rectangle.xy + (half_px << 1) + wf_quad_offset(own.seed.x), pass.rectangle.zw - 1);
+        in_stripe = (half_px.x < half_size.x && half_px.y < half_size.y);
+        use_half_surf = true;
+    }
+    else if (row_split)
+    {
+        int stripe_rows = int(own.wf.y) - int(own.wf.x);
+        uint even_wg_y = ((uint(stripe_rows + 1) >> 1u) + 7u) >> 3u;
+        is_odd_wg = gl_WorkGroupID.y >= even_wg_y;
+        uint odd_wg_y = max(gl_NumWorkGroups.y - even_wg_y, 1u);
+        uvec2 band_wg = is_odd_wg
+            ? uvec2(gl_WorkGroupID.x, gl_WorkGroupID.y - even_wg_y)
+            : gl_WorkGroupID.xy;
+        uvec2 band_num = uvec2(gl_NumWorkGroups.x, is_odd_wg ? odd_wg_y : even_wg_y);
+        uvec2 swz_wg = wf_swizzle_wg(band_wg, band_num);
+        uvec2 swz_gid = swz_wg * gl_WorkGroupSize.xy + gl_LocalInvocationID.xy;
+        int px_y = int(own.wf.x) + int(swz_gid.y) * 2 + (is_odd_wg ? 1 : 0);
+        int px_par = wf_checker_parity(px_y, own.seed.x);
+        pixel = ivec2(pass.rectangle.x + (int(swz_gid.x) << 1) + px_par, px_y);
+        in_stripe = (pixel.x < pass.rectangle.z && px_y < int(own.wf.y));
+        half_px = ivec2(int(swz_gid.x), int(swz_gid.y));
+        use_half_surf = !is_odd_wg;
+    }
+    else
+    {
+        uvec2 swz_wg = wf_swizzle_wg(gl_WorkGroupID.xy, gl_NumWorkGroups.xy);
+        uvec2 swz_gid = swz_wg * gl_WorkGroupSize.xy + gl_LocalInvocationID.xy;
+        int px_y = int(swz_gid.y) + int(own.wf.x);
+        int px_par = checker ? wf_checker_parity(px_y, own.seed.x) : 0;
+        pixel = checker
+            ? ivec2(pass.rectangle.x + (int(swz_gid.x) << 1) + px_par, px_y)
+            : ivec2(int(swz_gid.x) + pass.rectangle.x, px_y);
+        in_stripe = (pixel.x < pass.rectangle.z && px_y < int(own.wf.y));
+    }
+
+    bool is_anchor = SPEC_QUAD_HALF_MAT ? true : (quad_di || (row_split ? !is_odd_wg : wf_gi_half_anchor(pixel)));
+    bool use_half_mat = SPEC_QUAD_HALF_MAT ? true : (use_half_surf && (own.read.w & WF_READ_FLAG_HALF_MAT) != 0);
+    uvec4 surf0 = uvec4(0u);
+    uint pmap_hint = 0u;
+    if (in_stripe)
+    {
+        surf0 = (SPEC_QUAD_HALF_MAT || use_half_surf)
+            ? lt2_fetch_uint(WF_IMG_HALF_SURF_CURR, half_px)
+            : lt2_fetch_uint(WF_IMG_DI_SURF_CURR, pixel);
+        if (!half_res_buf || is_anchor)
+            pmap_hint = lt2_buffers[WF_BUF_PIXEL_MAP].words[wf_pmap_index(pixel)];
+    }
+
+    bool odd_fast_ok = is_odd_wg && SPEC_PRIM_RAD &&
+        (own.seed.w & (WF_FLAG_PRIM_RAD | WF_FLAG_PLAYABLE)) == (WF_FLAG_PRIM_RAD | WF_FLAG_PLAYABLE) &&
+        pass.size.w == 0 && own.seed.y > 0u && restir_gi;
+    bool need_odd = true;
+    if (odd_fast_ok)
+    {
+        need_odd = in_stripe && surf0.z != 0u && !(surf0.w == 0u && (surf0.y & 0x8060u) == 0u);
+        bool sg_odd = subgroupAny(need_odd);
+        if (gl_SubgroupSize < 64u)
+        {
+            if (subgroupElect())
+                s_sg_odd[gl_SubgroupID] = sg_odd ? 1u : 0u;
+            barrier();
+            uint any_o = s_sg_odd[0] | s_sg_odd[1];
+            if (gl_NumSubgroups > 2u)
+                any_o |= s_sg_odd[2] | s_sg_odd[3];
+            if (any_o == 0u)
+                return;
+        }
+        else if (!sg_odd)
+        {
+            return;
+        }
+    }
+
+    uint ray_count = 0u;
+    uint samples = 0u;
+    uint ray_bucket = WF_RAY_BUCKETS - 1u;
+    bool is_fp_pixel = false;
+    bool gi_eligible = false;
+    bool spec_eligible = false;
+    bool rough_spec_fold = false;
+    bool zero_spec_draw = false;
+    bool saw_sky = false;
+    bool skip_pmap = false;
+    uint di_hist_M_lane = 0u;
+    vec3 origin = vec3(0.0);
+    // Uninitialized until bounce raygen emits rays so compiler avoids live VGPR bloat.
+    uvec4 r0, r1, r2;
+    uint r0_w1, r1_w1, r2_w1;
+
+    if (in_stripe)
+    {
+        if (odd_fast_ok && !need_odd)
+        {
+            saw_sky = (surf0.z == 0u);
+            skip_pmap = !saw_sky;
+        }
+        else
+        {
+            PtVertex v;
+            bool present = (surf0.z != 0u) &&
+                bounce_primary_vertex_from_surf(pixel, half_px, use_half_mat, surf0, v);
+            if (!present)
+            {
+                saw_sky = true;
+            }
+            else
+            {
+                skip_pmap = (surf0.w == 0u && (surf0.y & 0x8060u) == 0u && !is_anchor);
+                uint di_hist_M = (!half_res_buf || is_anchor) ? (pmap_hint & 0x1Fu) : 0u;
+                di_hist_M_lane = di_hist_M;
+                bool gi_defer_px = (!half_res_buf || is_anchor) && ((pmap_hint & 0x20u) != 0u);
+                origin = wf_primary_origin_from_ray(v.p, v.v, uintBitsToFloat(surf0.z), v.face, v.owner);
+                di_emit_bounce_rays(v, origin, pixel, checker, quad_di, restir_gi, restir_spec, ray_sort,
+                    false, gi_defer_px, di_hist_M,
+                    ray_count, samples, ray_bucket, is_fp_pixel, gi_eligible, spec_eligible,
+                    rough_spec_fold, zero_spec_draw, r0, r1, r2, r0_w1, r1_w1, r2_w1);
+                if (ray_count > 0u && v.roughness > 0.02 &&
+                    any(greaterThan(v.f0, vec3(0.01))) &&
+                    !all(equal(min(v.f0, v.f90), vec3(1.0))))
+                {
+                    float sample_r = spec_eligible ? max(v.roughness, 0.10) : v.roughness;
+                    float nv = clamp(dot(v.n, v.v), 0.0, 1.0);
+                    vec3 f_ms = pt_kulla_conty_factor(v.f0, sample_r, nv);
+                    bounce_apply_ggx_multiscatter(f_ms, r0, r0_w1);
+                    if (ray_count >= 2u) bounce_apply_ggx_multiscatter(f_ms, r1, r1_w1);
+                    if (ray_count >= 3u) bounce_apply_ggx_multiscatter(f_ms, r2, r2_w1);
+                }
+            }
+        }
+    }
+
+    // Transport-decoupled adaptive diffuse for compute wavefront (AMD / ReBLUR & non-SER RR):
+    // 100% of specular reflection rays, 1P weapons, moving objects (owner != 0), foliage,
+    // disocclusions (M < 8), and geometric/material edges stay strict 1.00 spp. Only converged
+    // single-ray static world DIFFUSE GI draws sub-sample to 0.50 spp (M >= 8) or 0.25 spp
+    // Gray-code quad (M >= 14), verified in-wave via subgroupShuffleXor (0 LDS, 0 barriers).
+    if (!SPEC_QUAD_HALF_MAT && !checker && !quad_di && !restir_gi && !restir_spec &&
+        (own.read.w & WF_READ_FLAG_ADAPTIVE_BOUNCE) != 0 &&
+        (own.seed.w & WF_FLAG_PLAYABLE) != 0u && pass.size.w == 0 && gl_SubgroupSize >= 32u)
+    {
+        bool adaptive_quad = (own.read.w & WF_READ_FLAG_ADAPTIVE_QUAD) != 0;
+        bool is_single_diff = in_stripe && ray_count == 1u && samples == 1u &&
+            (r0.x & WF_RAY_FLAG_SPECULAR) == 0u && surf0.w == 0u && (surf0.y & 0x8000u) == 0u;
+        ivec2 rel = pixel - pass.rectangle.xy;
+        ivec2 qoff = wf_quad_offset(own.seed.x);
+        bool is_quad_active = ((rel.x & 1) == qoff.x) && ((rel.y & 1) == qoff.y);
+        bool is_checker_active = ((uint(rel.x ^ rel.y) ^ own.seed.x) & 1u) == 0u;
+        bool lane_quad_diff = is_single_diff && is_quad_active;
+        bool lane_chk_diff = is_single_diff && is_checker_active;
+        int lx = int(gl_LocalInvocationID.x);
+        int ly_w = int(gl_LocalInvocationID.y) & 3;
+        uint qmask = uint(lx ^ ((lx & ~1) | qoff.x)) | (uint(ly_w ^ ((ly_w & ~1) | qoff.y)) << 3u);
+        bool p_quad_ok = subgroupShuffleXor(lane_quad_diff, qmask);
+        bool p_chk_x_ok = subgroupShuffleXor(lane_chk_diff, 1u);
+        bool p_chk_y_ok = subgroupShuffleXor(lane_chk_diff, 8u);
+
+        uint pmask = 0u;
+        uint lamp_cnt = lt2_buffers[LT2_BUFFER_OWN_STILL + 1].words[0u];
+        bool hist_ok = (lamp_cnt == 0u) || (di_hist_M_lane >= 8u);
+        bool deep_ok = (lamp_cnt == 0u) || (di_hist_M_lane >= 14u);
+        if (is_single_diff && !is_quad_active && hist_ok)
+        {
+            if (adaptive_quad && deep_ok && p_quad_ok)
+                pmask = qmask;
+            else if (!is_checker_active)
+                pmask = p_chk_x_ok ? 1u : (p_chk_y_ok ? 8u : 0u);
+        }
+        uint qx = subgroupShuffleXor(surf0.x, pmask);
+        uint qy = subgroupShuffleXor(surf0.y, pmask);
+        uint qz = subgroupShuffleXor(surf0.z, pmask);
+        uint qw = subgroupShuffleXor(surf0.w, pmask);
+        if (pmask != 0u && qz != 0u && qw == 0u && (qy & 0x8000u) == 0u &&
+            (qy & 0x1Fu) == (surf0.y & 0x1Fu))
+        {
+            float d0 = uintBitsToFloat(surf0.z);
+            float dp = uintBitsToFloat(qz);
+            float r0_s = wf_surf_roughness(surf0);
+            float pr_s = float((qy >> 7u) & 0xFFu) * (1.0 / 255.0);
+            if (abs(pr_s - r0_s) <= 0.12 &&
+                abs(dp - d0) <= 0.03 * max(d0, 0.001) &&
+                dot(lt2_unfold(unpackSnorm2x16(surf0.x)),
+                    lt2_unfold(unpackSnorm2x16(qx))) >= 0.90)
+            {
+                ray_count = 0u;
+            }
+        }
+    }
+
+    uint lid = gl_LocalInvocationIndex;
+    if (lid < WF_RAY_BUCKETS)
+        s_bucket_count[lid] = 0u;
+    if (ray_sort)
+    {
+        s_hist[lid] = 0u;
+        s_hist[lid + 64u] = 0u;
+    }
+    bool sg_rays = subgroupAny(ray_count > 0u);
+    bool wg_rays = sg_rays;
+    if (gl_SubgroupSize < 64u)
+    {
+        if (subgroupElect())
+            s_sg_any[gl_SubgroupID] = sg_rays ? 1u : 0u;
+        barrier();
+        uint any_r = s_sg_any[0] | s_sg_any[1];
+        if (gl_NumSubgroups > 2u)
+            any_r |= s_sg_any[2] | s_sg_any[3];
+        wg_rays = (any_r != 0u);
+    }
+    else
+    {
+        barrier();
+    }
+
+    if (!wg_rays)
+    {
+        if (in_stripe)
+        {
+            di_write_pmap_word(pixel, saw_sky, skip_pmap, SPEC_PRIM_RAD,
+                0u, 0u, samples, is_fp_pixel,
+                gi_eligible, spec_eligible, rough_spec_fold, zero_spec_draw);
+        }
+        return;
+    }
+
+    di_compact_and_write_rays(lid, in_stripe, pixel, saw_sky, skip_pmap, ray_sort, SPEC_PRIM_RAD,
+        origin, ray_count, samples, ray_bucket, is_fp_pixel, gi_eligible, spec_eligible,
+        rough_spec_fold, zero_spec_draw, r0, r1, r2, r0_w1, r1_w1, r2_w1);
+    if ((own.read.w & WF_READ_FLAG_SER_DI_UNIFIED) != 0 && lid == 0u)
+    {
+        uint last_b = ray_sort ? 0u : (WF_RAY_BUCKETS - 1u);
+        uint wg_end = min(s_bucket_base[last_b] + s_bucket_count[last_b], own.wf.z);
+        if (wg_end > 0u)
+            atomicMax(lt2_buffers[WF_BUF_COUNTS].words[281], wg_end);
+    }
+}

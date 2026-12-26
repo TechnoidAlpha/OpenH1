@@ -457,6 +457,8 @@ frame's row, its GPU time its own, not a running count's change).
 host_render_stream_gpu_frames(0): none given (a replay: its ring is a
 recording's, whose memory after the pipelines' states may be no table) */
 uint32_t host_render_stream_frame_playing(void);
+typedef void (*host_render_stream_gpu_frame_fn)(uint32_t frame, uint64_t nanoseconds);
+void host_render_stream_set_gpu_frame_listener(host_render_stream_gpu_frame_fn listener);
 void host_render_stream_gpu_frame(uint32_t frame, uint64_t nanoseconds);
 void host_render_stream_gpu_frames(int on);
 /* (display.frame_generation) a frame the backend generated presented

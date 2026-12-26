@@ -1,0 +1,134 @@
+#version 460
+// Wave 13. UNORM inputs, no sRGB conversion. Workgroup shares a source tile and halo.
+// Dispatch ceil(dst/16). dst/src in [2,4] on both axes. Bind a valid dummy if absent.
+layout(local_size_x=16, local_size_y=16, local_size_z=1) in;
+layout(set=0,binding=0) uniform sampler2D src_base;
+layout(set=0,binding=1) uniform sampler2D src_bump;
+layout(set=0,binding=2,rgba8) uniform writeonly image2D out_albedo;
+layout(set=0,binding=3,rgba8) uniform writeonly image2D out_normal_spec;
+layout(set=0,binding=4,r32f) uniform writeonly image2D out_height;
+layout(push_constant) uniform Params {
+    ivec2 dst;
+    uint flags;   // 1 bump, 2 input DX, 4 BC base, 8 BC bump, 16 alpha cutout
+    float flatLimit;   // flat slope in tangent units, default 6.5/127
+    ivec2 offset; // zero in production, signed output texels for repeat tests
+} pc;
+const int S=12;
+shared vec4 color[S*S], bump[S*S], clean[S*S], relief[S*S];
+ivec2 wrap2(ivec2 p,ivec2 size){return p-ivec2(floor(vec2(p)/vec2(size)))*size;}
+bool mode(uint f){return (pc.flags & f)!=0u;}
+float luma(vec3 c){return dot(c,vec3(.25,.625,.125));}
+float peak(vec2 v){return max(abs(v.x),abs(v.y));}
+vec4 fetch8(sampler2D tex,ivec2 p){return round(texelFetch(tex,p,0)*255.0);}
+vec4 getBump(ivec2 p){
+    vec4 v=fetch8(src_bump,p);
+    v.xyz=(v.xyz-128.0)/127.0;
+    if(!mode(2u)) v.y=-v.y; // SENV +B to DX -B
+    return v;
+}
+// Weak cross-block differences get flux from the opposite texel. Strong color,
+// mask and slope boundaries are barriers. Alpha is never part of the flux.
+void flux(int i,int j,inout vec3 c,inout vec2 n){
+    vec3 dc=color[j].rgb-color[i].rgb;
+    vec2 dn=bump[j].xy-bump[i].xy;
+    float g=1.0-smoothstep(4.0,19.0,peak(dc.rg)+.35*abs(dc.b));
+    float edge=1.0-smoothstep(.035,.18,peak(dn));
+    float gate=mode(16u)?1.0-smoothstep(4.,48.,abs(color[j].a-color[i].a)):1.0;
+    if(mode(4u)) c+=.30*gate*g*edge*dc;
+    if(mode(8u)) n+=.21*gate*g*edge*dn;
+}
+// Local J = sum(grad_i grad_i^T) for four corner samples. Store Jxx,Jyy,Jxy.
+vec3 tensor(vec4 f){
+    vec2 gx=f.yw-f.xz, gy=f.zw-f.xy;
+    return vec3(.5*dot(gx,gx),.5*dot(gy,gy),.25*(gx.x+gx.y)*(gy.x+gy.y));
+}
+vec4 bilinear(vec2 t){return vec4(1.-t.x,t.x,1.-t.x,t.x)*vec4(1.-t.y,1.-t.y,t.y,t.y);}
+vec4 directed(vec3 j,vec2 f){
+    float tr=j.x+j.y;
+    float coh=length(vec2(j.x-j.y,2.*j.z))/(tr+1.e-6);
+    float strength=smoothstep(.08,1.,tr)*(.3+.7*coh);
+    // Steepen interpolation across the principal axis, retain support along it.
+    vec2 t=mix(f,f*f*(3.-2.*f),strength*(.28+.64*j.xy/(tr+1.e-6)));
+    vec4 w=bilinear(t);
+    w*=1.+vec4(-1,1,1,-1)*(.85*strength*j.z/(tr+1.e-6));
+    return w/dot(w,vec4(1.));
+}
+void main(){
+    ivec2 sz=textureSize(src_base,0), bs=textureSize(src_bump,0);
+    ivec2 tile=ivec2(gl_WorkGroupID.xy)*16+pc.offset;
+    ivec2 dst=ivec2(gl_GlobalInvocationID.xy);
+    ivec2 loc=ivec2(gl_LocalInvocationID.xy);
+    vec2 stepUV=vec2(sz)/vec2(pc.dst);
+    ivec2 origin=ivec2(floor((vec2(tile)+.5)*stepUV-.5))-1;
+    bool has=mode(1u);
+    int lane=int(gl_LocalInvocationIndex);
+    if(lane<S*S){
+        ivec2 p=wrap2(origin+ivec2(lane%S,lane/S),sz);
+        color[lane]=fetch8(src_base,p);
+        bump[lane]=has && all(equal(sz,bs)) ? getBump(p) : vec4(0,0,1,255);
+    }
+    barrier();
+    if(loc.x<10 && loc.y<10){
+        int i=(loc.y+1)*S+loc.x+1;
+        ivec2 p=wrap2(origin+loc+1,sz);
+        vec3 c=color[i].rgb;
+        vec2 n=bump[i].xy;
+        if((p.x&3)==0) flux(i,i-1,c,n);
+        if((p.x&3)==3) flux(i,i+1,c,n);
+        if((p.y&3)==0) flux(i,i-S,c,n);
+        if((p.y&3)==3) flux(i,i+S,c,n);
+        clean[i]=vec4(c,luma(c));
+        vec2 grad=vec2(luma(color[i+1].rgb-color[i-1].rgb),luma(color[i+S].rgb-color[i-S].rgb));
+        // Local height estimate from divergence of DX slopes. No mask-to-height alias.
+        float h=.5+.21*((bump[i+1].x-bump[i-1].x)-(bump[i+S].y-bump[i-S].y));
+        if(!has){
+            n=vec2(-grad.x,grad.y)*(.78/255.)*smoothstep(8.,38.,peak(grad));
+            h=.5+.32*(luma(c)/255.-.5);
+        }
+        if(peak(n)<=pc.flatLimit)n=vec2(0);
+        relief[i]=vec4(n,has?max(.001,bump[i].z):1.,clamp(h,0.,1.));
+    }
+    barrier();
+    if(any(greaterThanEqual(dst,pc.dst)))return;
+    vec2 pos=(vec2(dst+pc.offset)+.5)*stepUV-.5;
+    ivec2 cell=ivec2(floor(pos))-origin;
+    int a=cell.y*S+cell.x, b=a+1, c=a+S, d=c+1;
+    vec2 f=fract(pos);
+    vec4 w=bilinear(f);
+    vec3 j=tensor(vec4(clean[a].w,clean[b].w,clean[c].w,clean[d].w)/25.);
+    vec4 cw=directed(j,f);
+    vec3 albedo=mat4x3(clean[a].rgb,clean[b].rgb,clean[c].rgb,clean[d].rgb)*cw;
+    float opacity=dot(w,vec4(color[a].a,color[b].a,color[c].a,color[d].a));
+    vec4 r0=relief[a],r1=relief[b],r2=relief[c],r3=relief[d];
+    vec4 alpha=vec4(bump[a].a,bump[b].a,bump[c].a,bump[d].a);
+    vec2 nf=f;
+    vec3 original=mat4x3(bump[a].xyz,bump[b].xyz,bump[c].xyz,bump[d].xyz)*w;
+    // Independent, lower resolution bump lattice. Do not borrow color UV texel offsets.
+    if(has && any(notEqual(sz,bs))){
+        vec2 bp=(vec2(dst+pc.offset)+.5)*vec2(bs)/vec2(pc.dst)-.5;
+        ivec2 p=ivec2(floor(bp));
+        nf=fract(bp);
+        r0=getBump(wrap2(p,bs)); r1=getBump(wrap2(p+ivec2(1,0),bs));
+        r2=getBump(wrap2(p+ivec2(0,1),bs)); r3=getBump(wrap2(p+1,bs));
+        original=mat4x3(r0.xyz,r1.xyz,r2.xyz,r3.xyz)*bilinear(nf);
+        alpha=vec4(r0.w,r1.w,r2.w,r3.w);
+        float h=.5+.21*dot(vec2(1,-1),(r3.xy-r0.xy)+vec2(1,-1)*(r1.xy-r2.xy));
+        r0.w=r1.w=r2.w=r3.w=clamp(h,0.,1.);
+    }
+    vec3 nj=tensor(vec4(r0.x,r1.x,r2.x,r3.x)*4.)+tensor(vec4(r0.y,r1.y,r2.y,r3.y)*4.);
+    vec4 nw=directed(nj+.12*j,nf);
+    vec4 r=mat4(r0,r1,r2,r3)*nw;
+    // A signed ridge may straddle opposing slopes. Prevent cancellation or
+    // reversal of the original projected slope along a pronounced carving.
+    if(has){
+        float e=dot(original.xy,original.xy);
+        float protect=smoothstep(.065,.11,peak(original.xy)/max(.1,length(original)));
+        float loss=max(0.,.8*e-dot(original.xy,r.xy));
+        r.xy+=original.xy*(protect*loss/max(e,1.e-7));
+    }
+    vec3 normal=peak(r.xy)<=pc.flatLimit ? vec3(0,0,1) : normalize(r.xyz);
+    float spec=dot(bilinear(nf),alpha);
+    imageStore(out_albedo,dst,floor(vec4(albedo,opacity)+.5)/255.);
+    imageStore(out_normal_spec,dst,vec4(round(normal*127.)+128.,floor(spec+.5))/255.);
+    imageStore(out_height,dst,vec4(r.w));
+}

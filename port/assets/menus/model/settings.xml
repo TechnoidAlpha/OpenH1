@@ -81,17 +81,21 @@
 			<stop shown="100% MONITOR" value="100"/>
 		</row>
 		<section key="section_11" title="GRAPHICS"/>
-		<row key="graphics" kind="choice" setting="display.graphics" label="QUALITY" crumb="VIDEO › GRAPHICS" search="preset" search_choices="custom">
-			<help>Enhanced: smoother edges, sharper textures and shadows, smoother lighting. Classic looks as the Xbox did.</help>
-			<note>Changing one shows CUSTOM.</note>
-			<choice shown="ENHANCED" value="enhanced"/>
-			<choice shown="CLASSIC" value="classic"/>
-			<choice shown="CUSTOM" value="custom"/>
+		<row key="ray_traced_lighting" kind="choice" setting="display.ray_traced_lighting" label="GRAPHICS" crumb="VIDEO › GRAPHICS" search="pathtracing raytracing preset" search_choices="path tracing beta" when="desktop+ray_queries android+ray_queries">
+			<help>Path Tracing (Beta): full real-time path-traced lighting, shadows, and reflections with DLSS/FSR (currently in beta). Classic: original 2001 Xbox look and lighting.</help>
+			<choice shown="PATH TRACING (BETA)" value="true"/>
+			<choice shown="CLASSIC" value="false"/>
 		</row>
-		<row key="ray_traced_lighting" kind="choice" setting="display.ray_traced_lighting" label="PATH TRACING" crumb="VIDEO › GRAPHICS" search="pathtracing raytracing" when="desktop+ray_queries android+ray_queries">
-			<help>Full real-time path-traced lighting, shadows, and reflections. Automatically pairs with NVIDIA DLSS Ray Reconstruction or AMD FSR.</help>
-			<choice shown="ON" value="true"/>
-			<choice shown="OFF" value="false"/>
+		<row key="time_of_day" kind="choice" setting="display.time_of_day" label="TIME OF DAY" crumb="VIDEO › GRAPHICS" search_choices="map dawn morning high noon golden hour sunset twilight day cycle" when="desktop+ray_queries android+ray_queries" enabled="rt_lighting_on">
+			<help>Overrides outdoor sun direction, golden-hour warmth and physical sky lighting in Path Tracing mode. Online: the host's choice in Host Controls (unless set to Players' Own).</help>
+			<choice shown="MAP DEFAULT" value="default"/>
+			<choice shown="DAWN" value="dawn"/>
+			<choice shown="MORNING" value="morning"/>
+			<choice shown="HIGH NOON" value="noon"/>
+			<choice shown="GOLDEN HOUR" value="golden_hour"/>
+			<choice shown="SUNSET" value="sunset"/>
+			<choice shown="TWILIGHT" value="twilight"/>
+			<choice shown="DAY CYCLE" value="cycle"/>
 		</row>
 		<row key="high_res_text" kind="choice" setting="display.high_res_text" label="HIGH-RES TEXT" crumb="VIDEO › GRAPHICS">
 			<help>Draws text and titles with sharp high-resolution fonts. Off draws the game's own.</help>
@@ -690,7 +694,7 @@
 		<button key="button_cancel" kind="cancel" run="port settings cancel" help="Leaves Settings without keeping any change."/>
 	</screen>
 	<screen name="main_menu/settings_select/player_setup/player_profile_edit/video_settings/advanced/advanced_graphics_screen" kind="settings" layout="page" geometry="tall" title="ADVANCED GRAPHICS">
-		<row key="render_resolution" kind="choice" setting="display.render_resolution" label="RENDER RESOLUTION" crumb="VIDEO › ADVANCED GRAPHICS" search_choices="xbox 640x480 full" when="computer+!temporal_metalfx+!temporal_upscale">
+		<row key="render_resolution" kind="choice" setting="display.render_resolution" label="RENDER RESOLUTION" crumb="VIDEO › ADVANCED GRAPHICS" search_choices="xbox 640x480 full" when="computer+!temporal_metalfx+!temporal_upscale+!temporal_dlss">
 			<help>Full draws at your screen's resolution. Below 100% draws fewer pixels, scaled up sharply: a steadier frame rate. Above 100% draws more, scaled down: smoother, for over twice the work at 150%. Xbox draws 640x480.</help>
 			<choice shown="XBOX 640X480" value="original"/>
 			<choice shown="25%" value="0.25"/>
@@ -715,7 +719,7 @@
 			<choice shown="175%" value="1.75"/>
 			<choice shown="200%" value="2"/>
 		</row>
-		<row key="render_resolution_dlss" kind="choice" setting="display.render_resolution" label="RENDER RESOLUTION" crumb="VIDEO › ADVANCED GRAPHICS" search_choices="xbox 640x480 ultra perf balanced quality full" when="computer+temporal_upscale+!temporal_metalfx" same_place="true">
+		<row key="render_resolution_dlss" kind="choice" setting="display.render_resolution" label="RENDER RESOLUTION" crumb="VIDEO › ADVANCED GRAPHICS" search_choices="xbox 640x480 ultra perf balanced quality full" when="computer+temporal_upscale+!temporal_metalfx computer+temporal_dlss+!temporal_metalfx" same_place="true">
 			<help>Auto: with FSR or DLSS, Quality (67%), or with Path Tracing scaled for your screen (Quality to 1440p, Performance to 4K); without an upscaler, Full. Full draws at your screen's resolution (DLAA / Native AA with an upscaler). Xbox draws 640x480.</help>
 			<choice shown="AUTO" value="0"/>
 			<choice shown="XBOX 640X480" value="original"/>
@@ -1048,25 +1052,24 @@
 		<row key="performance_tools" kind="link" label="PERFORMANCE TOOLS ›" crumb="VIDEO › FRAME RATE &amp; SYNC" open="main_menu/settings_select/player_setup/player_profile_edit/video_settings/frame_rate/performance_tools/performance_tools_screen">
 			<help>The performance overlay, the benchmark, and timings and logs of where each frame's time goes, for finding what slows the game down.</help>
 		</row>
-		<section key="section_8" title="UPSCALING" when="desktop android"/>
-		<row key="temporal_aa" kind="choice" setting="display.temporal_aa" label="UPSCALER" crumb="VIDEO › FRAME RATE &amp; SYNC" search_choices="amd fsr" when="desktop+temporal_upscale+!temporal_dlss+!vr android+temporal_upscale+!temporal_dlss+!vr">
-			<help>AMD FSR builds each frame from the frames before it: smooth edges, and a sharp picture at a Render Resolution below 100% for more frames. While it is on, it replaces Anti-Aliasing.</help>
+		<section key="section_8" title="UPSCALING" when="desktop"/>
+		<row key="temporal_aa" kind="choice" setting="display.temporal_aa" label="UPSCALER" crumb="VIDEO › FRAME RATE &amp; SYNC" search_choices="fsr" when="desktop+temporal_upscale+!temporal_dlss+!vr">
+			<help>AMD FSR 4 builds each frame from the frames before it: smooth edges, and a sharp picture at a Render Resolution below 100% for more frames. While it is on, it replaces Anti-Aliasing.</help>
 			<choice shown="OFF" value="off"/>
-			<choice shown="AMD FSR" value="fsr"/>
+			<choice shown="FSR 4" value="fsr"/>
 		</row>
-		<row key="temporal_aa_dlss" kind="choice" setting="display.temporal_aa" label="UPSCALER" crumb="VIDEO › FRAME RATE &amp; SYNC" search_choices="amd fsr nvidia dlss" when="desktop+temporal_dlss+!vr" same_place="true">
-			<help>AMD FSR and NVIDIA DLSS build each frame from the frames before it: smooth edges, and a sharp picture at a Render Resolution below 100% for more frames (DLSS at 100% is DLAA). While one is on, it replaces Anti-Aliasing.</help>
+		<row key="temporal_aa_dlss" kind="choice" setting="display.temporal_aa" label="UPSCALER" crumb="VIDEO › FRAME RATE &amp; SYNC" search_choices="dlss" when="desktop+temporal_dlss+!vr" same_place="true">
+			<help>NVIDIA DLSS 4.5 builds each frame from the frames before it: smooth edges, and a sharp picture at a Render Resolution below 100% for more frames (DLSS at 100% is DLAA). While it is on, it replaces Anti-Aliasing.</help>
 			<choice shown="OFF" value="off"/>
-			<choice shown="AMD FSR" value="fsr"/>
-			<choice shown="NVIDIA DLSS" value="dlss"/>
+			<choice shown="DLSS 4.5" value="dlss"/>
 		</row>
 		<row key="temporal_aa_metalfx" kind="choice" setting="display.temporal_aa" label="UPSCALER" crumb="VIDEO › FRAME RATE &amp; SYNC" search_choices="apple metalfx" when="desktop+temporal_metalfx+!vr" same_place="true">
 			<help>Apple MetalFX builds each frame from the frames before it: smooth edges, and a sharp picture at a Render Resolution below 100% for more frames. While it is on, it replaces Anti-Aliasing.</help>
 			<choice shown="OFF" value="off"/>
 			<choice shown="APPLE METALFX" value="metalfx"/>
 		</row>
-		<row key="temporal_aa_sharpness" kind="slider" setting="display.temporal_aa_sharpness" label="SHARPNESS" crumb="VIDEO › FRAME RATE &amp; SYNC" when="desktop+temporal_upscale+!vr desktop+temporal_metalfx+!vr android+temporal_upscale+!vr android+temporal_metalfx+!vr" enabled="!goat_menus !temporal_aa=off" least="0" most="1" step="0.05" typed_least="0" typed_most="1">
-			<help>How much AMD FSR or Apple MetalFX sharpens its picture, which offsets the softness of a Render Resolution below 100%. Higher is crisper; too high outlines edges. Off adds no sharpening.</help>
+		<row key="temporal_aa_sharpness" kind="slider" setting="display.temporal_aa_sharpness" label="SHARPNESS" crumb="VIDEO › FRAME RATE &amp; SYNC" when="desktop+temporal_upscale+!vr desktop+temporal_metalfx+!vr" enabled="!goat_menus !temporal_aa=off" least="0" most="1" step="0.05" typed_least="0" typed_most="1">
+			<help>How much AMD FSR 4 or Apple MetalFX sharpens its picture, which offsets the softness of a Render Resolution below 100%. Higher is crisper; too high outlines edges. Off adds no sharpening.</help>
 			<stop shown="OFF" value="0"/>
 			<stop shown="0.1" value="0.1"/>
 			<stop shown="0.2" value="0.2"/>
@@ -1079,10 +1082,10 @@
 			<stop shown="0.9" value="0.9"/>
 			<stop shown="1" value="1"/>
 		</row>
-		<row key="frame_generation" kind="choice" setting="display.frame_generation" label="FRAME GENERATION" crumb="VIDEO › FRAME RATE &amp; SYNC" search_choices="nvidia dlss" when="desktop+frame_generation_dlss+!vr">
-			<help>NVIDIA DLSS Frame Generation draws a frame between each two the game draws, for up to twice the frames on screen. Input stays at the game's own frame rate, plus about half a frame. Needs an Upscaler on; best at 60 frames a second or more.</help>
+		<row key="frame_generation" kind="choice" setting="display.frame_generation" label="FRAME GENERATION" crumb="VIDEO › FRAME RATE &amp; SYNC" search_choices="dlss" when="desktop+frame_generation_dlss+!vr">
+			<help>NVIDIA DLSS 4.5 Frame Generation draws a frame between each two the game draws, for up to twice the frames on screen. Input stays at the game's own frame rate, plus about half a frame. Needs an Upscaler on; best at 60 frames a second or more.</help>
 			<choice shown="OFF" value="off"/>
-			<choice shown="NVIDIA DLSS" value="dlss"/>
+			<choice shown="DLSS 4.5" value="dlss"/>
 		</row>
 		<row key="dynamic_resolution" kind="choice" setting="display.dynamic_resolution" label="DYNAMIC RESOLUTION" crumb="VIDEO › FRAME RATE &amp; SYNC" when="desktop">
 			<help>Lowers the Render Resolution for a moment when the graphics card cannot keep up with the display, down to 50%, instead of dropping frames, and raises it again as it can. Best with an Upscaler.</help>

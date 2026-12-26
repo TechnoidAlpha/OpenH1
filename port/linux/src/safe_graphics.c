@@ -10,6 +10,8 @@
 #define SAFE_GRAPHICS_SETTING_COUNT 11
 /* The number of crash record phrases that identify a lost device. */
 #define SAFE_GRAPHICS_LOST_PHRASE_COUNT 3
+/* The number of crash record phrases that identify a GPU driver / shader compiler crash. */
+#define SAFE_GRAPHICS_DRIVER_PHRASE_COUNT 9
 
 static struct safe_graphics_setting const safe_graphics_settings[SAFE_GRAPHICS_SETTING_COUNT] = {
 
@@ -31,6 +33,19 @@ static char const *const safe_graphics_lost_phrases[SAFE_GRAPHICS_LOST_PHRASE_CO
 	"the device was lost",
 	"VK_ERROR_DEVICE_LOST",
 	"device removed"
+};
+
+static char const *const safe_graphics_driver_phrases[SAFE_GRAPHICS_DRIVER_PHRASE_COUNT] = {
+
+	"nvgpucomp",
+	"nvoglv",
+	"libnvidia-glcore",
+	"libnvidia-gpucomp",
+	"amdvlk",
+	"igvk64",
+	"igc64",
+	"libvulkan_radeon",
+	"libvulkan_intel"
 };
 
 static int safe_graphics_lower(int character)
@@ -104,6 +119,16 @@ int safe_graphics_device_lost(char const *record)
 	if (!record) return 0;
 	for (index = 0; index < SAFE_GRAPHICS_LOST_PHRASE_COUNT; ++index)
 		if (safe_graphics_contains(record, safe_graphics_lost_phrases[index])) return 1;
+	return 0;
+}
+
+int safe_graphics_shader_driver_crash(char const *record)
+{
+	int index;
+	if (!record) return 0;
+	if (safe_graphics_device_lost(record)) return 1;
+	for (index = 0; index < SAFE_GRAPHICS_DRIVER_PHRASE_COUNT; ++index)
+		if (safe_graphics_contains(record, safe_graphics_driver_phrases[index])) return 1;
 	return 0;
 }
 

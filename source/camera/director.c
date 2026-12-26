@@ -145,6 +145,7 @@ symbols in this file:
 #include "units/unit_definitions.h"
 #include "units/units.h"
 #include "photo_mode.h" /* port: photo mode */
+#include "theater.h" /* port: theater */
 
 /* port: the player's movement and turn before the director's inhibit zeroes
 them (player_control.c), which move the debug camera */
@@ -337,8 +338,8 @@ director_perspective director_get_perspective(
 {
 	struct director *camera;
 
-	/* port: photo mode */
-	if (photo_mode_active())
+	/* port: photo mode / theater */
+	if (photo_mode_active() || theater_wants_neutral_perspective())
 		return _director_perspective_neutral;
 
 	camera = director_get(local_player_index);
@@ -369,52 +370,58 @@ short director_desired_perspective(
 	director_perspective *perspective)
 {
 	short following = FALSE;
+	struct unit_datum *unit = NULL;
 
 	*perspective = 0;
 	if (unit_index != NONE)
 	{
-		struct unit_datum *unit = unit_get(unit_index);
-		if (unit->object.parent_object_index != NONE)
+		/* port: guard against stale/deleted unit handles during demo/Theater playback
+		 * or mid-removal frames before player_control refreshes. */
+		unit = (struct unit_datum *)object_try_and_get_and_verify_type(unit_index, _object_mask_unit);
+		if (unit != NULL)
 		{
-			struct object_datum *parent_object = object_get(unit->object.parent_object_index);
-			if (TEST_FLAG(_object_mask_unit, parent_object->object.type))
+			if (unit->object.parent_object_index != NONE)
 			{
-				boolean third_person_on_enter;
-				struct unit_seat *seat = TAG_BLOCK_GET_ELEMENT(
-					&unit_definition_get(parent_object->definition_index)->unit.seats,
-					unit->unit.parent_seat_index,
-					struct unit_seat);
-
-				third_person_on_enter = TEST_FLAG(seat->flags, _unit_seat_third_person_on_enter_bit);
-				if (TEST_FLAG(seat->flags, _unit_seat_third_person_camera_bit))
-					following = TRUE;
-				if (third_person_on_enter)
+				struct object_datum *parent_object = object_try_and_get(unit->object.parent_object_index);
+				if (parent_object != NULL && TEST_FLAG(_object_mask_unit, parent_object->object.type))
 				{
-					if (unit->unit.animation.state == _unit_state_entering_seat)
-						*perspective = 1;
-					else if (unit->unit.animation.state == _unit_state_exiting_seat)
-						*perspective = 3;
+					boolean third_person_on_enter;
+					struct unit_seat *seat = TAG_BLOCK_GET_ELEMENT(
+						&unit_definition_get(parent_object->definition_index)->unit.seats,
+						unit->unit.parent_seat_index,
+						struct unit_seat);
+
+					third_person_on_enter = TEST_FLAG(seat->flags, _unit_seat_third_person_on_enter_bit);
+					if (TEST_FLAG(seat->flags, _unit_seat_third_person_camera_bit))
+						following = TRUE;
+					if (third_person_on_enter)
+					{
+						if (unit->unit.animation.state == _unit_state_entering_seat)
+							*perspective = 1;
+						else if (unit->unit.animation.state == _unit_state_exiting_seat)
+							*perspective = 3;
+						else
+							*perspective = 2;
+					}
 					else
+					{
 						*perspective = 2;
+					}
 				}
 				else
 				{
 					*perspective = 2;
 				}
 			}
-			else
-			{
-				*perspective = 2;
-			}
-		}
 
-		if (*perspective == 1 || *perspective == 3)
-			following = TRUE;
+			if (*perspective == 1 || *perspective == 3)
+				following = TRUE;
+		}
 	}
 
 	/* port: MCC weapon cameras must select the same perspective for display
 	 * and deterministic aiming. The adapter leaves legacy maps and seats alone. */
-	if (mcc_camera_weapon_following(unit_index))
+	if (unit != NULL && mcc_camera_weapon_following(unit_index))
 	{
 		*perspective = _director_perspective_third_person;
 		following = TRUE;

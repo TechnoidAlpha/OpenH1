@@ -30,6 +30,12 @@ int xgpu_vulkan_image_storage(const struct xgpu_vulkan_image *image)
 {
 	return current_case == DIRECT || current_case == WRONG_FORMAT;
 }
+struct xgpu_vulkan_image *xgpu_vulkan_image_create(const struct xgpu_vulkan_image_description *description)
+{
+	(void)description;
+	return NULL;
+}
+void xgpu_vulkan_image_destroy(struct xgpu_vulkan_image *image) { (void)image; }
 uint64_t xgpu_vulkan_frame_number(void) { return 63; }
 uint64_t xgpu_vulkan_serial(void) { return 65; }
 
@@ -49,7 +55,7 @@ static void barrier(VkCommandBuffer commands, VkPipelineStageFlags source, VkPip
 static void update(VkDevice device, uint32_t count, const VkWriteDescriptorSet *writes, uint32_t copies,
 	const VkCopyDescriptorSet *copy)
 {
-	assert(count == 3 && transfer_count < 2 && writes[2].descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+	assert(count == 5 && transfer_count < 2 && writes[2].descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
 	transfer_views[transfer_count] = writes[2].pImageInfo->imageView;
 }
 

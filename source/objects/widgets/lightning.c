@@ -250,6 +250,245 @@ void lightning_render(
 	return;
 }
 
+/* port: deterministic [-1, 1] hash step for 3D lightning extraction without touching global RNG */
+static real lightning_port_rand_signed(
+	unsigned long *seed)
+{
+	unsigned long x = *seed;
+
+	x ^= x << 13;
+	x ^= x >> 17;
+	x ^= x << 5;
+	if (!x)
+		x = 0x6D2B79F5ul;
+	*seed = x;
+	return ((real)(x & 0xFFFFul) * (2.0f / 65535.0f)) - 1.0f;
+}
+
+static void lightning_port_offset_deterministic(
+	real_point3d *position,
+	real_matrix4x3 const *matrix,
+	real_vector3d const *random_position_bounds,
+	unsigned long *seed)
+{
+	real rx;
+	real ry;
+	real rz;
+	real_vector3d offset;
+
+	rz = lightning_port_rand_signed(seed);
+	ry = lightning_port_rand_signed(seed);
+	rx = lightning_port_rand_signed(seed);
+	set_real_vector3d(
+		&offset,
+		rx * random_position_bounds->i,
+		ry * random_position_bounds->j,
+		rz * random_position_bounds->k);
+	matrix4x3_transform_vector(matrix, &offset, &offset);
+	position->x += offset.i;
+	position->y += offset.j;
+	position->z += offset.k;
+}
+
+/* port: extract active world-space lightning bolt segments for GPU 3D arc rendering
+(port/linux/game/world_rt_game.c). Returns segment count, 0 if none/ineligible,
+or -1 if max_segments would be exceeded (caller falls back to classic draw). */
+int lightning_port_extract_arcs(
+	long object_index,
+	long widget_index,
+	float (*out_p0)[3],
+	float (*out_p1)[3],
+	float *out_r0,
+	float *out_r1,
+	float (*out_color0)[4],
+	float (*out_color1)[4],
+	float *out_jitter,
+	unsigned int *out_seed,
+	int max_segments)
+{
+	struct lightning_datum *lightning;
+	struct lightning_definition *definition;
+	struct object_datum *object;
+	real jitter_scale;
+	real thickness_scale;
+	real brightness_scale;
+	real_rgb_color tint;
+	short instance_count;
+	short instance_index;
+	short marker_count;
+	int seg_count;
+
+	if (object_index == NONE || widget_index == NONE || max_segments <= 0 ||
+		!lightning_globals.lightning_data || !lightning_globals.lightning_data->valid)
+		return 0;
+
+	lightning = (struct lightning_datum *)datum_try_and_get(lightning_globals.lightning_data, widget_index);
+	if (!lightning || lightning->definition_index == NONE)
+		return 0;
+
+	definition = lightning_definition_get(lightning->definition_index);
+	if (!definition || definition->count <= 0 || definition->markers.count < 2)
+		return 0;
+
+	if (definition->shaders.count > 0)
+	{
+		struct shader_effect_definition const *sh = TAG_BLOCK_GET_ELEMENT(
+			&definition->shaders,
+			0,
+			struct shader_effect_definition);
+		short blend = sh ? sh->framebuffer_blend_function : 3;
+
+		if (blend == 1 || blend == 2 || blend == 4 || blend == 5)
+			return 0;
+	}
+
+	object = object_try_and_get(object_index);
+	if (!object)
+		return 0;
+
+	jitter_scale = 1.0f;
+	thickness_scale = 1.0f;
+	brightness_scale = 1.0f;
+	tint.red = 1.0f;
+	tint.green = 1.0f;
+	tint.blue = 1.0f;
+
+	if (definition->jitter_scale_source >= _object_function_reference_a &&
+		definition->jitter_scale_source <= _object_function_reference_d)
+	{
+		real v = 1.0f;
+		if (object_get_function_value(object_index, (short)(definition->jitter_scale_source - 1), &v))
+			jitter_scale = v;
+	}
+	if (definition->thickness_scale_source >= _object_function_reference_a &&
+		definition->thickness_scale_source <= _object_function_reference_d)
+	{
+		real v = 1.0f;
+		if (object_get_function_value(object_index, (short)(definition->thickness_scale_source - 1), &v))
+			thickness_scale = v;
+	}
+	if (definition->brightness_scale_source >= _object_function_reference_a &&
+		definition->brightness_scale_source <= _object_function_reference_d)
+	{
+		real v = 1.0f;
+		if (object_get_function_value(object_index, (short)(definition->brightness_scale_source - 1), &v))
+			brightness_scale = v;
+	}
+	if (definition->tint_modulation_source >= _object_function_reference_a &&
+		definition->tint_modulation_source <= _object_function_reference_d)
+	{
+		short cc = (short)(definition->tint_modulation_source - 1);
+		if (VALID_INDEX(cc, NUMBER_OF_OBJECT_CHANGE_COLORS))
+			tint = object->object.outgoing_change_colors[cc];
+	}
+
+	if (!(brightness_scale > 0.002f) || !(thickness_scale > 0.002f))
+		return 0;
+
+	instance_count = definition->count > 4 ? 4 : definition->count;
+	marker_count = (short)MIN(definition->markers.count, 32);
+	seg_count = 0;
+
+	for (instance_index = 0; instance_index < instance_count; instance_index++)
+	{
+		unsigned long rng =
+			((unsigned long)(game_time_get() + 1) * 2654435761ul) ^
+			((unsigned long)DATUM_INDEX_TO_ABSOLUTE_INDEX(widget_index) * 2246822519ul) ^
+			((unsigned long)instance_index * 3266489917ul) ^
+			0x9E3779B9ul;
+		boolean chain_valid = FALSE;
+		real_point3d prev_pos;
+		real prev_w = 0.0f;
+		real_argb_color prev_col;
+		real prev_jitter = 0.0f;
+		short marker_index;
+
+		if (!rng)
+			rng = 1ul;
+
+		for (marker_index = 0; marker_index < marker_count; marker_index++)
+		{
+			struct lightning_marker_definition const *mdef = TAG_BLOCK_GET_ELEMENT(
+				&definition->markers,
+				marker_index,
+				struct lightning_marker_definition);
+			struct object_marker marker;
+			real_point3d pos;
+			real w;
+			real_argb_color col;
+			real jit;
+
+			if (object_get_marker_by_name(object_index, mdef->attachment_marker, &marker, 1) <= 0)
+			{
+				chain_valid = FALSE;
+				continue;
+			}
+			pos = marker.matrix.position;
+			lightning_port_offset_deterministic(&pos, &marker.matrix, &mdef->random_position_bounds, &rng);
+			w = mdef->thickness * thickness_scale;
+			col.red = mdef->tint.red * tint.red;
+			col.green = mdef->tint.green * tint.green;
+			col.blue = mdef->tint.blue * tint.blue;
+			col.alpha = mdef->tint.alpha * brightness_scale;
+			jit = mdef->random_jitter_offset * jitter_scale;
+
+			if (chain_valid)
+			{
+				real dx = pos.x - prev_pos.x;
+				real dy = pos.y - prev_pos.y;
+				real dz = pos.z - prev_pos.z;
+				real len_sq = dx * dx + dy * dy + dz * dz;
+
+				if (len_sq > 1.0e-6f && (prev_col.alpha > 0.002f || col.alpha > 0.002f) &&
+					(prev_w > 1.0e-4f || w > 1.0e-4f))
+				{
+					unsigned int seg_seed;
+
+					if (seg_count >= max_segments)
+						return -1;
+					out_p0[seg_count][0] = prev_pos.x;
+					out_p0[seg_count][1] = prev_pos.y;
+					out_p0[seg_count][2] = prev_pos.z;
+					out_p1[seg_count][0] = pos.x;
+					out_p1[seg_count][1] = pos.y;
+					out_p1[seg_count][2] = pos.z;
+					out_r0[seg_count] = prev_w;
+					out_r1[seg_count] = w;
+					out_color0[seg_count][0] = prev_col.red;
+					out_color0[seg_count][1] = prev_col.green;
+					out_color0[seg_count][2] = prev_col.blue;
+					out_color0[seg_count][3] = prev_col.alpha;
+					out_color1[seg_count][0] = col.red;
+					out_color1[seg_count][1] = col.green;
+					out_color1[seg_count][2] = col.blue;
+					out_color1[seg_count][3] = col.alpha;
+					out_jitter[seg_count] = 0.5f * (prev_jitter + jit);
+					seg_seed = (unsigned int)(rng ^ ((unsigned long)marker_index * 668265263ul));
+					if (!seg_seed)
+						seg_seed = 1u;
+					out_seed[seg_count] = seg_seed;
+					seg_count++;
+				}
+			}
+
+			if (TEST_FLAG(mdef->flags, _lightning_marker_not_connected_to_next_marker_bit))
+			{
+				chain_valid = FALSE;
+			}
+			else
+			{
+				prev_pos = pos;
+				prev_w = w;
+				prev_col = col;
+				prev_jitter = jit;
+				chain_valid = TRUE;
+			}
+		}
+	}
+
+	return seg_count;
+}
+
 /* ---------- private code */
 
 static void lightning_offset_marker_position(
@@ -293,6 +532,9 @@ void lightning_submit(
 	struct render_animation const *animation)
 {
 	(void)lighting;
+	/* port: skip classic 2D jagged strip draw when rendered in GPU 3D vol effects */
+	if (!render.camera.mirrored && halo_world_rt_vol_lightning_replaced(object_index, widget_index))
+		return;
 	if (object_index != NONE && widget_index != NONE)
 	{
 		struct lightning_datum *lightning = lightning_get(widget_index);

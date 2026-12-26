@@ -1141,8 +1141,11 @@ static boolean chat_text_has_link(
 static boolean chat_network_game(
 	void)
 {
+	extern boolean demo_playing(void);
 	short connection = game_connection();
 
+	if (demo_playing())
+		return FALSE;
 	return connection == _game_connection_network_client || connection == _game_connection_network_server;
 }
 

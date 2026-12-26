@@ -64,7 +64,7 @@ void main()
         // it, lt/compose.frag's INPUT_PRESENT; info.w 3. Exclude first-person weapon/arms (owner 65535 in w & 0xFFFFu)
         // so melee swings and dark weapons crossing the center do not pump world exposure or shift the additive HUD.)
         uvec4 input_w = texelFetch(surfaces, at, 0);
-        bool world_surface = (input_w.y & 0x400u) != 0u && (input_w.w & 0xFFFFu) != 65535u;
+        bool world_surface = input_w.z != 0u && (input_w.w & 0xFFFFu) != 65535u;
         vec4 surface = vec4(0.0, 0.0, 0.0, world_surface ? 1.0 : 0.0);
 #else
         vec4 surface = texelFetch(surfaces, at, 0);
@@ -75,7 +75,8 @@ void main()
             state[3 * int(meter.range.z) + 2] = vec4(value, meter.info.w == 2 ? 1.0 - surface.r : surface.a);
         // (not a number, or infinite: not counted; the tone map shows them as 0 and its most)
         bool finite = !any(isnan(value)) && !any(isinf(value));
-        float luminance = dot(linear_of(value), vec3(0.2126, 0.7152, 0.0722));
+        vec3 lin_val = meter.range.w > 0.5 ? max(value, vec3(0.0)) : linear_of(value);
+        float luminance = dot(lin_val, vec3(0.2126, 0.7152, 0.0722));
         vec2 size = vec2(meter.rect.zw - meter.rect.xy);
         vec2 off = (vec2(at - meter.rect.xy) + 0.5 - 0.5 * size) / (0.5 * size);
         uint weight = 2u + uint(2.0 * clamp(1.0 - dot(off, off), 0.0, 1.0) + 0.5);

@@ -1,0 +1,140 @@
+// LT2_SKY_ATMO_CLOUD_NOISE.COMP
+//
+// One-time startup bake of a seamless tileable 64x64x64 4-channel Nubis volumetric cloud
+// noise volume packed into a 512x512 RGBA8 2D slice atlas (8x8 grid of 64x64 tiles,
+// LT2_IMAGE_SKY_CLOUD_NOISE = slot 111).
+//
+// Each 64x64 tile stores 62x62 unique periodic samples surrounded by a 1-texel periodic
+// gutter on all 4 sides, so hardware bilinear sampling in [1/64, 63/64] wraps seamlessly
+// across X and Y with zero border bleed and zero extra texture taps.
+//
+// Channels (exact Guerrilla Horizon Nubis SIGGRAPH 2015/2017 recipe):
+//   R : 4-octave tileable Perlin-Worley cumulus base shape
+//   G : 3-octave tileable low-frequency macro weather / coverage FBM
+//   B : 3-octave tileable inverted Worley billow FBM (medium cauliflower lobes)
+//   A : high-frequency inverted Worley + FBM detail (crisp cotton tufts)
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "lt2_common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+vec3 cn_hash33(vec3 p)
+{
+    p = fract(p * vec3(0.1031, 0.1030, 0.0973));
+    p += dot(p, p.yxz + 33.33);
+    return fract((p.xxy + p.yxx) * p.zyx);
+}
+
+float cn_hash31(vec3 p)
+{
+    p = fract(p * 0.1031);
+    p += dot(p, p.yzx + 33.33);
+    return fract((p.x + p.y) * p.z);
+}
+
+// Seamless periodic 3D value noise with integer period `per`
+float cn_perlin_tile(vec3 uvw, float per)
+{
+    vec3 p = uvw * per;
+    vec3 i = floor(p);
+    vec3 f = fract(p);
+    vec3 u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+
+    vec3 i0 = mod(i, per);
+    vec3 i1 = mod(i + 1.0, per);
+
+    float n000 = cn_hash31(vec3(i0.x, i0.y, i0.z));
+    float n100 = cn_hash31(vec3(i1.x, i0.y, i0.z));
+    float n010 = cn_hash31(vec3(i0.x, i1.y, i0.z));
+    float n110 = cn_hash31(vec3(i1.x, i1.y, i0.z));
+    float n001 = cn_hash31(vec3(i0.x, i0.y, i1.z));
+    float n101 = cn_hash31(vec3(i1.x, i0.y, i1.z));
+    float n011 = cn_hash31(vec3(i0.x, i1.y, i1.z));
+    float n111 = cn_hash31(vec3(i1.x, i1.y, i1.z));
+
+    float nx00 = mix(n000, n100, u.x);
+    float nx10 = mix(n010, n110, u.x);
+    float nx01 = mix(n001, n101, u.x);
+    float nx11 = mix(n011, n111, u.x);
+    return mix(mix(nx00, nx10, u.y), mix(nx01, nx11, u.y), u.z);
+}
+
+// Seamless periodic 3D inverted Worley cellular noise with integer period `per`
+float cn_worley_tile(vec3 uvw, float per)
+{
+    vec3 p = uvw * per;
+    vec3 i = floor(p);
+    vec3 f = fract(p);
+    float min_d2 = 4.0;
+    for (int z = -1; z <= 1; z++)
+    {
+        for (int y = -1; y <= 1; y++)
+        {
+            for (int x = -1; x <= 1; x++)
+            {
+                vec3 cell = vec3(float(x), float(y), float(z));
+                vec3 wrapped = mod(i + cell + per, per);
+                vec3 rnd = cn_hash33(wrapped);
+                vec3 d = cell + rnd - f;
+                min_d2 = min(min_d2, dot(d, d));
+            }
+        }
+    }
+    return clamp(1.0 - sqrt(min_d2) * 0.88, 0.0, 1.0);
+}
+
+float cn_remap(float v, float lo, float hi)
+{
+    return clamp((v - lo) / max(hi - lo, 1.0e-4), 0.0, 1.0);
+}
+
+void main()
+{
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (px.x >= 512 || px.y >= 512)
+        return;
+
+    int tx = px.x >> 6;
+    int ty = px.y >> 6;
+    int lx = px.x & 63;
+    int ly = px.y & 63;
+    int z = (ty << 3) + tx;
+
+    // 62x62 active periodic grid with 1-texel wrap gutter on both edges of [0..63]
+    int ax = (lx - 1 + 62) % 62;
+    int ay = (ly - 1 + 62) % 62;
+    vec3 uvw = vec3((float(ax) + 0.5) / 62.0, (float(ay) + 0.5) / 62.0, (float(z) + 0.5) / 64.0);
+
+    // Channel R: Nubis 4-octave Perlin-Worley cumulus base shape
+    float p_fbm =
+        0.50 * cn_perlin_tile(uvw, 4.0) +
+        0.26 * cn_perlin_tile(uvw, 8.0) +
+        0.15 * cn_perlin_tile(uvw, 16.0) +
+        0.09 * cn_perlin_tile(uvw, 32.0);
+    float w_base =
+        0.60 * cn_worley_tile(uvw, 4.0) +
+        0.27 * cn_worley_tile(uvw, 8.0) +
+        0.13 * cn_worley_tile(uvw, 16.0);
+    float pw = cn_remap(p_fbm, -(1.0 - w_base) * 0.64, 1.0);
+
+    // Channel G: Low-frequency macro weather / cloud street FBM
+    float weather =
+        0.54 * cn_perlin_tile(uvw + vec3(0.17, 0.41, 0.09), 2.0) +
+        0.30 * cn_perlin_tile(uvw + vec3(0.63, 0.19, 0.37), 4.0) +
+        0.16 * cn_perlin_tile(uvw + vec3(0.29, 0.77, 0.61), 8.0);
+
+    // Channel B: Medium-high Worley cauliflower billow FBM
+    float w_billow =
+        0.56 * cn_worley_tile(uvw + vec3(0.31, 0.13, 0.53), 6.0) +
+        0.29 * cn_worley_tile(uvw + vec3(0.71, 0.43, 0.19), 12.0) +
+        0.15 * cn_worley_tile(uvw + vec3(0.11, 0.83, 0.27), 24.0);
+
+    // Channel A: Ultra-crisp high-frequency detail Worley + Perlin tufts
+    float w_detail =
+        0.52 * cn_worley_tile(uvw + vec3(0.47, 0.23, 0.71), 10.0) +
+        0.28 * cn_worley_tile(uvw + vec3(0.19, 0.67, 0.33), 20.0) +
+        0.20 * cn_perlin_tile(uvw + vec3(0.83, 0.29, 0.59), 32.0);
+
+    imageStore(lt2_float_out[LT2_IMAGE_SKY_CLOUD_NOISE], px, vec4(pw, weather, w_billow, w_detail));
+}

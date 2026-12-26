@@ -139,7 +139,7 @@ while still lighting an entire Halo room/corridor without cutoff) */
 #define LT2_CHANGED_MOST 128
 
 /* the shapes (xgpu_vulkan_lt2.h's LT2_LIGHT_POINT ...) */
-enum { LT2_SHAPE_POINT, LT2_SHAPE_SPOT, LT2_SHAPE_PANEL, LT2_SHAPE_SUN, LT2_SHAPE_LINE };
+enum { LT2_SHAPE_POINT, LT2_SHAPE_SPOT, LT2_SHAPE_PANEL, LT2_SHAPE_SUN, LT2_SHAPE_LINE, LT2_SHAPE_RECTANGLE, LT2_SHAPE_CAPSULE };
 /* texel 4's w */
 enum
 {
@@ -158,12 +158,67 @@ enum
 	LT2_LIGHT_HEADLIGHT = 2048,  /* a vehicle's headlight, the list's XGPU_LT_LIGHT_HEADLIGHT (its gain:
 	                                lt/lt2_lights.glsl's LT2_HEADLIGHT_GAIN) */
 	LT2_LIGHT_STILL_COPY = 4096, /* a fixture also present in the still source list */
+	LT2_LIGHT_AREA_MRP = 16384,  /* optional Karis MRP GGX comparison mode (HALO_PT_AREA_MRP=1, default 0) */
+	LT2_LIGHT_NO_VOLUME = 32768, /* surface-only micro-emitter excluded from volumetric air grid & beams
+	                                (the list's XGPU_LT_LIGHT_NO_VOLUME) */
 	LT2_LIGHT_INSTANCES = 1024   /* an object's glow named by its emitter: texel 5's w its glowing instance's id
 	                                plus one (the ray-traced scene's; 0 none, its emitters a GLOW instance's no
 	                                ray meets), which its shadow rays pass and it leaves unlit, not its owner's
 	                                whole (a held weapon's owner is its holder's, who is lit by it and shadows
 	                                it; a vehicle's legs are its owner's too); its rays end at its middle */
 };
+
+/* Sampling priority includes lt2_light_unshadowed's gain. Keep the stored
+power unchanged so shading applies the gain exactly once. */
+#include "lt/lt2_light_gain.h"
+static inline float lt2_grid_luminance(const float rgb[4], uint32_t flags)
+{
+	float gain = (flags & LT2_LIGHT_FLASHLIGHT) ? (float)LT2_FLASHLIGHT_GAIN :
+		(flags & LT2_LIGHT_HEADLIGHT) ? (float)LT2_HEADLIGHT_GAIN :
+		(flags & LT2_LIGHT_GLOWING) && !(flags & LT2_LIGHT_PROJECTILE) ? (float)LT2_GLOWING_GAIN : 1.0f;
+
+	return (0.2126f * rgb[0] + 0.7152f * rgb[1] + 0.0722f * rgb[2]) * gain;
+}
+
+/* Effective near-field softening radius squared (world units^2), matching
+lt2_light_unshadowed's smooth 1 / (d^2 + r_eff^2) denominator. */
+static inline float lt2_grid_floor2(int shape, float radius, uint32_t flags)
+{
+	float r = radius > 0.0f ? radius : 0.0f;
+	float r2 = r * r;
+
+	if (shape == LT2_SHAPE_SPOT)
+	{
+		float r_min = (flags & LT2_LIGHT_HEADLIGHT) ? (float)LT2_HEADLIGHT_MIN_RADIUS :
+			(flags & LT2_LIGHT_FLASHLIGHT) ? (float)LT2_FLASHLIGHT_MIN_RADIUS :
+			(float)LT2_SPOT_MIN_RADIUS;
+		float r_eff = r > r_min ? r : r_min;
+		return r_eff * r_eff;
+	}
+	if (shape == LT2_SHAPE_PANEL)
+		return r2 > 1.0e-4f ? r2 : 1.0e-4f;
+	if (shape == LT2_SHAPE_RECTANGLE)
+		return 2.25e-4f;
+	if (shape == LT2_SHAPE_CAPSULE)
+		return r2 > 4.0e-4f ? r2 : 4.0e-4f;
+	if (flags & LT2_LIGHT_PROJECTILE)
+	{
+		if (r2 < (float)LT2_PROJECTILE_MIN_RADIUS2)
+			r2 = (float)LT2_PROJECTILE_MIN_RADIUS2;
+		if (r2 > (float)LT2_GLOWING_MAX_RADIUS2)
+			r2 = (float)LT2_GLOWING_MAX_RADIUS2;
+		return r2;
+	}
+	if (flags & LT2_LIGHT_GLOWING)
+	{
+		if (r2 < (float)LT2_GLOWING_MIN_RADIUS2)
+			r2 = (float)LT2_GLOWING_MIN_RADIUS2;
+		if (r2 > (float)LT2_GLOWING_MAX_RADIUS2)
+			r2 = (float)LT2_GLOWING_MAX_RADIUS2;
+		return r2;
+	}
+	return r2 > (float)LT2_POINT_MIN_RADIUS2 ? r2 : (float)LT2_POINT_MIN_RADIUS2;
+}
 
 /* an object's self-illuminated triangle this frame (the light list's
 XGPU_LT_LIGHT_OBJECT_EMITTER records, xgpu_vulkan_lt_object_lamps): its
@@ -198,6 +253,8 @@ struct lt2_glow_in
 	/* its material (its logs' name), XGPU_VULKAN_RT_GLOW_ALL a GLOW
 	instance's every triangle (first_material its first glow's) */
 	uint32_t material, first_material;
+	/* nonzero when emitted by the local player's first-person / held weapon instance */
+	uint32_t first_person;
 };
 /* the objects' glows (their emitters): every one is taken as a changing
 light, the strongest at the view first; and the least light (E / pi) a glow's reach goes

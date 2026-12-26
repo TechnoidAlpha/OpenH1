@@ -1,0 +1,441 @@
+// LT2_VISBUF_CLASSIFY.COMP
+//
+// Wave 17B: Ultra-lean VisBuf 8x8 tile classifier & 64-bit per-bucket pixel mask builder.
+//
+// Excludes all PBR / shading / texture code (~16 VGPRs, max GPU occupancy):
+//   - Discards pure-sky tiles with zero SSBO reads, zero LDS traffic, and zero atomics.
+//   - Classifies every non-sky pixel into 1 of 16 disjoint shade buckets:
+//       0  = terrain (pure BSP terrain / cliff, specialized per active map biome)
+//       1  = vehicles_unsc (warthog)
+//       2  = vehicles_cov_light (ghost)
+//       3  = vehicles_cov_heavy (wraith / spirit)
+//       4  = props_cov (covenant scenery / pickups)
+//       5  = relief / rubber-metal models & FP weapons (fam == 0)
+//       6  = fast (plain BSP / plain models / plain FP weapons / clutter)
+//       7  = arch (BSP & model architecture: Forerunner / Covenant / UNSC / Flood)
+//       8  = rock_flora (rock / flora bark / flora leaf)
+//       9  = fp_weapons (shotgun / pistol[is_fp] / glove[is_fp] / frag / launcher / sniper)
+//       10 = actor_human (marines / crew / pilots)
+//       11 = actor_jackal (jackals & carried shields)
+//       12 = actor_chief (Master Chief / MP Spartans R15)
+//       13 = vehicles_unsc_heavy (pelican / scorpion / bumblebee)
+//       14 = vehicle_banshee (banshee)
+//       15 = vehicle_shade (shade turret)
+//   - Packs (packed_wg, mask_lo, mask_hi) per active bucket via subgroup ballot/or so:
+//       1. Wave64 GPUs (AMD RDNA) use ZERO shared memory and ZERO workgroup barriers.
+//       2. All 8 shade buckets overlap concurrently on the GPU (no fast->heavy barrier!).
+//       3. Every shade bucket skips shade_tile_bucket() completely and skips visbuf fetches
+//          on non-member lanes in mixed tiles.
+//       4. Cache-line-separated indirect commands (64B stride) + single atomicAdd when
+//          screen tiles <= 65535 (all internal resolutions up to 2560x1600).
+
+#version 460
+#extension GL_EXT_samplerless_texture_functions : require
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_vote : require
+
+#include "scene_records.glsl"
+#define SCENERY_DISPATCH_IDS_ONLY
+#include "scenery_dispatch.glsl"
+
+#ifndef SCENE_INSTANCE_PREV_MESH_KIND
+#define SCENE_INSTANCE_PREV_MESH_KIND 14u
+#endif
+
+#define CLASSIFY_HIT_MESHES 4096u
+#define CLASSIFY_PBR_MATERIALS_MAX 4096u
+#define CLASSIFY_PBR_HDR_DOMAIN_MASK 0x7u
+#define CLASSIFY_PBR_DOMAIN_SENV 1u
+#define CLASSIFY_PBR_HDR_ASTRA_FAM_SHIFT 8u
+#define CLASSIFY_PBR_HDR_ASTRA_FAM_MASK 0xFFu
+#define CLASSIFY_PBR_MAT_HAS_RELIEF (1u << 25u)
+#define CLASSIFY_PBR_MAT_RUBBER_METAL (1u << 26u)
+
+#define CLASSIFY_BUCKET_FAST 6u
+#define CLASSIFY_BUCKET_ARCH 7u
+#define CLASSIFY_BUCKET_COUNT PRIM_SHADE_BUCKET_COUNT
+#define CLASSIFY_BUCKET_NONE CLASSIFY_BUCKET_COUNT
+
+#define CLASSIFY_SKY_CLEAR_INPUTS   1u
+#define CLASSIFY_SKY_CLEAR_EMISSION 2u
+#define CLASSIFY_SKY_CLEAR_REBLUR   4u
+#define CLASSIFY_SKY_CLEAR_RR       8u
+#define CLASSIFY_SKY_CLEAR_MOTION   16u
+#define CLASSIFY_SKY_RR_SPEC_PRE    32u
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(push_constant) uniform ShadePush
+{
+    uint tile_cap;
+    uint sky_clear_mask;
+    uint pad1;
+    uint pad2;
+} shade_pc;
+
+layout(set = 0, binding = 0, std140) uniform PrimaryUniforms
+{
+    vec4 camera[4];
+    ivec4 corners;
+    ivec4 rectangle;
+    uvec4 scene_at;
+    vec4 world_to_clip[4];
+    vec4 prev_world_to_clip[4];
+    vec4 frustum[6];
+    vec4 depth_motion;
+    uvec4 counts;
+    vec4 fp_camera[4];
+    vec4 fp_world_to_clip[4];
+    vec4 fp_prev_world_to_clip[4];
+    vec4 fp_depth_range;
+} primary_u;
+
+layout(set = 0, binding = 2, rgba32ui) uniform writeonly uimage2D out_inputs;
+layout(set = 0, binding = 4) uniform writeonly image2D out_diffuse;
+layout(set = 0, binding = 5, rg32ui) uniform writeonly uimage2D out_reblur_guide;
+layout(set = 0, binding = 6) uniform writeonly image2D out_emission;
+layout(set = 0, binding = 9) uniform utexture2D in_visbuf;
+layout(set = 0, binding = 15) uniform writeonly image2D out_rr_normal;
+layout(set = 0, binding = 16) uniform writeonly image2D out_rr_diffuse;
+layout(set = 0, binding = 17) uniform writeonly image2D out_rr_specular;
+layout(set = 0, binding = 18) uniform writeonly image2D out_rr_depth;
+layout(set = 0, binding = 19, rg16f) uniform writeonly image2D out_motion;
+
+layout(set = 0, binding = 10, std430) writeonly buffer ShadeTileQueue
+{
+    uint words[]; // 3 uints per tile entry: [0]=packed_wg, [1]=mask_lo (lanes 0..31), [2]=mask_hi (lanes 32..63)
+} shade_tiles;
+
+struct BucketIndirect
+{
+    uvec4 cmd;    // x = groupCountX (<= 65535), y = groupCountY, z = 1, w = total tile_count (when > 65535)
+    uvec4 pad[3]; // 64-byte cache-line stride prevents L2 atomic false sharing across buckets
+};
+
+layout(set = 0, binding = 13, std430) buffer ShadeDispatchIndirect
+{
+    BucketIndirect buckets[CLASSIFY_BUCKET_COUNT];
+} shade_indirect;
+
+layout(set = 0, binding = 14, std430) readonly buffer PbrMaterials
+{
+    uint words[];
+} pbr_mat_buf;
+
+layout(set = 1, binding = 0, std430) readonly buffer HitTable
+{
+    uint words[];
+} table;
+
+shared uint s_bucket_mask;
+shared uint s_lo[CLASSIFY_BUCKET_COUNT];
+shared uint s_hi[CLASSIFY_BUCKET_COUNT];
+
+uvec2 classify_swizzle_wg(uvec2 wg, uvec2 num_wg)
+{
+    uint linear = wg.y * num_wg.x + wg.x;
+    const uint TILE_W = 8u;
+    uint full_strips = num_wg.x / TILE_W;
+    uint full_wgs = full_strips * TILE_W * num_wg.y;
+    if (linear < full_wgs)
+    {
+        uint strip_size = TILE_W * num_wg.y;
+        uint strip = linear / strip_size;
+        uint rem = linear - strip * strip_size;
+        uint y = rem / TILE_W;
+        uint x = strip * TILE_W + (rem - y * TILE_W);
+        return uvec2(x, y);
+    }
+    uint rem = linear - full_wgs;
+    uint tail_w = max(num_wg.x - full_strips * TILE_W, 1u);
+    uint y = rem / tail_w;
+    uint x = full_strips * TILE_W + (rem - y * tail_w);
+    return uvec2(x, y);
+}
+
+uint classify_pixel_bucket_mesh(uint mesh, uint kind, uint corners_base, uint attributes,
+    uint materials_base, uint prim_id, bool is_fp)
+{
+    if (corners_base == 0u || attributes <= corners_base || prim_id >= (attributes - corners_base) / 3u)
+        return CLASSIFY_BUCKET_NONE;
+    uint mat_word = table.words[materials_base + (prim_id >> 1u)];
+    uint mat_id = (mat_word >> ((prim_id & 1u) << 4u)) & 0xFFFFu;
+    if (mat_id >= CLASSIFY_PBR_MATERIALS_MAX)
+        return CLASSIFY_BUCKET_FAST;
+    uint mat_base = mat_id << 5u;
+    uint hdr = pbr_mat_buf.words[mat_base + 0u];
+    uint flags = pbr_mat_buf.words[mat_base + 1u];
+    uint domain = hdr & CLASSIFY_PBR_HDR_DOMAIN_MASK;
+    uint fam = (hdr >> CLASSIFY_PBR_HDR_ASTRA_FAM_SHIFT) & CLASSIFY_PBR_HDR_ASTRA_FAM_MASK;
+
+    // Guarantee zero PBR_DOMAIN_SENV pixels ever enter PBR_EVAL_MODEL_ONLY specialist buckets,
+    // and guarantee bucket 0 (terrain.comp, PT_SURFACE_BSP_ONLY) receives strictly BSP terrain/cliff.
+    if (domain == CLASSIFY_PBR_DOMAIN_SENV)
+    {
+        if (fam == PT_MAT_SCENERY_FAMILY_ARCH)
+            return CLASSIFY_BUCKET_ARCH;
+        uint structure_mesh = primary_u.counts.w;
+        bool is_bsp = !is_fp && ((structure_mesh != 0u) ? (mesh == structure_mesh) : (kind == 0u));
+        if (is_bsp && (fam == PT_MAT_SCENERY_FAMILY_TERRAIN || fam == PT_MAT_SCENERY_FAMILY_CLIFF))
+            return SCENERY_SHADE_BUCKET_TERRAIN;
+        return CLASSIFY_BUCKET_FAST;
+    }
+
+    if (fam == PT_MAT_SCENERY_FAMILY_TERRAIN || fam == PT_MAT_SCENERY_FAMILY_CLIFF)
+        return CLASSIFY_BUCKET_FAST;
+
+    bool has_relief_or_rm = (flags & (CLASSIFY_PBR_MAT_HAS_RELIEF | CLASSIFY_PBR_MAT_RUBBER_METAL)) != 0u;
+    uint b = scenery_primary_shade_bucket(fam, has_relief_or_rm, is_fp);
+    return (b == SCENERY_SHADE_BUCKET_FAST) ? CLASSIFY_BUCKET_FAST : b;
+}
+
+uint classify_pixel_bucket(uint built_id, uint prim_id, bool is_fp)
+{
+    if (built_id >= SCENE_INSTANCES_MOST)
+        return CLASSIFY_BUCKET_NONE;
+    uint scene_inst_base = primary_u.scene_at.x + SCENE_INSTANCE_OFFSET + primary_u.scene_at.y * SCENE_INSTANCE_COPY;
+    uint prev_at = scene_inst_base + SCENE_INSTANCE_PREV_LOCAL_OFFSET + built_id * SCENE_INSTANCE_PREV_WORDS;
+    uint mesh_kind = table.words[prev_at + SCENE_INSTANCE_PREV_MESH_KIND];
+    uint mesh = mesh_kind & 0xFFFFu;
+    uint kind = mesh_kind >> 16u;
+    if (mesh == 0u || mesh >= CLASSIFY_HIT_MESHES)
+        return CLASSIFY_BUCKET_NONE;
+    uint record = mesh << 2u;
+    uint corners_base = table.words[record + 0u];
+    uint attributes = table.words[record + 1u];
+    uint materials_base = table.words[record + 2u];
+    return classify_pixel_bucket_mesh(mesh, kind, corners_base, attributes, materials_base, prim_id, is_fp);
+}
+
+void enqueue_bucket_tile(uint k, uint packed_wg, uint m_lo, uint m_hi, uint tile_cap, bool single_row_dispatch)
+{
+    uint idx;
+    if (single_row_dispatch)
+    {
+        idx = atomicAdd(shade_indirect.buckets[k].cmd.x, 1u);
+        if (idx < tile_cap)
+        {
+            uint base = (k * tile_cap + idx) * 3u;
+            shade_tiles.words[base + 0u] = packed_wg;
+            shade_tiles.words[base + 1u] = m_lo;
+            shade_tiles.words[base + 2u] = m_hi;
+        }
+    }
+    else
+    {
+        idx = atomicAdd(shade_indirect.buckets[k].cmd.w, 1u);
+        if (idx < tile_cap)
+        {
+            uint base = (k * tile_cap + idx) * 3u;
+            shade_tiles.words[base + 0u] = packed_wg;
+            shade_tiles.words[base + 1u] = m_lo;
+            shade_tiles.words[base + 2u] = m_hi;
+            uint total = idx + 1u;
+            if (total <= 65535u)
+                atomicMax(shade_indirect.buckets[k].cmd.x, total);
+            else if ((idx % 65535u) == 0u)
+                atomicMax(shade_indirect.buckets[k].cmd.y, (idx / 65535u) + 1u);
+        }
+    }
+}
+
+void classify_clear_sky(ivec2 pixel, uint cm)
+{
+    if ((cm & CLASSIFY_SKY_CLEAR_INPUTS) != 0u)
+    {
+        imageStore(out_inputs, pixel, uvec4(0u));
+        // When DLSS-RR is off (AMD FSR/ReBLUR, native SMAA/off, Photo Mode Unbiased, HALO_PT_REFERENCE=1),
+        // out_rr_diffuse is not written; clear out_diffuse (LT2_IMAGE_FULL_DIFFUSE_ALBEDO) here so
+        // lt2_sky_compose.comp, lt2_sky_clouds.comp, and compose_pt.frag never see stale albedo.a >= 0.5.
+        if ((cm & CLASSIFY_SKY_CLEAR_RR) == 0u)
+            imageStore(out_diffuse, pixel, vec4(0.0));
+    }
+    if ((cm & CLASSIFY_SKY_CLEAR_EMISSION) != 0u)
+        imageStore(out_emission, pixel, vec4(0.0));
+    if ((cm & CLASSIFY_SKY_CLEAR_REBLUR) != 0u)
+        imageStore(out_reblur_guide, pixel, uvec4(0u));
+    if ((cm & CLASSIFY_SKY_CLEAR_RR) != 0u)
+    {
+        // Exact match to di_write_rr_guides_empty() sky constants:
+        //   normal=(0,0,0,1), diffuse=(0.5,0.5,0.5,0), spec=(0,0,0,1), depth=(65504,0,0,0).
+        imageStore(out_rr_normal, pixel, vec4(0.0, 0.0, 0.0, 1.0));
+        imageStore(out_rr_diffuse, pixel, vec4(0.5, 0.5, 0.5, 0.0));
+        if ((cm & CLASSIFY_SKY_RR_SPEC_PRE) == 0u)
+            imageStore(out_rr_specular, pixel, vec4(0.0, 0.0, 0.0, 1.0));
+        imageStore(out_rr_depth, pixel, vec4(65504.0, 0.0, 0.0, 0.0));
+    }
+    if ((cm & CLASSIFY_SKY_CLEAR_MOTION) != 0u)
+    {
+        // Wave 75C: Exact D3D8 far-plane sky reprojection matching lt2_motion_resolve.frag
+        // at depth == sky_depth (current.z == 1.0 -> clip_c.z == clip_c.w) in well-conditioned
+        // homogeneous form p4 = vec4(ray + eye * inv_t, inv_t) with O(1) coordinates.
+        vec2 mv = vec2(0.0);
+        if (primary_u.counts.y != 0u)
+        {
+            vec2 low = vec2(primary_u.corners.xy);
+            vec2 sz = max(vec2(primary_u.corners.zw) - low, vec2(1.0));
+            vec2 screen = (vec2(pixel) + 0.5 - low) * 2.0 / sz - 1.0;
+            vec3 eye = primary_u.camera[0].xyz;
+            vec3 ray = primary_u.camera[1].xyz + primary_u.camera[2].xyz * screen.x + primary_u.camera[3].xyz * screen.y;
+            vec4 far_eq = primary_u.world_to_clip[2] - primary_u.world_to_clip[3];
+            float a = dot(far_eq.xyz, ray);
+            float b = -dot(far_eq, vec4(eye, 1.0));
+            float inv_t = (abs(b) > 1.0e-12) ? (a / b) : 0.0;
+            vec4 p4 = vec4(ray + eye * inv_t, inv_t);
+            vec3 cc_m = vec3(
+                dot(primary_u.world_to_clip[0], p4),
+                dot(primary_u.world_to_clip[1], p4),
+                dot(primary_u.world_to_clip[3], p4));
+            vec3 cp_m = vec3(
+                dot(primary_u.prev_world_to_clip[0], p4),
+                dot(primary_u.prev_world_to_clip[1], p4),
+                dot(primary_u.prev_world_to_clip[3], p4));
+            if (cc_m.z > 0.0 && cp_m.z > 0.0)
+                mv = (cp_m.xy / cp_m.z - cc_m.xy / cc_m.z) * vec2(0.5, -0.5);
+        }
+        imageStore(out_motion, pixel, vec4(mv, 0.0, 0.0));
+    }
+}
+
+void main()
+{
+    uint lid = gl_LocalInvocationIndex;
+    uvec2 wg = classify_swizzle_wg(gl_WorkGroupID.xy, gl_NumWorkGroups.xy);
+    ivec2 pixel = ivec2(wg * 8u + gl_LocalInvocationID.xy) + primary_u.rectangle.xy;
+
+    uint bucket = CLASSIFY_BUCKET_NONE;
+    bool in_rect = all(lessThan(pixel, primary_u.rectangle.zw));
+    uvec2 vis = in_rect ? texelFetch(in_visbuf, pixel, 0).xy : uvec2(0u);
+    uint first_vx = subgroupBroadcastFirst(vis.x);
+    bool uniform_inst = subgroupAll(in_rect && vis.x == first_vx);
+    if (uniform_inst)
+    {
+        uint raw_id = first_vx & 0x7FFFFFFFu;
+        if (raw_id != 0u)
+        {
+            bool is_fp = (first_vx & 0x80000000u) != 0u;
+            uint first_vy = subgroupBroadcastFirst(vis.y);
+            if (subgroupAll(vis.y == first_vy))
+            {
+                uint b0 = subgroupElect() ? classify_pixel_bucket(raw_id - 1u, first_vy, is_fp) : 0u;
+                bucket = subgroupBroadcastFirst(b0);
+            }
+            else
+            {
+                uint built_id = raw_id - 1u;
+                uint mesh = 0u, kind = 0u, corners_base = 0u, attributes = 0u, materials_base = 0u;
+                if (subgroupElect() && built_id < SCENE_INSTANCES_MOST)
+                {
+                    uint scene_inst_base = primary_u.scene_at.x + SCENE_INSTANCE_OFFSET + primary_u.scene_at.y * SCENE_INSTANCE_COPY;
+                    uint prev_at = scene_inst_base + SCENE_INSTANCE_PREV_LOCAL_OFFSET + built_id * SCENE_INSTANCE_PREV_WORDS;
+                    uint mesh_kind = table.words[prev_at + SCENE_INSTANCE_PREV_MESH_KIND];
+                    mesh = mesh_kind & 0xFFFFu;
+                    kind = mesh_kind >> 16u;
+                    if (mesh != 0u && mesh < CLASSIFY_HIT_MESHES)
+                    {
+                        uint record = mesh << 2u;
+                        corners_base = table.words[record + 0u];
+                        attributes = table.words[record + 1u];
+                        materials_base = table.words[record + 2u];
+                    }
+                }
+                mesh = subgroupBroadcastFirst(mesh);
+                kind = subgroupBroadcastFirst(kind);
+                corners_base = subgroupBroadcastFirst(corners_base);
+                attributes = subgroupBroadcastFirst(attributes);
+                materials_base = subgroupBroadcastFirst(materials_base);
+                if (mesh != 0u && mesh < CLASSIFY_HIT_MESHES)
+                    bucket = classify_pixel_bucket_mesh(mesh, kind, corners_base, attributes, materials_base, vis.y, is_fp);
+            }
+        }
+        if (bucket == CLASSIFY_BUCKET_NONE && shade_pc.sky_clear_mask != 0u)
+            classify_clear_sky(pixel, shade_pc.sky_clear_mask);
+    }
+    else if (in_rect)
+    {
+        uint raw_id = vis.x & 0x7FFFFFFFu;
+        if (raw_id != 0u)
+        {
+            bool is_fp = (vis.x & 0x80000000u) != 0u;
+            bucket = classify_pixel_bucket(raw_id - 1u, vis.y, is_fp);
+        }
+        if (bucket == CLASSIFY_BUCKET_NONE && shade_pc.sky_clear_mask != 0u)
+            classify_clear_sky(pixel, shade_pc.sky_clear_mask);
+    }
+
+    uint local_bit = (bucket < CLASSIFY_BUCKET_COUNT) ? (1u << bucket) : 0u;
+    uint sg_buckets = subgroupOr(local_bit);
+    uint lane_bit = 1u << (lid & 31u);
+    uint packed_wg = (wg.x & 0xFFFFu) | (wg.y << 16u);
+    uint tile_cap = shade_pc.tile_cap;
+    bool single_row = (shade_pc.pad1 != 0u) || ((gl_NumWorkGroups.x * gl_NumWorkGroups.y) <= 65535u);
+
+    if (gl_NumSubgroups == 1u)
+    {
+        // Wave64 fast path (AMD RDNA): zero shared memory, zero barriers, instant sky exit!
+        uint m = sg_buckets;
+        while (m != 0u)
+        {
+            uint k = uint(findLSB(m));
+            m &= m - 1u;
+            uint m_lo = subgroupOr((bucket == k && lid < 32u) ? lane_bit : 0u);
+            uint m_hi = subgroupOr((bucket == k && lid >= 32u) ? lane_bit : 0u);
+            if (subgroupElect())
+                enqueue_bucket_tile(k, packed_wg, m_lo, m_hi, tile_cap, single_row);
+        }
+        return;
+    }
+
+    // Multi-subgroup path (NVIDIA warp32, RDNA wave32, Intel SIMD16)
+    if (lid == 0u)
+        s_bucket_mask = 0u;
+    if (lid < CLASSIFY_BUCKET_COUNT)
+    {
+        s_lo[lid] = 0u;
+        s_hi[lid] = 0u;
+    }
+    barrier();
+
+    if (sg_buckets != 0u)
+    {
+        if (subgroupElect())
+            atomicOr(s_bucket_mask, sg_buckets);
+        uint m = sg_buckets;
+        while (m != 0u)
+        {
+            uint k = uint(findLSB(m));
+            m &= m - 1u;
+            if (gl_SubgroupSize == 32u)
+            {
+                uint mask32 = subgroupOr((bucket == k) ? lane_bit : 0u);
+                if (subgroupElect())
+                {
+                    if (lid < 32u)
+                        s_lo[k] = mask32;
+                    else
+                        s_hi[k] = mask32;
+                }
+            }
+            else
+            {
+                uint m_lo = subgroupOr((bucket == k && lid < 32u) ? lane_bit : 0u);
+                uint m_hi = subgroupOr((bucket == k && lid >= 32u) ? lane_bit : 0u);
+                if (subgroupElect())
+                {
+                    if (m_lo != 0u)
+                        atomicOr(s_lo[k], m_lo);
+                    if (m_hi != 0u)
+                        atomicOr(s_hi[k], m_hi);
+                }
+            }
+        }
+    }
+    barrier();
+
+    // Parallel enqueue across lanes 0..7 (no serial loop in lane 0!)
+    if (lid < CLASSIFY_BUCKET_COUNT && ((s_bucket_mask & (1u << lid)) != 0u))
+        enqueue_bucket_tile(lid, packed_wg, s_lo[lid], s_hi[lid], tile_cap, single_row);
+}

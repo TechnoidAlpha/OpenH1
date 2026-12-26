@@ -130,6 +130,25 @@ void light_volume_delete(
 	return;
 }
 
+/* port: read-only definition lookup for GPU 3D vol effects extraction
+(port/linux/game/world_rt_game.c) */
+long light_volume_port_definition_index(
+	long light_volume_index)
+{
+	if (light_volume_index != NONE &&
+		light_volume_globals.light_volume_data &&
+		light_volume_globals.light_volume_data->valid)
+	{
+		struct light_volume_datum *light_volume = (struct light_volume_datum *)datum_try_and_get(
+			light_volume_globals.light_volume_data,
+			light_volume_index);
+
+		if (light_volume)
+			return light_volume->definition_index;
+	}
+	return NONE;
+}
+
 /* ---------- private code */
 
 static struct light_volume_frame *light_volume_interpolate_frames(
@@ -340,6 +359,9 @@ void light_volume_submit(
 	struct light_volume_definition *definition;
 
 	(void)lighting;
+	/* port: skip classic 2D stacked-billboard draw when rendered in GPU 3D vol effects */
+	if (!render.camera.mirrored && halo_world_rt_vol_light_volume_replaced(object_index, light_volume_index))
+		return;
 	if (object_index != NONE && light_volume_index != NONE)
 	{
 		light_volume = light_volume_get(light_volume_index);

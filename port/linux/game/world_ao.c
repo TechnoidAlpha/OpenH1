@@ -81,6 +81,11 @@ static struct
 	/* the distance-field scene's cascades as the window has them (each the
 	first voxel's centre and the voxel, 0 not ready) */
 	float cascades[WORLD_CASCADES][4];
+	/* the currently drawn object's 32-bit datum handle (0 none/FP/structure)
+	for Mode 0 hardware raster single-skinning, and the prepass begin camera */
+	unsigned long object_key;
+	float prepass_camera[4][4];
+	int prepass_camera_valid;
 } world_ao;
 
 /* (read again as the front end takes the settings up between frames,
@@ -731,10 +736,18 @@ void world_ao_window_begin(short local_player_index, short rasterizer_target, fl
 	/* (the proxies' grid about the camera: each pixel computes those that
 	can reach its cell alone. Its 16 KB of cells on the heap, made once) */
 	if (!world_ao.cells)
-		world_ao.cells = malloc(sizeof(unsigned int) * 4 * (WORLD_AO_GRID_CELLS / 2));
+		world_ao.cells = calloc(WORLD_AO_GRID_CELLS / 2, sizeof(unsigned int) * 4);
 	if (!world_ao.cells)
 		return;
-	world_ao_grid(world_ao.proxies, world_ao.count, camera_position, world_ao.grid, world_ao.cells);
+	if (pt_on && world_ao.count == 0)
+	{
+		memset(world_ao.grid, 0, sizeof(world_ao.grid));
+		world_ao.grid[0][0] = camera_position[0];
+		world_ao.grid[0][1] = camera_position[1];
+		world_ao.grid[0][2] = camera_position[2];
+	}
+	else
+		world_ao_grid(world_ao.proxies, world_ao.count, camera_position, world_ao.grid, world_ao.cells);
 	/* (and, in its first vector's unused w, the lightmap's indirect light
 	the occlusion takes: under a sky with an outdoor ambient, where the
 	bake holds the sun's direct light too, up to WORLD_AO_INDIRECT; 0, an
@@ -773,6 +786,32 @@ void world_ao_window_begin(short local_player_index, short rasterizer_target, fl
 		(unsigned int const (*)[4])world_ao.cells);
 	world_ao.window = 1;
 	world_ao_counts_window();
+}
+
+void world_ao_prepass_camera(float const camera[4][4])
+{
+	if (camera)
+	{
+		memcpy(world_ao.prepass_camera, camera, sizeof(world_ao.prepass_camera));
+		world_ao.prepass_camera_valid = 1;
+	}
+	else
+	{
+		world_ao.prepass_camera_valid = 0;
+	}
+}
+
+int world_ao_prepass_begin_camera_get(float camera[4][4])
+{
+	if (!world_ao.prepass_camera_valid || !camera)
+		return 0;
+	memcpy(camera, world_ao.prepass_camera, sizeof(world_ao.prepass_camera));
+	return 1;
+}
+
+unsigned long world_ao_object_key(void)
+{
+	return world_ao.object_key;
 }
 
 int world_ao_prepass_begin(void)
@@ -836,6 +875,8 @@ int world_ao_prepass_walked(void)
 void world_ao_window_end(void)
 {
 	world_ao.span = WORLD_AO_SPAN_NONE;
+	world_ao.object_key = 0;
+	world_ao.prepass_camera_valid = 0;
 	halo_world_ao_span(WORLD_AO_SPAN_NONE);
 	if (!world_ao.window)
 		return;
@@ -843,7 +884,7 @@ void world_ao_window_end(void)
 	halo_world_ao_window(NULL, NULL, NULL, -1, NULL, NULL);
 }
 
-void world_ao_object_begin(long object_index)
+void world_ao_object_begin_posed(long object_index, int custom_pose)
 {
 	struct world_scene_instance const *instance;
 	int owner = WORLD_AO_OWNER_NONE, baked;
@@ -853,6 +894,7 @@ void world_ao_object_begin(long object_index)
 
 	if (!world_ao.window)
 		return;
+	world_ao.object_key = (object_index != -1 && !custom_pose) ? (unsigned long)object_index : 0UL;
 	if (object_index != -1)
 	{
 		/* its slot (its proxies' [1].w, world_proxies_window's: owners[i]
@@ -887,6 +929,11 @@ void world_ao_object_begin(long object_index)
 	halo_world_ao_object(owner, reference, rays_owner);
 }
 
+void world_ao_object_begin(long object_index)
+{
+	world_ao_object_begin_posed(object_index, 0);
+}
+
 void world_ao_rt_frame(void)
 {
 	world_rt_frame(world_ao_scene.frame);
@@ -917,6 +964,7 @@ void world_ao_lightmap_begin(void const *lightmap_bitmap)
 		world_ao_counts.paged++;
 	else
 		world_ao_counts.unpaged++;
+	world_ao.object_key = 0;
 	halo_world_ao_object(WORLD_AO_OWNER_NONE, (float)layer, 0);
 }
 
@@ -935,6 +983,7 @@ void world_ao_first_person(int drawing)
 		WORLD_AO_SPAN_FOUND_FIRST_PERSON : WORLD_AO_SPAN_FIRST_PERSON);
 	if (!world_ao.window)
 		return;
+	world_ao.object_key = 0;
 	halo_world_ao_object(drawing ? WORLD_AO_OWNER_UNLIT : WORLD_AO_OWNER_NONE, 1.0f, drawing ? WORLD_RT_OWNER_FIRST_PERSON : 0);
 }
 

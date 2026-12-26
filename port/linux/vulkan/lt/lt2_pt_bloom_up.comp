@@ -1,50 +1,140 @@
 // LT2_PT_BLOOM_UP.COMP
 //
-// Progressive 9-tap tent-filter upsample pass for native-resolution linear-HDR optical
-// emissive bloom. Accumulates mip (k+1) into mip (k) in place with subtle warm-outer
-// optical halation weighting on the broadest mips.
+// Progressive 4-tap hardware-bilinear tent-filter upsample pass for native-resolution
+// linear-HDR optical emissive bloom:
+//   - Mode 1 (fused 2-level LDS, default): upsamples mip (k+2) -> mip (k+1) inside a
+//     12x12 fp16-packed LDS tile (1,152 B, zero VRAM write for mip k+1) and upsamples
+//     that LDS tile into mip k in one 16x16 workgroup dispatch. Cuts upsample dispatches
+//     and GPU pipeline barriers from 4 -> 2 (-50%) and TMU fetches by 79.5% vs 4x 9-tap.
+//   - Mode 0 (single-level fallback): 4-tap hardware-bilinear tent at (+/-0.675 / src_sz),
+//     cutting TMU fetches by 55.6% (9 -> 4 taps) while preserving warm outer halation.
 #version 460
 #extension GL_GOOGLE_include_directive : require
 #define LT2_OWN ivec4 dst_size; uvec4 params;
 #include "lt2_common.glsl"
 
-layout(local_size_x = 8, local_size_y = 8) in;
+layout(local_size_x = 16, local_size_y = 16) in;
+
+// 12x12 fp16-packed tile (1,152 B) covers the exact (+/-0.675 texel) bilinear footprint
+// of all 16x16 destination pixels for every mip size >= 16x16 (max span = 11 <= 12).
+shared uvec2 s_mid[12][12];
+
+uvec2 bloom_up_pack(vec3 c)
+{
+    vec3 s = clamp(c, vec3(0.0), vec3(65504.0));
+    return uvec2(packHalf2x16(s.rg), packHalf2x16(vec2(s.b, 0.0)));
+}
+
+vec3 bloom_up_unpack(uvec2 p)
+{
+    vec2 rg = unpackHalf2x16(p.x);
+    vec2 b0 = unpackHalf2x16(p.y);
+    return vec3(rg, b0.x);
+}
+
+vec3 bloom_tent4_tex(uint slot, vec2 uv, vec2 d)
+{
+    vec3 s = 0.25 * (
+        textureLod(sampler2D(lt2_float[slot], lt2_linear), uv + vec2(-d.x, -d.y), 0.0).rgb +
+        textureLod(sampler2D(lt2_float[slot], lt2_linear), uv + vec2( d.x, -d.y), 0.0).rgb +
+        textureLod(sampler2D(lt2_float[slot], lt2_linear), uv + vec2(-d.x,  d.y), 0.0).rgb +
+        textureLod(sampler2D(lt2_float[slot], lt2_linear), uv + vec2( d.x,  d.y), 0.0).rgb);
+    if (any(isnan(s)) || any(isinf(s)))
+        return vec3(0.0);
+    return max(s, vec3(0.0));
+}
+
+vec3 bloom_lds_row(int y, int x0_l, int x1_l, float fx_l, int x0_h, int x1_h, float fx_h)
+{
+    vec3 lo = mix(bloom_up_unpack(s_mid[y][x0_l]), bloom_up_unpack(s_mid[y][x1_l]), fx_l);
+    vec3 hi = mix(bloom_up_unpack(s_mid[y][x0_h]), bloom_up_unpack(s_mid[y][x1_h]), fx_h);
+    return 0.5 * (lo + hi);
+}
 
 void main()
 {
+    uint mip_k = own.params.x;
+    uint src_slot = own.params.y;
+    uint dst_slot = own.params.z;
+    uint mode = own.params.w;
+
+    ivec2 dst_dim = max(own.dst_size.xy, ivec2(1));
+    vec2 dst_sz = vec2(dst_dim);
+
+    if (mode == 1u)
+    {
+        uint mid_slot = dst_slot + 1u;
+        ivec2 mid_dim = max(own.dst_size.zw, ivec2(1));
+        vec2 mid_sz = vec2(mid_dim);
+        vec2 src_sz = vec2(max(textureSize(lt2_float[src_slot], 0), ivec2(1)));
+        vec2 wg_u0 = (vec2(gl_WorkGroupID.xy * 16u) + 0.5) / dst_sz;
+        ivec2 mid_origin = ivec2(floor(clamp(wg_u0 * mid_sz - 0.675 - 0.5, vec2(0.0), mid_sz - 1.0)));
+
+        // Stage 1: First 144 threads compute mip (k+1) = base(k+1) + 0.72 * tent4(mip k+2) in LDS.
+        uint tid = gl_LocalInvocationIndex;
+        if (tid < 144u)
+        {
+            uint mx = tid % 12u;
+            uint my = tid / 12u;
+            ivec2 mid_px = clamp(mid_origin + ivec2(mx, my), ivec2(0), mid_dim - 1);
+            vec2 mid_uv = (vec2(mid_px) + 0.5) / mid_sz;
+            vec3 s_src = bloom_tent4_tex(src_slot, mid_uv, 0.675 / src_sz);
+            vec3 mid_tint = (mip_k + 1u) >= 2u ? vec3(1.04, 0.99, 0.95) : vec3(1.0);
+            vec3 mid_base = texelFetch(lt2_float[mid_slot], mid_px, 0).rgb;
+            if (any(isnan(mid_base)) || any(isinf(mid_base)))
+                mid_base = vec3(0.0);
+            vec3 mid_comb = max(mid_base + s_src * mid_tint * 0.72, vec3(0.0));
+            s_mid[my][mx] = bloom_up_pack(mid_comb);
+        }
+        barrier();
+
+        // Stage 2: All 16x16 threads sample the 4-tap bilinear tent directly from LDS into mip k.
+        ivec2 dst_px = ivec2(gl_GlobalInvocationID.xy);
+        if (any(greaterThanEqual(dst_px, own.dst_size.xy)))
+            return;
+
+        vec2 uv = (vec2(dst_px) + 0.5) / dst_sz;
+        vec2 mid_center = uv * mid_sz - 0.5;
+        vec2 t_lo = clamp(mid_center - 0.675, vec2(0.0), mid_sz - 1.0) - vec2(mid_origin);
+        vec2 t_hi = clamp(mid_center + 0.675, vec2(0.0), mid_sz - 1.0) - vec2(mid_origin);
+
+        ivec2 i_lo = clamp(ivec2(floor(t_lo)), ivec2(0), ivec2(11));
+        ivec2 i_hi = clamp(ivec2(floor(t_hi)), ivec2(0), ivec2(11));
+        ivec2 i_lo1 = min(i_lo + 1, ivec2(11));
+        ivec2 i_hi1 = min(i_hi + 1, ivec2(11));
+        vec2 f_lo = clamp(t_lo - vec2(i_lo), vec2(0.0), vec2(1.0));
+        vec2 f_hi = clamp(t_hi - vec2(i_hi), vec2(0.0), vec2(1.0));
+
+        vec3 r0 = bloom_lds_row(i_lo.y,  i_lo.x, i_lo1.x, f_lo.x, i_hi.x, i_hi1.x, f_hi.x);
+        vec3 r1 = bloom_lds_row(i_lo1.y, i_lo.x, i_lo1.x, f_lo.x, i_hi.x, i_hi1.x, f_hi.x);
+        vec3 r2 = bloom_lds_row(i_hi.y,  i_lo.x, i_lo1.x, f_lo.x, i_hi.x, i_hi1.x, f_hi.x);
+        vec3 r3 = bloom_lds_row(i_hi1.y, i_lo.x, i_lo1.x, f_lo.x, i_hi.x, i_hi1.x, f_hi.x);
+        vec3 s = max(0.5 * (mix(r0, r1, f_lo.y) + mix(r2, r3, f_hi.y)), vec3(0.0));
+
+        vec3 halation_tint = mip_k >= 2u ? vec3(1.04, 0.99, 0.95) : vec3(1.0);
+        vec3 base = texelFetch(lt2_float[dst_slot], dst_px, 0).rgb;
+        if (any(isnan(base)) || any(isinf(base)))
+            base = vec3(0.0);
+
+        vec3 combined = max(base + s * halation_tint * 0.72, vec3(0.0));
+        imageStore(lt2_float_out[dst_slot], dst_px, vec4(combined, 1.0));
+        return;
+    }
+
     ivec2 dst_px = ivec2(gl_GlobalInvocationID.xy);
     if (any(greaterThanEqual(dst_px, own.dst_size.xy)))
         return;
 
-    uint src_slot = own.params.y;
-    uint dst_slot = own.params.z;
-
-    vec2 dst_sz = vec2(max(own.dst_size.xy, ivec2(1)));
-    vec2 src_sz = vec2(max(textureSize(lt2_float[nonuniformEXT(src_slot)], 0), ivec2(1)));
+    vec2 src_sz = vec2(max(textureSize(lt2_float[src_slot], 0), ivec2(1)));
     vec2 uv = (vec2(dst_px) + 0.5) / dst_sz;
-    vec2 d = 1.35 / src_sz;
-
-    // 3x3 tent filter (weights 1-2-1 / 2-4-2 / 1-2-1, sum = 16)
-    vec3 s =
-        textureLod(sampler2D(lt2_float[nonuniformEXT(src_slot)], lt2_linear), uv + vec2(-d.x, -d.y), 0.0).rgb * 1.0 +
-        textureLod(sampler2D(lt2_float[nonuniformEXT(src_slot)], lt2_linear), uv + vec2( 0.0, -d.y), 0.0).rgb * 2.0 +
-        textureLod(sampler2D(lt2_float[nonuniformEXT(src_slot)], lt2_linear), uv + vec2( d.x, -d.y), 0.0).rgb * 1.0 +
-        textureLod(sampler2D(lt2_float[nonuniformEXT(src_slot)], lt2_linear), uv + vec2(-d.x,  0.0), 0.0).rgb * 2.0 +
-        textureLod(sampler2D(lt2_float[nonuniformEXT(src_slot)], lt2_linear), uv,                    0.0).rgb * 4.0 +
-        textureLod(sampler2D(lt2_float[nonuniformEXT(src_slot)], lt2_linear), uv + vec2( d.x,  0.0), 0.0).rgb * 2.0 +
-        textureLod(sampler2D(lt2_float[nonuniformEXT(src_slot)], lt2_linear), uv + vec2(-d.x,  d.y), 0.0).rgb * 1.0 +
-        textureLod(sampler2D(lt2_float[nonuniformEXT(src_slot)], lt2_linear), uv + vec2( 0.0,  d.y), 0.0).rgb * 2.0 +
-        textureLod(sampler2D(lt2_float[nonuniformEXT(src_slot)], lt2_linear), uv + vec2( d.x,  d.y), 0.0).rgb * 1.0;
-    s *= (1.0 / 16.0);
-    if (any(isnan(s)) || any(isinf(s)))
-        s = vec3(0.0);
+    vec3 s = bloom_tent4_tex(src_slot, uv, 0.675 / src_sz);
 
     // Subtle warm-amber outer lens halation on the broadest mips (k >= 2); neutral on inner core.
-    vec3 halation_tint = own.params.x >= 2u ? vec3(1.04, 0.99, 0.95) : vec3(1.0);
-    vec3 base = texelFetch(lt2_float[nonuniformEXT(dst_slot)], dst_px, 0).rgb;
+    vec3 halation_tint = mip_k >= 2u ? vec3(1.04, 0.99, 0.95) : vec3(1.0);
+    vec3 base = texelFetch(lt2_float[dst_slot], dst_px, 0).rgb;
     if (any(isnan(base)) || any(isinf(base)))
         base = vec3(0.0);
 
-    vec3 combined = max(base + max(s, vec3(0.0)) * halation_tint * 0.72, vec3(0.0));
-    imageStore(lt2_float_out[nonuniformEXT(dst_slot)], dst_px, vec4(combined, 1.0));
+    vec3 combined = max(base + s * halation_tint * 0.72, vec3(0.0));
+    imageStore(lt2_float_out[dst_slot], dst_px, vec4(combined, 1.0));
 }

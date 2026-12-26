@@ -36,8 +36,7 @@
 	</screen>
 	<screen name="goat/graphics" kind="goat" tab="GRAPHICS">
 		<section key="section_0" title="QUALITY"/>
-		<row key="graphics" kind="ref" open="main_menu/settings_select/player_setup/player_profile_edit/video_settings/video_settings_screen" label="GRAPHICS PRESET"/>
-		<row key="ray_traced_lighting" kind="ref" open="main_menu/settings_select/player_setup/player_profile_edit/video_settings/video_settings_screen"/>
+		<row key="ray_traced_lighting" kind="ref" open="main_menu/settings_select/player_setup/player_profile_edit/video_settings/video_settings_screen" label="GRAPHICS MODE"/>
 		<row key="temporal_aa" kind="ref" open="main_menu/settings_select/player_setup/player_profile_edit/video_settings/frame_rate/frame_rate_screen"/>
 		<row key="temporal_aa_dlss" kind="ref" open="main_menu/settings_select/player_setup/player_profile_edit/video_settings/frame_rate/frame_rate_screen"/>
 		<row key="temporal_aa_metalfx" kind="ref" open="main_menu/settings_select/player_setup/player_profile_edit/video_settings/frame_rate/frame_rate_screen"/>
@@ -67,6 +66,7 @@
 		<row key="smooth_lightmaps" kind="ref" open="main_menu/settings_select/player_setup/player_profile_edit/video_settings/advanced/advanced_graphics_screen"/>
 		<row key="dynamic_lights" kind="ref" open="main_menu/settings_select/player_setup/player_profile_edit/video_settings/advanced/advanced_graphics_screen"/>
 		<row key="ambient_occlusion" kind="ref" open="main_menu/settings_select/player_setup/player_profile_edit/video_settings/advanced/advanced_graphics_screen"/>
+		<row key="time_of_day" kind="ref" open="main_menu/settings_select/player_setup/player_profile_edit/video_settings/video_settings_screen"/>
 		<section key="section_3" title="MOTION" inside="true"/>
 		<row key="interpolation" kind="ref" open="main_menu/settings_select/player_setup/player_profile_edit/video_settings/advanced/advanced_graphics_screen"/>
 		<row key="sim_rate" kind="ref" open="main_menu/settings_select/player_setup/player_profile_edit/network_setup/gameplay/gameplay_screen" label="GAME TICK RATE"/>

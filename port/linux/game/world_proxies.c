@@ -1437,8 +1437,8 @@ long world_proxies_scene(float const camera_position[3], float reach, struct wor
 		int fielded = 0;
 
 		/* (a static placement the field holds is the structure's; a held
-		weapon its holder's shapes cover) */
-		if (!set || instance->baked || instance->held)
+		weapon its holder's shapes cover; a cloaked unit casts no classic AO) */
+		if (!set || instance->baked || instance->held || instance->camouflaged)
 			continue;
 		node_count = world_proxies_source_nodes(instance->id, world_proxies.frames, WORLD_PROXIES_SOURCE_MAXIMUM_NODES);
 		if (node_count <= 0)
@@ -1501,8 +1501,8 @@ long world_proxies_window(float const camera_position[3], struct world_proxy *pr
 		int fielded = 0, boxless;
 
 		/* (nor a held weapon: its holder's shapes cover it, and it would
-		shade the hands holding it) */
-		if (!set || instance->held)
+		shade the hands holding it; nor a cloaked unit) */
+		if (!set || instance->held || instance->camouflaged)
 			continue;
 		node_count = world_proxies_source_nodes(instance->id, world_proxies.frames, WORLD_PROXIES_SOURCE_MAXIMUM_NODES);
 		if (node_count <= 0)

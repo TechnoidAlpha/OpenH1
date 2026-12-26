@@ -41,10 +41,29 @@ tires and Scorpion 3D track cleats are preserved untouched):
 #include "rasterizer/rasterizer.h"
 #include "rasterizer/rasterizer_geometry.h"
 #include "rasterizer/rasterizer_model_types.h"
+#include "scenario/scenario.h"
+#include "scenario/scenario_definitions.h"
 #include "shaders/shader_definitions.h"
 #include "shaders/shaders.h"
 #include "tag_files/tag_groups.h"
+#include "actor_chief_geo.h"
+#include "mcc_sha256.h"
 #include "model_tessellate.h"
+#include "../src/port_config.h"
+#include "scenery_rock.h"
+#include "scenery_frag.h"
+#include "scenery_flora.h"
+#include "scenery_launcher.h"
+#include "scenery_warthog.h"
+#include "scenery_pelican.h"
+#include "scenery_scorpion.h"
+#include "scenery_jackal.h"
+#include "scenery_covenant.h"
+#include "scenery_ghost.h"
+#include "scenery_pickups.h"
+#include "scenery_banshee.h"
+#include "scenery_wraith.h"
+#include "scenery_shade.h"
 
 #include <float.h>
 #include <math.h>
@@ -64,21 +83,37 @@ void platform_log(char const *format, ...);
 void d3d8_geometry_named(const void *base, unsigned long size, const char *name);
 void d3d8_geometry_unnamed(const void *base);
 int warthog_tires_3d_part_modified(void const *part);
+void *cache_files_tag_instances(long *count);
+void cache_files_set_tag_instances(void *instances, long count);
 
 /* ---------- constants */
 
 enum
 {
 	_mtess_part_stripped_bit = 0,
-	_mtess_target_none = 0,
-	_mtess_target_fp_weapon = 1,
-	_mtess_target_vehicle = 2,
-	MTESS_MAX_BACKUPS = 512,
+	_mtess_frag_role_none = 0,
+	_mtess_frag_role_body = 1,
+	_mtess_frag_role_upper = 2,
+	_mtess_frag_role_decal = 3,
+	_mtess_normal_profile_none = 0,
+	_mtess_normal_profile_shotgun_fp = 1,
+	_mtess_normal_profile_pistol_fp = 2,
+	_mtess_normal_profile_launcher_body = 3,
+	_mtess_normal_profile_launcher_tubes = 4,
+	MTESS_FPHS_ORGANIC_BIT = 0x100,
+	MTESS_VEH_ROLE_NONE = 0,
+	MTESS_VEH_ROLE_WARTHOG_HULL = 1,
+	MTESS_VEH_ROLE_SCORPION_HULL_REFLECTIVE = 2,
+	MTESS_MAX_BACKUPS = 4096,
 	MTESS_K3_MAX_TRIS = 650,
 	MTESS_MAX_ORIG_TRIS = 4000,
 	MTESS_MAX_SUBDIV_TRIS = 32000,
 	MTESS_MAX_SUBDIV_VERTS = 48000,
+	MTESS_ROCK_MAX_LEVELS = 3,
+	MTESS_ROCK_MAX_TRIS = 18000,
 };
+
+#define MTESS_PI 3.14159265358979323846
 
 /* cos(25 degrees) */
 #define MTESS_CREASE_COS 0.90630779f
@@ -164,6 +199,183 @@ struct mtess_vert_edge
 	unsigned short u_hi;
 	long first_vert;
 };
+
+/* ---------- table-driven study registry */
+
+struct mtess_global_stats
+{
+	long smoothed_parts;
+	long beveled_parts;
+	long total_beveled_edges;
+	long smoothed_models;
+	long total_old_tris;
+	long total_new_tris;
+	long scorpion_parts;
+	long scorpion_old_tris;
+	long scorpion_new_tris;
+	long shotgun_profile_verts;
+	long pistol_profile_verts;
+	long launcher_profile_verts;
+};
+
+struct mtess_study_stats
+{
+	long parts;
+	long models;
+	long old_tris;
+	long new_tris;
+	int last_variant;
+};
+
+struct mtess_model_ctx
+{
+	char const *raw_name;
+	char folded_name[256];
+	struct model const *model;
+	struct mtess_global_stats *global;
+	int model_variant;
+	float uv_su;
+	float uv_sv;
+	int shader_role[MAXIMUM_SHADERS_PER_MODEL];
+	boolean shader_skip[MAXIMUM_SHADERS_PER_MODEL];
+	boolean model_touched;
+	boolean model_had_smoothed;
+	float *frag_lod0_upper_pos;
+	unsigned short *frag_lod0_upper_tris;
+	long frag_lod0_upper_vcount;
+	long frag_lod0_upper_tcount;
+};
+
+enum
+{
+	MTESS_STUDY_FLAG_ALLOW_TRANSPARENT = (1u << 0),
+	MTESS_STUDY_FLAG_ALLOW_DECAL       = (1u << 1),
+	MTESS_STUDY_FLAG_SKIP_BY_NAME      = (1u << 2),
+	MTESS_STUDY_FLAG_HIGHEST_LOD_ONLY  = (1u << 3),
+	MTESS_STUDY_FLAG_CUSTOM_LOG        = (1u << 4),
+};
+
+typedef int (*mtess_enabled_fn)(void);
+typedef boolean (*mtess_match_model_fn)(char const *raw_name, char const *folded_name, int *out_variant);
+typedef int (*mtess_classify_shader_fn)(
+	struct mtess_model_ctx const *ctx,
+	char const *shader_name,
+	boolean is_transparent,
+	boolean is_decal,
+	boolean *out_skip);
+typedef boolean (*mtess_refine_part_fn)(
+	struct mtess_model_ctx *ctx,
+	struct mtess_model_geometry_part *part,
+	int shader_role,
+	long lod_slot,
+	struct mtess_study_stats *stats);
+
+struct mtess_study_desc
+{
+	char const *name;
+	char const *log_label;
+	char const *prefix;
+	int min_lod;
+	int max_lod;
+	unsigned int flags;
+	mtess_enabled_fn is_enabled;
+	mtess_match_model_fn match_model;
+	mtess_classify_shader_fn classify_shader;
+	mtess_refine_part_fn refine_part;
+};
+
+static int scenery_rocks_enabled(void);
+static int frag_grenade_r2_enabled(void);
+static boolean mtess_match_fp_weapon(char const *raw_name, char const *folded_name, int *out_variant);
+static boolean mtess_match_fp_hard_surface(char const *raw_name, char const *folded_name, int *out_variant);
+static boolean mtess_match_scenery_rock(char const *raw_name, char const *folded_name, int *out_variant);
+static boolean mtess_match_scenery_flora(char const *raw_name, char const *folded_name, int *out_variant);
+static boolean mtess_match_scenery_covenant(char const *raw_name, char const *folded_name, int *out_variant);
+static boolean mtess_match_pelican(char const *raw_name, char const *folded_name, int *out_variant);
+static boolean mtess_match_jackal(char const *raw_name, char const *folded_name, int *out_variant);
+static boolean mtess_match_ghost(char const *raw_name, char const *folded_name, int *out_variant);
+static boolean mtess_match_pickups(char const *raw_name, char const *folded_name, int *out_variant);
+static boolean mtess_match_banshee(char const *raw_name, char const *folded_name, int *out_variant);
+static boolean mtess_match_wraith(char const *raw_name, char const *folded_name, int *out_variant);
+static boolean mtess_match_shade(char const *raw_name, char const *folded_name, int *out_variant);
+static boolean mtess_match_frag_grenade(char const *raw_name, char const *folded_name, int *out_variant);
+static boolean mtess_match_vehicle(char const *raw_name, char const *folded_name, int *out_variant);
+static int mtess_shader_fp_hard_surface(struct mtess_model_ctx const *ctx, char const *shader_name, boolean is_transparent, boolean is_decal, boolean *out_skip);
+static int mtess_shader_scenery_flora(struct mtess_model_ctx const *ctx, char const *shader_name, boolean is_transparent, boolean is_decal, boolean *out_skip);
+static int mtess_shader_scenery_covenant(struct mtess_model_ctx const *ctx, char const *shader_name, boolean is_transparent, boolean is_decal, boolean *out_skip);
+static int mtess_shader_pelican(struct mtess_model_ctx const *ctx, char const *shader_name, boolean is_transparent, boolean is_decal, boolean *out_skip);
+static int mtess_shader_jackal(struct mtess_model_ctx const *ctx, char const *shader_name, boolean is_transparent, boolean is_decal, boolean *out_skip);
+static int mtess_shader_ghost(struct mtess_model_ctx const *ctx, char const *shader_name, boolean is_transparent, boolean is_decal, boolean *out_skip);
+static int mtess_shader_pickups(struct mtess_model_ctx const *ctx, char const *shader_name, boolean is_transparent, boolean is_decal, boolean *out_skip);
+static int mtess_shader_banshee(struct mtess_model_ctx const *ctx, char const *shader_name, boolean is_transparent, boolean is_decal, boolean *out_skip);
+static int mtess_shader_wraith(struct mtess_model_ctx const *ctx, char const *shader_name, boolean is_transparent, boolean is_decal, boolean *out_skip);
+static int mtess_shader_shade(struct mtess_model_ctx const *ctx, char const *shader_name, boolean is_transparent, boolean is_decal, boolean *out_skip);
+static int mtess_shader_frag_grenade(struct mtess_model_ctx const *ctx, char const *shader_name, boolean is_transparent, boolean is_decal, boolean *out_skip);
+static int mtess_shader_vehicle(struct mtess_model_ctx const *ctx, char const *shader_name, boolean is_transparent, boolean is_decal, boolean *out_skip);
+static boolean mtess_refine_pn_part(struct mtess_model_ctx *ctx, struct mtess_model_geometry_part *part, int shader_role, long lod_slot, struct mtess_study_stats *stats);
+static boolean mtess_refine_fp_hard_surface(struct mtess_model_ctx *ctx, struct mtess_model_geometry_part *part, int shader_role, long lod_slot, struct mtess_study_stats *stats);
+static boolean mtess_refine_scenery_rock(struct mtess_model_ctx *ctx, struct mtess_model_geometry_part *part, int shader_role, long lod_slot, struct mtess_study_stats *stats);
+static boolean mtess_refine_scenery_flora(struct mtess_model_ctx *ctx, struct mtess_model_geometry_part *part, int shader_role, long lod_slot, struct mtess_study_stats *stats);
+static boolean mtess_refine_scenery_covenant(struct mtess_model_ctx *ctx, struct mtess_model_geometry_part *part, int shader_role, long lod_slot, struct mtess_study_stats *stats);
+static boolean mtess_refine_pelican(struct mtess_model_ctx *ctx, struct mtess_model_geometry_part *part, int shader_role, long lod_slot, struct mtess_study_stats *stats);
+static boolean mtess_refine_jackal(struct mtess_model_ctx *ctx, struct mtess_model_geometry_part *part, int shader_role, long lod_slot, struct mtess_study_stats *stats);
+static boolean mtess_refine_ghost(struct mtess_model_ctx *ctx, struct mtess_model_geometry_part *part, int shader_role, long lod_slot, struct mtess_study_stats *stats);
+static boolean mtess_refine_pickups(struct mtess_model_ctx *ctx, struct mtess_model_geometry_part *part, int shader_role, long lod_slot, struct mtess_study_stats *stats);
+static boolean mtess_refine_banshee(struct mtess_model_ctx *ctx, struct mtess_model_geometry_part *part, int shader_role, long lod_slot, struct mtess_study_stats *stats);
+static boolean mtess_refine_wraith(struct mtess_model_ctx *ctx, struct mtess_model_geometry_part *part, int shader_role, long lod_slot, struct mtess_study_stats *stats);
+static boolean mtess_refine_shade(struct mtess_model_ctx *ctx, struct mtess_model_geometry_part *part, int shader_role, long lod_slot, struct mtess_study_stats *stats);
+static boolean mtess_refine_frag_grenade(struct mtess_model_ctx *ctx, struct mtess_model_geometry_part *part, int shader_role, long lod_slot, struct mtess_study_stats *stats);
+static boolean mtess_refine_vehicle(struct mtess_model_ctx *ctx, struct mtess_model_geometry_part *part, int shader_role, long lod_slot, struct mtess_study_stats *stats);
+
+/* Ordered study table: specific vehicle/prop studies precede the generic vehicle fallback.
+Adding a new Astra geometry study is a single row here + its 3-line callbacks below. */
+static struct mtess_study_desc const g_mtess_studies[] =
+{
+	{ "fp_weapon", NULL, "weapons/", 3, 4,
+	  MTESS_STUDY_FLAG_SKIP_BY_NAME | MTESS_STUDY_FLAG_CUSTOM_LOG,
+	  NULL, mtess_match_fp_weapon, NULL, mtess_refine_pn_part },
+	{ "fp_hard_surface", NULL, NULL, 3, 4,
+	  MTESS_STUDY_FLAG_SKIP_BY_NAME | MTESS_STUDY_FLAG_CUSTOM_LOG,
+	  NULL, mtess_match_fp_hard_surface, mtess_shader_fp_hard_surface, mtess_refine_fp_hard_surface },
+	{ "scenery_rock", "boulder", NULL, 0, 4,
+	  MTESS_STUDY_FLAG_HIGHEST_LOD_ONLY | MTESS_STUDY_FLAG_CUSTOM_LOG,
+	  scenery_rocks_enabled, mtess_match_scenery_rock, NULL, mtess_refine_scenery_rock },
+	{ "scenery_flora", "flora", NULL, 0, 4,
+	  MTESS_STUDY_FLAG_ALLOW_TRANSPARENT | MTESS_STUDY_FLAG_HIGHEST_LOD_ONLY | MTESS_STUDY_FLAG_CUSTOM_LOG,
+	  scenery_flora_enabled, mtess_match_scenery_flora, mtess_shader_scenery_flora, mtess_refine_scenery_flora },
+	{ "scenery_covenant", "Covenant scenery R3", NULL, 0, 4,
+	  MTESS_STUDY_FLAG_HIGHEST_LOD_ONLY,
+	  scenery_covenant_enabled, mtess_match_scenery_covenant, mtess_shader_scenery_covenant, mtess_refine_scenery_covenant },
+	{ "scenery_pelican", "Pelican R6", NULL, 3, 4,
+	  MTESS_STUDY_FLAG_HIGHEST_LOD_ONLY,
+	  scenery_pelican_enabled, mtess_match_pelican, mtess_shader_pelican, mtess_refine_pelican },
+	{ "scenery_jackal", "Jackal R4", "characters/jackal/", 4, 4,
+	  MTESS_STUDY_FLAG_ALLOW_TRANSPARENT | MTESS_STUDY_FLAG_ALLOW_DECAL | MTESS_STUDY_FLAG_HIGHEST_LOD_ONLY,
+	  scenery_jackal_r4_enabled, mtess_match_jackal, mtess_shader_jackal, mtess_refine_jackal },
+	{ "scenery_ghost", "Ghost R7", "vehicles/ghost/", 3, 4,
+	  0u,
+	  scenery_ghost_r7_enabled, mtess_match_ghost, mtess_shader_ghost, mtess_refine_ghost },
+	{ "scenery_pickups", "pickups R3", "powerups/", 3, 4,
+	  MTESS_STUDY_FLAG_ALLOW_TRANSPARENT,
+	  scenery_pickups_enabled, mtess_match_pickups, mtess_shader_pickups, mtess_refine_pickups },
+	{ "scenery_banshee", "Banshee R3", "vehicles/banshee/", 3, 4,
+	  0u,
+	  scenery_banshee_r3_enabled, mtess_match_banshee, mtess_shader_banshee, mtess_refine_banshee },
+	{ "scenery_wraith", "Wraith R4", "vehicles/wraith/", 3, 4,
+	  0u,
+	  scenery_wraith_r4_enabled, mtess_match_wraith, mtess_shader_wraith, mtess_refine_wraith },
+	{ "scenery_shade", "Shade Turret R5", NULL, 3, 4,
+	  0u,
+	  scenery_shade_r5_enabled, mtess_match_shade, mtess_shader_shade, mtess_refine_shade },
+	{ "scenery_frag", "frag grenade R2", "weapons/frag grenade/", 3, 4,
+	  MTESS_STUDY_FLAG_ALLOW_TRANSPARENT | MTESS_STUDY_FLAG_ALLOW_DECAL | MTESS_STUDY_FLAG_CUSTOM_LOG,
+	  frag_grenade_r2_enabled, mtess_match_frag_grenade, mtess_shader_frag_grenade, mtess_refine_frag_grenade },
+	{ "vehicle", NULL, "vehicles/", 3, 4,
+	  MTESS_STUDY_FLAG_SKIP_BY_NAME | MTESS_STUDY_FLAG_CUSTOM_LOG,
+	  NULL, mtess_match_vehicle, mtess_shader_vehicle, mtess_refine_vehicle },
+};
+
+#define MTESS_STUDY_COUNT (sizeof(g_mtess_studies) / sizeof(g_mtess_studies[0]))
 
 /* ---------- globals */
 
@@ -286,6 +498,17 @@ static void fold_tag_name(char const *src, char *dst, size_t dst_size)
 	dst[i] = '\0';
 }
 
+static boolean mtess_host_refine_active(void)
+{
+#ifdef HALO_VULKAN
+	char const *host_env = getenv("HALO_HOST_MESH_REFINE");
+
+	return (!host_env || strcmp(host_env, "0") != 0) ? TRUE : FALSE;
+#else
+	return FALSE;
+#endif
+}
+
 static boolean model_tessellation_enabled(void)
 {
 	char const *env = getenv("HALO_MODEL_TESSELLATION");
@@ -295,17 +518,248 @@ static boolean model_tessellation_enabled(void)
 	return TRUE;
 }
 
-static int classify_target_model(char const *name)
+static boolean fp_bevel_enabled(void)
 {
-	/* Keep PN-tessellation strictly for smooth organic/curved Covenant 1P
-	weapons; hard-surface angular UNSC weapons (assault rifle, pistol, sniper
-	rifle, shotgun, rocket launcher — 1P and 3P) keep crisp machined silhouettes. */
+	char const *env = getenv("HALO_FP_BEVEL");
+
+	if (env && strcmp(env, "0") == 0)
+		return FALSE;
+	return TRUE;
+}
+
+static boolean fp_normal_profiles_enabled(void)
+{
+	char const *env = getenv("HALO_FP_NORMAL_PROFILES");
+
+	if (env && strcmp(env, "0") == 0)
+		return FALSE;
+	return TRUE;
+}
+
+static int scenery_rocks_enabled(void)
+{
+	char const *env = getenv("HALO_SCENERY_ROCKS");
+
+	if (env && strcmp(env, "0") == 0)
+		return 0;
+	return 1;
+}
+
+static int frag_grenade_r2_enabled(void)
+{
+	char const *env = getenv("HALO_FRAG_GRENADE_R2");
+
+	if (env && strcmp(env, "0") == 0)
+		return 0;
+	return 1;
+}
+
+static boolean mtess_match_fp_weapon(char const *raw_name, char const *folded_name, int *out_variant)
+{
 	static char const *const fp_weapons[] =
 	{
 		"weapons/plasma rifle/fp/fp",
 		"weapons/plasma pistol/fp/fp",
 		"weapons/needler/fp/fp",
 	};
+	size_t i;
+
+	(void)raw_name;
+	(void)out_variant;
+	/* Migrated to 64-bit Vulkan host FP32 pipeline (rt_mesh_refine.c: RT_RECIPE_FP_*) */
+	if (mtess_host_refine_active())
+		return FALSE;
+	for (i = 0; i < sizeof(fp_weapons) / sizeof(fp_weapons[0]); i++)
+	{
+		if (strcmp(folded_name, fp_weapons[i]) == 0)
+			return TRUE;
+	}
+	return FALSE;
+}
+
+static boolean mtess_match_fp_hard_surface(char const *raw_name, char const *folded_name, int *out_variant)
+{
+	static char const *const fp_hard_surface[] =
+	{
+		"weapons/assault rifle/fp/fp",
+		"weapons/pistol/fp/fp",
+		"weapons/shotgun/fp/fp",
+		"weapons/sniper rifle/fp/fp",
+		"weapons/rocket launcher/fp/fp",
+		"characters/cyborg/fp/fp",
+	};
+	size_t i;
+
+	(void)raw_name;
+	(void)out_variant;
+	/* Migrated to 64-bit Vulkan host FP32 pipeline (rt_mesh_refine.c: RT_RECIPE_FP_*) */
+	if (mtess_host_refine_active())
+		return FALSE;
+	if (fp_bevel_enabled())
+	{
+		for (i = 0; i < sizeof(fp_hard_surface) / sizeof(fp_hard_surface[0]); i++)
+		{
+			if (strcmp(folded_name, fp_hard_surface[i]) == 0)
+				return TRUE;
+		}
+	}
+	else if (fp_normal_profiles_enabled() || scenery_launcher_r5_enabled())
+	{
+		if (fp_normal_profiles_enabled() &&
+			(strcmp(folded_name, "weapons/shotgun/fp/fp") == 0 ||
+			 strcmp(folded_name, "weapons/pistol/fp/fp") == 0))
+		{
+			return TRUE;
+		}
+		if (scenery_launcher_r5_enabled() && scenery_launcher_is_fp_model(folded_name))
+			return TRUE;
+	}
+	return FALSE;
+}
+
+static boolean mtess_match_scenery_rock(char const *raw_name, char const *folded_name, int *out_variant)
+{
+	/* Wave 22A: Migrated to 64-bit Vulkan host FP32 declarative generic relief */
+	if (mtess_host_refine_active())
+		return FALSE;
+	if (strncmp(folded_name, "scenery/rocks/", 14) == 0 ||
+		strstr(folded_name, "/scenery/rocks/") != NULL)
+	{
+		if (out_variant)
+			*out_variant = scenery_rock_detect_profile(raw_name);
+		return TRUE;
+	}
+	return FALSE;
+}
+
+static boolean mtess_match_scenery_flora(char const *raw_name, char const *folded_name, int *out_variant)
+{
+	int species;
+
+	(void)folded_name;
+	/* Wave 22A: Migrated to 64-bit Vulkan host FP32 declarative generic PN */
+	if (mtess_host_refine_active())
+		return FALSE;
+	species = scenery_flora_classify_model(raw_name);
+	if (species >= 0)
+	{
+		if (out_variant)
+			*out_variant = species;
+		return TRUE;
+	}
+	return FALSE;
+}
+
+static boolean mtess_match_scenery_covenant(char const *raw_name, char const *folded_name, int *out_variant)
+{
+	int prop;
+
+	(void)folded_name;
+	/* Wave 22A: Migrated to 64-bit Vulkan host FP32 declarative generic bevel */
+	if (mtess_host_refine_active())
+		return FALSE;
+	prop = scenery_covenant_classify_model(raw_name);
+	if (prop >= 0)
+	{
+		if (out_variant)
+			*out_variant = prop;
+		return TRUE;
+	}
+	return FALSE;
+}
+
+static boolean mtess_match_pelican(char const *raw_name, char const *folded_name, int *out_variant)
+{
+	(void)raw_name;
+	(void)out_variant;
+	/* Migrated to 64-bit Vulkan host FP32 pipeline (rt_mesh_refine.c: RT_RECIPE_PELICAN) */
+	if (mtess_host_refine_active())
+		return FALSE;
+	return scenery_pelican_is_model(folded_name) ? TRUE : FALSE;
+}
+
+static boolean mtess_match_jackal(char const *raw_name, char const *folded_name, int *out_variant)
+{
+	(void)raw_name;
+	(void)out_variant;
+	/* Migrated to 64-bit Vulkan host FP32 pipeline (rt_mesh_refine.c: RT_RECIPE_JACKAL) */
+	if (mtess_host_refine_active())
+		return FALSE;
+	return scenery_jackal_is_model(folded_name) ? TRUE : FALSE;
+}
+
+static boolean mtess_match_ghost(char const *raw_name, char const *folded_name, int *out_variant)
+{
+	(void)raw_name;
+	(void)out_variant;
+	/* Wave 22A: Migrated to 64-bit Vulkan host FP32 declarative generic PN */
+	if (mtess_host_refine_active())
+		return FALSE;
+	return scenery_ghost_is_model(folded_name) ? TRUE : FALSE;
+}
+
+static boolean mtess_match_pickups(char const *raw_name, char const *folded_name, int *out_variant)
+{
+	(void)raw_name;
+	(void)out_variant;
+	/* Wave 22A: Migrated to 64-bit Vulkan host FP32 declarative generic bevel */
+	if (mtess_host_refine_active())
+		return FALSE;
+	return scenery_pickups_is_model(folded_name) ? TRUE : FALSE;
+}
+
+static boolean mtess_match_banshee(char const *raw_name, char const *folded_name, int *out_variant)
+{
+	(void)raw_name;
+	(void)out_variant;
+	/* Wave 22A: Migrated to 64-bit Vulkan host FP32 declarative generic PN */
+	if (mtess_host_refine_active())
+		return FALSE;
+	return scenery_banshee_is_model(folded_name) ? TRUE : FALSE;
+}
+
+static boolean mtess_match_wraith(char const *raw_name, char const *folded_name, int *out_variant)
+{
+	(void)raw_name;
+	(void)out_variant;
+	/* Wave 22A: Migrated to 64-bit Vulkan host FP32 declarative generic PN */
+	if (mtess_host_refine_active())
+		return FALSE;
+	return scenery_wraith_is_model(folded_name) ? TRUE : FALSE;
+}
+
+static boolean mtess_match_shade(char const *raw_name, char const *folded_name, int *out_variant)
+{
+	(void)raw_name;
+	(void)out_variant;
+	/* Wave 22A: Migrated to 64-bit Vulkan host FP32 declarative generic PN */
+	if (mtess_host_refine_active())
+		return FALSE;
+	return scenery_shade_is_model(folded_name) ? TRUE : FALSE;
+}
+
+static boolean mtess_frag_host_decal_only(void)
+{
+	return (mtess_host_refine_active() && config_boolean("display.ray_traced_lighting")) ? TRUE : FALSE;
+}
+
+static boolean mtess_match_frag_grenade(char const *raw_name, char const *folded_name, int *out_variant)
+{
+	(void)raw_name;
+	(void)out_variant;
+	/* Wave 22A: Opaque frag metal/plastic parts moved to 64-bit Vulkan host refine
+	 * (rt_mesh_refine.c), and fp_weapon_finish.glsl renders the stencil directly on
+	 * the opaque body in RT/PT mode. Keep matching frag grenade in RT/PT mode ONLY
+	 * to collapse the redundant transparent frag decal quad; in Classic mode leave
+	 * the stock decal intact. */
+	if (mtess_host_refine_active() && !config_boolean("display.ray_traced_lighting"))
+		return FALSE;
+	return (strcmp(folded_name, "weapons/frag grenade/frag grenade") == 0 ||
+		strcmp(folded_name, "weapons/frag grenade/fp/fp") == 0) ? TRUE : FALSE;
+}
+
+static boolean mtess_match_vehicle(char const *raw_name, char const *folded_name, int *out_variant)
+{
 	static char const *const vehicle_prefixes[] =
 	{
 		"vehicles/ghost/",
@@ -317,35 +771,290 @@ static int classify_target_model(char const *name)
 		"vehicles/rwarthog/",
 		"vehicles/scorpion/",
 	};
-	char folded[256];
+	boolean matched = FALSE;
 	size_t i;
 
-	if (!name || !name[0])
-		return _mtess_target_none;
-
-	fold_tag_name(name, folded, sizeof(folded));
-
-	for (i = 0; i < sizeof(fp_weapons) / sizeof(fp_weapons[0]); i++)
-	{
-		if (strcmp(folded, fp_weapons[i]) == 0)
-			return _mtess_target_fp_weapon;
-	}
-
-	if (strstr(folded, "/effects/") != NULL || strstr(folded, "/projectiles/") != NULL)
-		return _mtess_target_none;
-
+	if (strstr(folded_name, "/effects/") != NULL || strstr(folded_name, "/projectiles/") != NULL)
+		return FALSE;
+	/* Wave 22A: All vehicles (Warthog, Pelican, Ghost, Banshee, Wraith, Shade, Scorpion,
+	 * c_dropship) are refined on the 64-bit Vulkan host (rt_mesh_refine.c). */
+	if (mtess_host_refine_active())
+		return FALSE;
 	for (i = 0; i < sizeof(vehicle_prefixes) / sizeof(vehicle_prefixes[0]); i++)
 	{
 		size_t plen = strlen(vehicle_prefixes[i]);
 
-		if (strncmp(folded, vehicle_prefixes[i], plen) == 0)
-			return _mtess_target_vehicle;
+		if (strncmp(folded_name, vehicle_prefixes[i], plen) == 0)
+		{
+			matched = TRUE;
+			break;
+		}
 	}
+	if (!matched && strncmp(folded_name, "vehicles/", 9) == 0 && strstr(folded_name, "rwarthog") != NULL)
+		matched = TRUE;
+	if (!matched)
+		return FALSE;
+	if (out_variant)
+	{
+		int flags = 0;
 
-	if (strncmp(folded, "vehicles/", 9) == 0 && strstr(folded, "rwarthog") != NULL)
-		return _mtess_target_vehicle;
+		if (scenery_warthog_r8_geo_enabled() && scenery_warthog_is_model(raw_name))
+			flags |= 1;
+		if (scenery_scorpion_r4_enabled() && scenery_scorpion_is_model(raw_name))
+			flags |= 2;
+		*out_variant = flags;
+	}
+	return TRUE;
+}
 
-	return _mtess_target_none;
+static int mtess_shader_fp_hard_surface(
+	struct mtess_model_ctx const *ctx,
+	char const *shader_name,
+	boolean is_transparent,
+	boolean is_decal,
+	boolean *out_skip)
+{
+	char folded_s[256];
+	int role = _mtess_normal_profile_none;
+
+	(void)is_transparent;
+	(void)is_decal;
+	(void)out_skip;
+	if (!shader_name)
+		return role;
+	fold_tag_name(shader_name, folded_s, sizeof(folded_s));
+	if (strstr(folded_s, "rubber") != NULL)
+		role |= MTESS_FPHS_ORGANIC_BIT;
+	if (fp_normal_profiles_enabled())
+	{
+		if (strcmp(ctx->folded_name, "weapons/shotgun/fp/fp") == 0 &&
+			strstr(folded_s, "shotgun gun") != NULL)
+		{
+			role = (role & MTESS_FPHS_ORGANIC_BIT) | _mtess_normal_profile_shotgun_fp;
+		}
+		else if (strcmp(ctx->folded_name, "weapons/pistol/fp/fp") == 0 &&
+			(strstr(folded_s, "silver") != NULL || strstr(folded_s, "black") != NULL))
+		{
+			role = (role & MTESS_FPHS_ORGANIC_BIT) | _mtess_normal_profile_pistol_fp;
+		}
+	}
+	if (scenery_launcher_r5_enabled() && scenery_launcher_is_fp_model(ctx->folded_name))
+	{
+		int lpart = scenery_launcher_classify_shader(shader_name);
+
+		if (lpart == SCENERY_LAUNCHER_PART_BODY)
+			role = (role & MTESS_FPHS_ORGANIC_BIT) | _mtess_normal_profile_launcher_body;
+		else if (lpart == SCENERY_LAUNCHER_PART_TUBES)
+			role = (role & MTESS_FPHS_ORGANIC_BIT) | _mtess_normal_profile_launcher_tubes;
+	}
+	return role;
+}
+
+static int mtess_shader_scenery_flora(
+	struct mtess_model_ctx const *ctx,
+	char const *shader_name,
+	boolean is_transparent,
+	boolean is_decal,
+	boolean *out_skip)
+{
+	int role = scenery_flora_classify_part(ctx->model_variant, shader_name);
+
+	(void)is_transparent;
+	(void)is_decal;
+	if (role == SCENERY_FLORA_PART_NONE)
+		*out_skip = TRUE;
+	return role;
+}
+
+static int mtess_shader_scenery_covenant(
+	struct mtess_model_ctx const *ctx,
+	char const *shader_name,
+	boolean is_transparent,
+	boolean is_decal,
+	boolean *out_skip)
+{
+	int role = scenery_covenant_classify_part(ctx->model_variant, shader_name);
+
+	(void)is_transparent;
+	(void)is_decal;
+	if (role == SCENERY_COVENANT_PART_NONE)
+		*out_skip = TRUE;
+	return role;
+}
+
+static int mtess_shader_pelican(
+	struct mtess_model_ctx const *ctx,
+	char const *shader_name,
+	boolean is_transparent,
+	boolean is_decal,
+	boolean *out_skip)
+{
+	int prole = scenery_pelican_classify_shader(shader_name);
+
+	(void)ctx;
+	(void)is_transparent;
+	(void)is_decal;
+	if (prole != SCENERY_PELICAN_PART_HULL &&
+		prole != SCENERY_PELICAN_PART_BAY &&
+		prole != SCENERY_PELICAN_PART_BAY_SEAT_NET)
+	{
+		*out_skip = TRUE;
+	}
+	return prole;
+}
+
+static int mtess_shader_jackal(
+	struct mtess_model_ctx const *ctx,
+	char const *shader_name,
+	boolean is_transparent,
+	boolean is_decal,
+	boolean *out_skip)
+{
+	int jrole = scenery_jackal_classify_shader(shader_name);
+
+	(void)ctx;
+	if ((is_transparent || is_decal) && jrole != SCENERY_JACKAL_PART_SHIELD)
+		*out_skip = TRUE;
+	if (jrole != SCENERY_JACKAL_PART_HEAD &&
+		jrole != SCENERY_JACKAL_PART_EYES &&
+		jrole != SCENERY_JACKAL_PART_ARMS &&
+		jrole != SCENERY_JACKAL_PART_SHIELD)
+	{
+		*out_skip = TRUE;
+	}
+	return jrole;
+}
+
+static int mtess_shader_ghost(
+	struct mtess_model_ctx const *ctx,
+	char const *shader_name,
+	boolean is_transparent,
+	boolean is_decal,
+	boolean *out_skip)
+{
+	int grole = scenery_ghost_classify_shader(shader_name);
+
+	(void)ctx;
+	(void)is_transparent;
+	(void)is_decal;
+	if (grole == SCENERY_GHOST_PART_NONE)
+		*out_skip = TRUE;
+	return grole;
+}
+
+static int mtess_shader_pickups(
+	struct mtess_model_ctx const *ctx,
+	char const *shader_name,
+	boolean is_transparent,
+	boolean is_decal,
+	boolean *out_skip)
+{
+	int prole = scenery_pickups_part_kind(ctx->folded_name, shader_name);
+
+	(void)is_transparent;
+	(void)is_decal;
+	if (prole == SCENERY_PICKUP_PART_NONE)
+		*out_skip = TRUE;
+	return prole;
+}
+
+static int mtess_shader_banshee(
+	struct mtess_model_ctx const *ctx,
+	char const *shader_name,
+	boolean is_transparent,
+	boolean is_decal,
+	boolean *out_skip)
+{
+	int brole = scenery_banshee_classify_shader(shader_name);
+
+	(void)ctx;
+	(void)is_transparent;
+	(void)is_decal;
+	if (brole == SCENERY_BANSHEE_PART_NONE)
+		*out_skip = TRUE;
+	return brole;
+}
+
+static int mtess_shader_wraith(
+	struct mtess_model_ctx const *ctx,
+	char const *shader_name,
+	boolean is_transparent,
+	boolean is_decal,
+	boolean *out_skip)
+{
+	int wrole = scenery_wraith_classify_shader(shader_name);
+
+	(void)ctx;
+	(void)is_transparent;
+	(void)is_decal;
+	if (wrole == SCENERY_WRAITH_PART_NONE)
+		*out_skip = TRUE;
+	return wrole;
+}
+
+static int mtess_shader_shade(
+	struct mtess_model_ctx const *ctx,
+	char const *shader_name,
+	boolean is_transparent,
+	boolean is_decal,
+	boolean *out_skip)
+{
+	int srole = scenery_shade_classify_shader(shader_name);
+
+	(void)ctx;
+	(void)is_transparent;
+	(void)is_decal;
+	if (srole == SCENERY_SHADE_PART_NONE || srole == SCENERY_SHADE_PART_BEAM)
+		*out_skip = TRUE;
+	return srole;
+}
+
+static int mtess_shader_frag_grenade(
+	struct mtess_model_ctx const *ctx,
+	char const *shader_name,
+	boolean is_transparent,
+	boolean is_decal,
+	boolean *out_skip)
+{
+	char folded_s[256];
+
+	(void)ctx;
+	(void)is_transparent;
+	(void)is_decal;
+	fold_tag_name(shader_name, folded_s, sizeof(folded_s));
+	if (strcmp(folded_s, "weapons/frag grenade/shaders/frag decal") == 0)
+		return _mtess_frag_role_decal;
+	if (!mtess_frag_host_decal_only())
+	{
+		if (strcmp(folded_s, "weapons/frag grenade/shaders/frag metal") == 0)
+			return _mtess_frag_role_body;
+		if (strcmp(folded_s, "weapons/frag grenade/shaders/frag plastic") == 0)
+			return _mtess_frag_role_upper;
+	}
+	*out_skip = TRUE;
+	return _mtess_frag_role_none;
+}
+
+static int mtess_shader_vehicle(
+	struct mtess_model_ctx const *ctx,
+	char const *shader_name,
+	boolean is_transparent,
+	boolean is_decal,
+	boolean *out_skip)
+{
+	(void)is_transparent;
+	(void)is_decal;
+	(void)out_skip;
+	if (!shader_name)
+		return MTESS_VEH_ROLE_NONE;
+	if ((ctx->model_variant & 2) &&
+		scenery_scorpion_classify_shader(shader_name) == SCENERY_SCORPION_PART_HULL_REFLECTIVE)
+	{
+		return MTESS_VEH_ROLE_SCORPION_HULL_REFLECTIVE;
+	}
+	if ((ctx->model_variant & 1) && scenery_warthog_is_hull_shader(shader_name))
+		return MTESS_VEH_ROLE_WARTHOG_HULL;
+	return MTESS_VEH_ROLE_NONE;
 }
 
 static boolean shader_name_should_skip(char const *name)
@@ -654,6 +1363,109 @@ static long build_position_welds(
 	safe_free(head);
 	safe_free(next);
 	safe_free(weld_nrm);
+	return weld_count;
+}
+
+/* Spatial weld strictly by (position, dominant_bone) ignoring normal & UV splits,
+so hard-surface faces meeting at sharp 30..120 deg creases share undirected edges. */
+static long build_position_bone_welds(
+	struct model_vertex_uncompressed const *verts,
+	long vcount,
+	real eps,
+	real cell_size,
+	long *vert_weld,
+	real_point3d *weld_pos,
+	short *weld_node)
+{
+	unsigned long hash_size = 64;
+	unsigned long mask;
+	long *head = NULL;
+	long *next = NULL;
+	long weld_count = 0;
+	real inv_cell = 1.0f / cell_size;
+	real tol2 = eps * eps;
+	long v;
+
+	while (hash_size < (unsigned long)vcount * 2UL)
+		hash_size <<= 1;
+	mask = hash_size - 1;
+
+	head = (long *)malloc(hash_size * sizeof(long));
+	next = (long *)malloc((size_t)vcount * sizeof(long));
+	if (!head || !next)
+	{
+		safe_free(head);
+		safe_free(next);
+		for (v = 0; v < vcount; v++)
+		{
+			vert_weld[v] = v;
+			weld_pos[v] = verts[v].position;
+			weld_node[v] = vertex_dominant_node(&verts[v]);
+		}
+		return vcount;
+	}
+
+	for (v = 0; v < (long)hash_size; v++)
+		head[v] = NONE;
+
+	for (v = 0; v < vcount; v++)
+	{
+		real_point3d p = verts[v].position;
+		short dom_node = vertex_dominant_node(&verts[v]);
+		long ix = (long)floor((double)(p.x * inv_cell));
+		long iy = (long)floor((double)(p.y * inv_cell));
+		long iz = (long)floor((double)(p.z * inv_cell));
+		long found = NONE;
+		int dx, dy, dz;
+
+		for (dx = -1; dx <= 1 && found == NONE; dx++)
+		{
+			for (dy = -1; dy <= 1 && found == NONE; dy++)
+			{
+				for (dz = -1; dz <= 1 && found == NONE; dz++)
+				{
+					unsigned long slot = weld_cell_hash(ix + dx, iy + dy, iz + dz, dom_node) & mask;
+					long w = head[slot];
+
+					while (w != NONE)
+					{
+						if (weld_node[w] == dom_node)
+						{
+							real ex = p.x - weld_pos[w].x;
+							real ey = p.y - weld_pos[w].y;
+							real ez = p.z - weld_pos[w].z;
+
+							if (ex * ex + ey * ey + ez * ez <= tol2)
+							{
+								found = w;
+								break;
+							}
+						}
+						w = next[w];
+					}
+				}
+			}
+		}
+
+		if (found != NONE)
+		{
+			vert_weld[v] = found;
+		}
+		else
+		{
+			unsigned long slot = weld_cell_hash(ix, iy, iz, dom_node) & mask;
+			long w = weld_count++;
+
+			weld_pos[w] = p;
+			weld_node[w] = dom_node;
+			next[w] = head[slot];
+			head[slot] = w;
+			vert_weld[v] = w;
+		}
+	}
+
+	safe_free(head);
+	safe_free(next);
 	return weld_count;
 }
 
@@ -1374,6 +2186,8 @@ static void recompute_normals_and_tangents(
 
 static boolean process_model_part(
 	struct mtess_model_geometry_part *part,
+	boolean warthog_r8_hull,
+	long lod_slot,
 	long *out_old_tris,
 	long *out_new_tris)
 {
@@ -1487,8 +2301,8 @@ static boolean process_model_part(
 			vec3_ensure_unit(&dst->tangent, 1.0f, 0.0f, 0.0f);
 			vec3_ensure_unit(&dst->binormal, 0.0f, 1.0f, 0.0f);
 
-			dst->texcoord.x = ((real)src[i].texcoord.x * 2.0f + 1.0f) * (1.0f / 65535.0f);
-			dst->texcoord.y = ((real)src[i].texcoord.y * 2.0f + 1.0f) * (1.0f / 65535.0f);
+			dst->texcoord.x = ((real)src[i].texcoord.x * 2.0f + 1.0f) / 65535.0f;
+			dst->texcoord.y = ((real)src[i].texcoord.y * 2.0f + 1.0f) / 65535.0f;
 			dst->nodes[0] = (short)(src[i].nodes[0] / 3);
 			dst->nodes[1] = (short)(src[i].nodes[1] / 3);
 			dst->node_weights[0] = clamp01((real)src[i].node_weight * (1.0f / 32767.0f));
@@ -1813,6 +2627,9 @@ static boolean process_model_part(
 	recompute_normals_and_tangents(sub_verts, sub_vcount, sub_tris, sub_tcount,
 		sub_vert_weld, sub_weld_count, winding_sign);
 
+	if (warthog_r8_hull)
+		(void)scenery_warthog_refine_hull(&sub_verts, &sub_vcount, &sub_tris, &sub_tcount, lod_slot);
+
 	/* 9. Repack vertices in original format & allocate persistent geometry buffers */
 	if (orig_vtype == _rasterizer_vertex_type_model_compressed)
 		vb_bytes = (unsigned long)sub_vcount * (unsigned long)sizeof(struct model_vertex_compressed);
@@ -1910,37 +2727,4129 @@ cleanup:
 	return ok;
 }
 
+/* ---------- Track 4 Phase 3: Unified Selective Silhouette Beveling ---------- */
+
+struct mtess_bevel_edge
+{
+	long w_lo;
+	long w_hi;
+	long adj_count;
+	long tri[2];
+	long opp_weld[2];
+	boolean is_beveled;
+	real_vector3d shift;
+	real_vector3d middle;
+	real band;
+};
+
+static unsigned long bevel_edge_hash(long a, long b)
+{
+	unsigned long h = (unsigned long)a * 2654435761UL ^ (unsigned long)b * 2246822519UL;
+
+	h ^= h >> 16;
+	h *= 2246822519UL;
+	h ^= h >> 13;
+	return h;
+}
+
+static void bevel_edge_insert(
+	struct mtess_bevel_edge *table,
+	unsigned long mask,
+	long wa,
+	long wb,
+	long w_opp,
+	long tri_idx)
+{
+	long lo = (wa < wb) ? wa : wb;
+	long hi = (wa < wb) ? wb : wa;
+	unsigned long slot = bevel_edge_hash(lo, hi) & mask;
+
+	for (;;)
+	{
+		struct mtess_bevel_edge *e = &table[slot];
+
+		if (e->adj_count == 0)
+		{
+			e->w_lo = lo;
+			e->w_hi = hi;
+			e->adj_count = 1;
+			e->tri[0] = tri_idx;
+			e->opp_weld[0] = w_opp;
+			e->tri[1] = NONE;
+			e->opp_weld[1] = NONE;
+			return;
+		}
+		if (e->w_lo == lo && e->w_hi == hi)
+		{
+			if (e->adj_count == 1)
+			{
+				e->tri[1] = tri_idx;
+				e->opp_weld[1] = w_opp;
+			}
+			e->adj_count++;
+			return;
+		}
+		slot = (slot + 1UL) & mask;
+	}
+}
+
+static struct mtess_bevel_edge const *bevel_edge_find(
+	struct mtess_bevel_edge const *table,
+	unsigned long mask,
+	long wa,
+	long wb)
+{
+	long lo = (wa < wb) ? wa : wb;
+	long hi = (wa < wb) ? wb : wa;
+	unsigned long slot = bevel_edge_hash(lo, hi) & mask;
+
+	for (;;)
+	{
+		struct mtess_bevel_edge const *e = &table[slot];
+
+		if (e->adj_count == 0)
+			return NULL;
+		if (e->w_lo == lo && e->w_hi == hi)
+			return e;
+		slot = (slot + 1UL) & mask;
+	}
+}
+
+static real point_to_line_altitude(
+	real_point3d const *p_opp,
+	real_point3d const *p_a,
+	real_point3d const *p_b)
+{
+	real_vector3d ab, ap, cr;
+	real ab_len;
+
+	ab.i = p_b->x - p_a->x;
+	ab.j = p_b->y - p_a->y;
+	ab.k = p_b->z - p_a->z;
+	ab_len = vec3_normalize(&ab);
+	if (ab_len <= 1e-8f)
+		return 0.0f;
+	ap.i = p_opp->x - p_a->x;
+	ap.j = p_opp->y - p_a->y;
+	ap.k = p_opp->z - p_a->z;
+	vec3_cross(&ab, &ap, &cr);
+	return (real)sqrt((double)(cr.i * cr.i + cr.j * cr.j + cr.k * cr.k));
+}
+
+/* Canonical 1D edge parameter in [0, 1] from endpoint a to endpoint b.
+Symmetric when both endpoints are beveled; clustered near whichever endpoint is beveled. */
+static real bevel_edge_param(long k, long step_k, boolean bev_a, boolean bev_b)
+{
+	real t;
+
+	if (k <= 0)
+		return 0.0f;
+	if (k >= step_k)
+		return 1.0f;
+	t = (real)k / (real)step_k;
+	if (bev_a && bev_b)
+	{
+		if (t <= 0.5f)
+			return 0.5f * (real)pow((double)(2.0f * t), 2.1);
+		return 1.0f - 0.5f * (real)pow((double)(2.0f * (1.0f - t)), 2.1);
+	}
+	if (bev_a)
+		return (real)pow((double)t, 2.2);
+	if (bev_b)
+		return 1.0f - (real)pow((double)(1.0f - t), 2.2);
+	return t;
+}
+
+static void reorthogonalize_tbn(struct model_vertex_uncompressed *v)
+{
+	real_vector3d n = v->normal;
+	real_vector3d t = v->tangent;
+	real_vector3d b = v->binormal;
+	real_vector3d cross_nt, ortho_t, ortho_b;
+	real dot_nt, hand;
+
+	vec3_ensure_unit(&n, 0.0f, 0.0f, 1.0f);
+	vec3_cross(&n, &t, &cross_nt);
+	hand = (vec3_dot(&cross_nt, &b) < 0.0f) ? -1.0f : 1.0f;
+
+	dot_nt = vec3_dot(&n, &t);
+	ortho_t.i = t.i - n.i * dot_nt;
+	ortho_t.j = t.j - n.j * dot_nt;
+	ortho_t.k = t.k - n.k * dot_nt;
+	if (vec3_normalize(&ortho_t) <= 1e-6f)
+	{
+		real_vector3d ref;
+
+		ref.i = (fabs((double)n.i) < 0.9) ? 1.0f : 0.0f;
+		ref.j = (fabs((double)n.i) < 0.9) ? 0.0f : 1.0f;
+		ref.k = 0.0f;
+		vec3_cross(&n, &ref, &ortho_t);
+		vec3_ensure_unit(&ortho_t, 1.0f, 0.0f, 0.0f);
+	}
+
+	vec3_cross(&n, &ortho_t, &ortho_b);
+	ortho_b.i *= hand;
+	ortho_b.j *= hand;
+	ortho_b.k *= hand;
+	vec3_ensure_unit(&ortho_b, 0.0f, 1.0f, 0.0f);
+
+	v->normal = n;
+	v->tangent = ortho_t;
+	v->binormal = ortho_b;
+}
+
+/* Evaluate one watertight beveled sub-vertex on original triangle (va, vb, vc) at
+barycentric weights (w0, w1, w2). Stores un-displaced base_pos into *out_base_pos. */
+static void eval_bevel_subvertex(
+	struct model_vertex_uncompressed const *va,
+	struct model_vertex_uncompressed const *vb,
+	struct model_vertex_uncompressed const *vc,
+	long const tri_w[3],
+	struct mtess_bevel_edge const *const tri_edges[3],
+	real const tri_alts[3],
+	long const *v_bev_count,
+	real_vector3d const *v_corner_shift,
+	real_vector3d const *v_corner_mid,
+	real const *v_band_min,
+	real w0,
+	real w1,
+	real w2,
+	struct model_vertex_uncompressed *out_v,
+	real_point3d *out_base_pos)
+{
+	real weights[3];
+	struct model_vertex_uncompressed const *corners[3];
+	real_point3d base_p;
+	real_vector3d disp, nrm, tan_v, bin_v;
+	int corner_idx = -1;
+	int zero_idx = -1;
+	int zero_count = 0;
+	int k;
+
+	weights[0] = w0;
+	weights[1] = w1;
+	weights[2] = w2;
+	corners[0] = va;
+	corners[1] = vb;
+	corners[2] = vc;
+
+	base_p.x = w0 * va->position.x + w1 * vb->position.x + w2 * vc->position.x;
+	base_p.y = w0 * va->position.y + w1 * vb->position.y + w2 * vc->position.y;
+	base_p.z = w0 * va->position.z + w1 * vb->position.z + w2 * vc->position.z;
+	*out_base_pos = base_p;
+
+	nrm.i = w0 * va->normal.i + w1 * vb->normal.i + w2 * vc->normal.i;
+	nrm.j = w0 * va->normal.j + w1 * vb->normal.j + w2 * vc->normal.j;
+	nrm.k = w0 * va->normal.k + w1 * vb->normal.k + w2 * vc->normal.k;
+	vec3_ensure_unit(&nrm, 0.0f, 0.0f, 1.0f);
+
+	tan_v.i = w0 * va->tangent.i + w1 * vb->tangent.i + w2 * vc->tangent.i;
+	tan_v.j = w0 * va->tangent.j + w1 * vb->tangent.j + w2 * vc->tangent.j;
+	tan_v.k = w0 * va->tangent.k + w1 * vb->tangent.k + w2 * vc->tangent.k;
+	bin_v.i = w0 * va->binormal.i + w1 * vb->binormal.i + w2 * vc->binormal.i;
+	bin_v.j = w0 * va->binormal.j + w1 * vb->binormal.j + w2 * vc->binormal.j;
+	bin_v.k = w0 * va->binormal.k + w1 * vb->binormal.k + w2 * vc->binormal.k;
+
+	disp.i = 0.0f;
+	disp.j = 0.0f;
+	disp.k = 0.0f;
+
+	for (k = 0; k < 3; k++)
+	{
+		if (weights[k] >= 1.0f - 1e-6f)
+			corner_idx = k;
+		if (weights[k] <= 1e-6f)
+		{
+			zero_idx = k;
+			zero_count++;
+		}
+	}
+
+	if (corner_idx >= 0)
+	{
+		/* Case A: Triangle corner (bit-identical across all incident faces) */
+		long wc = tri_w[corner_idx];
+
+		if (v_bev_count[wc] > 0)
+		{
+			disp = v_corner_shift[wc];
+			nrm = v_corner_mid[wc];
+			vec3_ensure_unit(&nrm, 0.0f, 0.0f, 1.0f);
+		}
+	}
+	else if (zero_count == 1)
+	{
+		/* Case B: Boundary edge interior opposite zero_idx (strictly symmetric in endpoints) */
+		int i0 = (zero_idx + 1) % 3;
+		int i1 = (zero_idx + 2) % 3;
+		long wa = tri_w[i0];
+		long wb = tri_w[i1];
+		real t = clamp01(weights[i1]);
+		struct mtess_bevel_edge const *e = tri_edges[i0];
+
+		if (e && e->is_beveled)
+		{
+			real ea = (real)pow((double)(1.0f - t), 3.0);
+			real eb = (real)pow((double)t, 3.0);
+			real em = 1.0f - ea - eb;
+
+			if (em < 0.0f)
+				em = 0.0f;
+			disp.i = ea * v_corner_shift[wa].i + eb * v_corner_shift[wb].i + em * e->shift.i;
+			disp.j = ea * v_corner_shift[wa].j + eb * v_corner_shift[wb].j + em * e->shift.j;
+			disp.k = ea * v_corner_shift[wa].k + eb * v_corner_shift[wb].k + em * e->shift.k;
+
+			nrm.i = ea * v_corner_mid[wa].i + eb * v_corner_mid[wb].i + em * e->middle.i;
+			nrm.j = ea * v_corner_mid[wa].j + eb * v_corner_mid[wb].j + em * e->middle.j;
+			nrm.k = ea * v_corner_mid[wa].k + eb * v_corner_mid[wb].k + em * e->middle.k;
+			vec3_ensure_unit(&nrm, 0.0f, 0.0f, 1.0f);
+		}
+		else
+		{
+			/* Un-beveled edge touching 1 or 2 beveled corners: falloff uses ONLY edge_len */
+			real dx = corners[i1]->position.x - corners[i0]->position.x;
+			real dy = corners[i1]->position.y - corners[i0]->position.y;
+			real dz = corners[i1]->position.z - corners[i0]->position.z;
+			real elen = (real)sqrt((double)(dx * dx + dy * dy + dz * dz));
+
+			if (v_bev_count[wa] > 0 && v_band_min[wa] > 1e-7f)
+			{
+				real u = clamp01(1.0f - (t * elen) / v_band_min[wa]);
+				real fa = (real)pow((double)u, 1.6);
+				real fa2 = fa * fa;
+
+				disp.i += v_corner_shift[wa].i * fa2;
+				disp.j += v_corner_shift[wa].j * fa2;
+				disp.k += v_corner_shift[wa].k * fa2;
+				nrm.i += (v_corner_mid[wa].i - nrm.i) * fa;
+				nrm.j += (v_corner_mid[wa].j - nrm.j) * fa;
+				nrm.k += (v_corner_mid[wa].k - nrm.k) * fa;
+				vec3_ensure_unit(&nrm, 0.0f, 0.0f, 1.0f);
+			}
+			if (v_bev_count[wb] > 0 && v_band_min[wb] > 1e-7f)
+			{
+				real u = clamp01(1.0f - ((1.0f - t) * elen) / v_band_min[wb]);
+				real fb = (real)pow((double)u, 1.6);
+				real fb2 = fb * fb;
+
+				disp.i += v_corner_shift[wb].i * fb2;
+				disp.j += v_corner_shift[wb].j * fb2;
+				disp.k += v_corner_shift[wb].k * fb2;
+				nrm.i += (v_corner_mid[wb].i - nrm.i) * fb;
+				nrm.j += (v_corner_mid[wb].j - nrm.j) * fb;
+				nrm.k += (v_corner_mid[wb].k - nrm.k) * fb;
+				vec3_ensure_unit(&nrm, 0.0f, 0.0f, 1.0f);
+			}
+		}
+	}
+	else
+	{
+		/* Case C: Strictly interior sub-vertex */
+		for (k = 0; k < 3; k++)
+		{
+			struct mtess_bevel_edge const *e = tri_edges[k];
+			int opp = (k + 2) % 3;
+
+			if (e && e->is_beveled && e->band > 1e-7f)
+			{
+				real dist = weights[opp] * tri_alts[k];
+				real u = clamp01(1.0f - dist / e->band);
+				real fade = (real)pow((double)u, 1.6);
+				real fade2 = fade * fade;
+
+				disp.i += e->shift.i * fade2;
+				disp.j += e->shift.j * fade2;
+				disp.k += e->shift.k * fade2;
+				nrm.i += (e->middle.i - nrm.i) * fade;
+				nrm.j += (e->middle.j - nrm.j) * fade;
+				nrm.k += (e->middle.k - nrm.k) * fade;
+				vec3_ensure_unit(&nrm, 0.0f, 0.0f, 1.0f);
+			}
+		}
+	}
+
+	out_v->position.x = base_p.x + disp.i;
+	out_v->position.y = base_p.y + disp.j;
+	out_v->position.z = base_p.z + disp.k;
+	out_v->normal = nrm;
+	out_v->tangent = tan_v;
+	out_v->binormal = bin_v;
+	out_v->texcoord.x = w0 * va->texcoord.x + w1 * vb->texcoord.x + w2 * vc->texcoord.x;
+	out_v->texcoord.y = w0 * va->texcoord.y + w1 * vb->texcoord.y + w2 * vc->texcoord.y;
+	blend_skinning_weights(va, vb, vc, w0, w1, w2, out_v->nodes, out_v->node_weights);
+	reorthogonalize_tbn(out_v);
+}
+
+/* ---------- Rest-Space Smooth Normal Profiles (Shotgun FP & Pistol FP) ---------- */
+
+static void reorthogonalize_tbn_with_old_normal(
+	struct model_vertex_uncompressed *v,
+	real_vector3d const *old_n)
+{
+	real_vector3d n = v->normal;
+	real_vector3d old_t = v->tangent;
+	real_vector3d old_b = v->binormal;
+	real_vector3d cross_nt, ortho_t, ortho_b;
+	real dot_nt, hand;
+
+	vec3_ensure_unit(&n, 0.0f, 0.0f, 1.0f);
+	vec3_cross(old_n, &old_t, &cross_nt);
+	hand = (vec3_dot(&cross_nt, &old_b) < 0.0f) ? -1.0f : 1.0f;
+
+	dot_nt = vec3_dot(&n, &old_t);
+	ortho_t.i = old_t.i - n.i * dot_nt;
+	ortho_t.j = old_t.j - n.j * dot_nt;
+	ortho_t.k = old_t.k - n.k * dot_nt;
+	if (vec3_normalize(&ortho_t) <= 1e-6f)
+	{
+		real_vector3d ref;
+
+		ref.i = (fabs((double)n.i) < 0.9) ? 1.0f : 0.0f;
+		ref.j = (fabs((double)n.i) < 0.9) ? 0.0f : 1.0f;
+		ref.k = 0.0f;
+		vec3_cross(&n, &ref, &ortho_t);
+		vec3_ensure_unit(&ortho_t, 1.0f, 0.0f, 0.0f);
+	}
+
+	vec3_cross(&n, &ortho_t, &ortho_b);
+	ortho_b.i *= hand;
+	ortho_b.j *= hand;
+	ortho_b.k *= hand;
+	vec3_ensure_unit(&ortho_b, 0.0f, 1.0f, 0.0f);
+
+	v->normal = n;
+	v->tangent = ortho_t;
+	v->binormal = ortho_b;
+}
+
+static double mtess_smooth_ramp(double lo, double hi, double val)
+{
+	double a = (val - lo) / (hi - lo);
+
+	if (a < 0.0)
+		a = 0.0;
+	else if (a > 1.0)
+		a = 1.0;
+	return a * a * (3.0 - 2.0 * a);
+}
+
+static double mtess_dsgn(double v)
+{
+	if (v > 0.0)
+		return 1.0;
+	if (v < 0.0)
+		return -1.0;
+	return 0.0;
+}
+
+static double mtess_wrap01(double val)
+{
+	double r = fmod(val, 1.0);
+
+	if (r < 0.0)
+		r += 1.0;
+	return r;
+}
+
+static double pistol_arch_distance(double y, double z)
+{
+	double ay = fabs(y) / 5.07;
+	double az = (z - 23.47) / 4.82;
+	double py, pz;
+
+	if (az < 0.0)
+		az = 0.0;
+	py = (ay > 0.0) ? pow(ay, 2.13) : 0.0;
+	pz = (az > 0.0) ? pow(az, 2.13) : 0.0;
+	if (py + pz <= 0.0)
+		return -5.07;
+	return 5.07 * (pow(py + pz, 1.0 / 2.13) - 1.0);
+}
+
+static double pistol_arch_shape(double y, double z, double span)
+{
+	double tilt = z - 26.33;
+	double slope = 0.5 * (tilt + sqrt(tilt * tilt + 0.38 * 0.38));
+
+	return -37.23 + 0.296 * slope
+		+ 0.127 * (1.0 - mtess_smooth_ramp(-span, span, pistol_arch_distance(y, z)));
+}
+
+static long apply_fp_normal_profile(
+	struct model_vertex_uncompressed *verts,
+	long vcount,
+	int normal_profile)
+{
+	long i;
+	long smoothed = 0;
+
+	if (!verts || vcount <= 0 || normal_profile == _mtess_normal_profile_none)
+		return 0;
+
+	if (normal_profile == _mtess_normal_profile_shotgun_fp)
+	{
+		for (i = 0; i < vcount; i++)
+		{
+			struct model_vertex_uncompressed *v = &verts[i];
+			double x = (double)v->position.x * 1000.0;
+			double y = (double)v->position.y * 1000.0;
+			double z = (double)v->position.z * 1000.0;
+			double ramp;
+			double h, tilt, angle, ca, sa;
+			double gx, gy, gz, glen;
+			double nx, ny, nz, weight;
+			double bx, by, bz, blen;
+
+			ramp = mtess_smooth_ramp(-92.0, -95.5, x)
+				* mtess_smooth_ramp(-193.0, -148.0, x)
+				* mtess_smooth_ramp(8.5, 13.5, z);
+			if (ramp <= 0.0)
+				continue;
+
+			h = mtess_smooth_ramp(-94.5, -99.7, x);
+			tilt = 0.34 * sin(h * MTESS_PI) - 0.038 * h;
+			angle = (0.092 + 0.035 * h) * y
+				+ 0.73 * mtess_dsgn(y) * mtess_smooth_ramp(2.1, 6.5, fabs(y));
+			ca = cos(angle);
+			sa = sin(angle);
+			gx = tilt * ca;
+			gy = sa;
+			gz = ca;
+			glen = sqrt(gx * gx + gy * gy + gz * gz);
+			if (glen < 1e-8)
+				glen = 1e-8;
+			gx /= glen;
+			gy /= glen;
+			gz /= glen;
+
+			nx = (double)v->normal.i;
+			ny = (double)v->normal.j;
+			nz = (double)v->normal.k;
+			weight = ramp * mtess_smooth_ramp(0.05, 0.46, gx * nx + gy * ny + gz * nz);
+			if (weight <= 0.0)
+				continue;
+
+			bx = nx + weight * (gx - nx);
+			by = ny + weight * (gy - ny);
+			bz = nz + weight * (gz - nz);
+			blen = sqrt(bx * bx + by * by + bz * bz);
+			if (blen <= 1e-8)
+				continue;
+			bx /= blen;
+			by /= blen;
+			bz /= blen;
+
+			if (nx * bx + ny * by + nz * bz > 0.35)
+			{
+				real_vector3d old_n = v->normal;
+
+				v->normal.i = (real)bx;
+				v->normal.j = (real)by;
+				v->normal.k = (real)bz;
+				reorthogonalize_tbn_with_old_normal(v, &old_n);
+				smoothed++;
+			}
+		}
+	}
+	else if (normal_profile == _mtess_normal_profile_pistol_fp)
+	{
+		for (i = 0; i < vcount; i++)
+		{
+			struct model_vertex_uncompressed *v = &verts[i];
+			double x = (double)v->position.x * 1000.0;
+			double y = (double)v->position.y * 1000.0;
+			double z = (double)v->position.z * 1000.0;
+			double u = mtess_wrap01((double)v->texcoord.x) * 512.0;
+			double tv = mtess_wrap01((double)v->texcoord.y) * 512.0;
+			double nx = (double)v->normal.i;
+			double ny = (double)v->normal.j;
+			double nz = (double)v->normal.k;
+
+			if (u > 427.0 && tv > 322.0 && tv < 482.0 && z > 25.1 && x > 14.0)
+			{
+				/* Front slide rest-space smooth crown normal (study23/normals.py) */
+				double w = fabs(y);
+				double bend = (0.105 * w
+					+ 0.636 * mtess_smooth_ramp(1.54, 4.29, w)
+					+ 0.315 * mtess_smooth_ramp(4.35, 6.9, w)) * mtess_dsgn(y);
+				double tilt = -0.49
+					+ 0.5 * mtess_smooth_ramp(17.0, 33.0, x)
+					+ 0.26 * mtess_smooth_ramp(37.0, 44.0, x);
+				double cb = cos(bend);
+				double gx = sin(tilt) * cb;
+				double gy = sin(bend);
+				double gz = cos(tilt) * cb;
+				double glen = sqrt(gx * gx + gy * gy + gz * gz);
+
+				if (glen > 1e-8)
+				{
+					gx /= glen;
+					gy /= glen;
+					gz /= glen;
+					if (gx * nx + gy * ny + gz * nz > 0.5)
+					{
+						real_vector3d old_n = v->normal;
+
+						v->normal.i = (real)gx;
+						v->normal.j = (real)gy;
+						v->normal.k = (real)gz;
+						reorthogonalize_tbn_with_old_normal(v, &old_n);
+						smoothed++;
+					}
+				}
+			}
+			else if (u > 315.5 && u < 427.0 && tv > 404.0 && x < -34.0)
+			{
+				/* Rear graphite arch continuous shading normal (study24/edge/arch.py) */
+				double d = pistol_arch_distance(y, z);
+				double shade = (1.0 - mtess_smooth_ramp(0.54, 1.43, d))
+					* (1.0 - mtess_smooth_ramp(28.5, 29.72, z));
+
+				if (shade > 0.0)
+				{
+					double eps = 0.003;
+					double sy = (pistol_arch_shape(y + eps, z, 0.21) - pistol_arch_shape(y - eps, z, 0.21)) / (2.0 * eps);
+					double sz = (pistol_arch_shape(y, z + eps, 0.21) - pistol_arch_shape(y, z - eps, 0.21)) / (2.0 * eps);
+					double gx = -1.0;
+					double gy = sy;
+					double gz = sz;
+					double glen = sqrt(gx * gx + gy * gy + gz * gz);
+					double bx, by, bz, blen;
+
+					if (glen > 1e-12)
+					{
+						gx /= glen;
+						gy /= glen;
+						gz /= glen;
+						bx = nx + shade * (gx - nx);
+						by = ny + shade * (gy - ny);
+						bz = nz + shade * (gz - nz);
+						blen = sqrt(bx * bx + by * by + bz * bz);
+						if (blen > 1e-8)
+						{
+							bx /= blen;
+							by /= blen;
+							bz /= blen;
+							if (bx * nx + by * ny + bz * nz > 0.5)
+							{
+								real_vector3d old_n = v->normal;
+
+								v->normal.i = (real)bx;
+								v->normal.j = (real)by;
+								v->normal.k = (real)bz;
+								reorthogonalize_tbn_with_old_normal(v, &old_n);
+								smoothed++;
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	return smoothed;
+}
+
+static boolean process_hard_surface_bevel_part(
+	struct mtess_model_geometry_part *part,
+	int normal_profile,
+	long *out_old_tris,
+	long *out_new_tris,
+	long *out_beveled_edges,
+	long *out_profile_verts)
+{
+	short orig_vtype = part->vertex_buffer.type;
+	long orig_vcount = part->vertex_buffer.count;
+	long index_count;
+	byte *locked_vb = NULL;
+	byte *locked_ib = NULL;
+	struct model_vertex_uncompressed *orig_verts = NULL;
+	unsigned short *orig_tris = NULL;
+	long orig_tcount = 0;
+	long *orig_vert_weld = NULL;
+	real_point3d *orig_weld_pos = NULL;
+	short *orig_weld_node = NULL;
+	long orig_weld_count = 0;
+	real_vector3d *face_unit_n = NULL;
+	struct mtess_tri_bones *tri_bones = NULL;
+	struct mtess_bevel_edge *bevel_edges = NULL;
+	unsigned long edge_table_size = 64;
+	unsigned long edge_table_mask;
+	long *v_bev_count = NULL;
+	real_vector3d *v_corner_shift = NULL;
+	real_vector3d *v_corner_mid = NULL;
+	real *v_band_min = NULL;
+	long beveled_edge_count = 0;
+	long profile_verts = 0;
+	long step_k = 4;
+	long sub_vcount = 0, sub_tcount = 0;
+	struct model_vertex_uncompressed *sub_verts = NULL;
+	real_point3d *sub_base_pos = NULL;
+	real_vector3d *sub_delta = NULL;
+	unsigned short *sub_tris = NULL;
+	long *sub_tri_orig = NULL;
+	long *sub_vert_group = NULL;
+	real_point3d *sub_group_pos = NULL;
+	short *sub_group_node = NULL;
+	real *group_scale = NULL;
+	long sub_group_count = 0;
+	struct model_vertex_uncompressed *pack_verts = NULL;
+	unsigned short *pack_tris = NULL;
+	long pack_vcount = 0, pack_tcount = 0;
+	real winding_accum = 0.0f;
+	real winding_sign = 1.0f;
+	unsigned long vb_bytes = 0, ib_bytes = 0;
+	void *vb_mem = NULL;
+	void *ib_mem = NULL;
+	boolean vb_contiguous = FALSE;
+	boolean ib_contiguous = FALSE;
+	struct vertex_buffer new_vb;
+	struct triangle_buffer new_ib;
+	char geo_name[64];
+	long i, t, w, v_cur, t_cur, step;
+	unsigned long slot;
+	boolean ok = FALSE;
+
+	memset(&new_vb, 0, sizeof(new_vb));
+	memset(&new_ib, 0, sizeof(new_ib));
+
+	if (part->triangle_buffer.type == _triangle_buffer_type_triangles)
+		index_count = part->triangle_buffer.count * 3;
+	else if (part->triangle_buffer.type == _triangle_buffer_type_precompiled_strip)
+		index_count = part->triangle_buffer.count + 2;
+	else
+		return FALSE;
+
+	if (orig_vcount < 3 || orig_vcount >= UNSIGNED_SHORT_MAX || index_count < 3)
+		return FALSE;
+
+	IDirect3DVertexBuffer8_Lock((IDirect3DVertexBuffer8 *)part->vertex_buffer.hardware_format,
+		0, 0, &locked_vb, D3DLOCK_READONLY);
+	IDirect3DIndexBuffer8_Lock((IDirect3DIndexBuffer8 *)part->triangle_buffer.hardware_format,
+		0, 0, &locked_ib, D3DLOCK_READONLY);
+	if (!locked_vb || !locked_ib)
+	{
+		if (locked_vb)
+			IDirect3DVertexBuffer8_Unlock((IDirect3DVertexBuffer8 *)part->vertex_buffer.hardware_format);
+		if (locked_ib)
+			IDirect3DIndexBuffer8_Unlock((IDirect3DIndexBuffer8 *)part->triangle_buffer.hardware_format);
+		return FALSE;
+	}
+
+	orig_verts = (struct model_vertex_uncompressed *)malloc((size_t)orig_vcount * sizeof(*orig_verts));
+	orig_tris = (unsigned short *)malloc((size_t)part->triangle_buffer.count * 3UL * sizeof(unsigned short));
+	if (!orig_verts || !orig_tris)
+	{
+		IDirect3DVertexBuffer8_Unlock((IDirect3DVertexBuffer8 *)part->vertex_buffer.hardware_format);
+		IDirect3DIndexBuffer8_Unlock((IDirect3DIndexBuffer8 *)part->triangle_buffer.hardware_format);
+		goto cleanup;
+	}
+
+	if (orig_vtype == _rasterizer_vertex_type_model_compressed)
+	{
+		struct model_vertex_compressed const *src = (struct model_vertex_compressed const *)locked_vb;
+
+		for (i = 0; i < orig_vcount; i++)
+		{
+			struct model_vertex_uncompressed *dst = &orig_verts[i];
+
+			dst->position = src[i].position;
+			if (!is_finite_real(dst->position.x) || !is_finite_real(dst->position.y) || !is_finite_real(dst->position.z))
+			{
+				dst->position.x = 0.0f;
+				dst->position.y = 0.0f;
+				dst->position.z = 0.0f;
+			}
+			dst->normal = uncompress_int32_to_real_vector3d(src[i].normal);
+			dst->binormal = uncompress_int32_to_real_vector3d(src[i].binormal);
+			dst->tangent = uncompress_int32_to_real_vector3d(src[i].tangent);
+			vec3_ensure_unit(&dst->normal, 0.0f, 0.0f, 1.0f);
+			vec3_ensure_unit(&dst->tangent, 1.0f, 0.0f, 0.0f);
+			vec3_ensure_unit(&dst->binormal, 0.0f, 1.0f, 0.0f);
+			dst->texcoord.x = ((real)src[i].texcoord.x * 2.0f + 1.0f) / 65535.0f;
+			dst->texcoord.y = ((real)src[i].texcoord.y * 2.0f + 1.0f) / 65535.0f;
+			dst->nodes[0] = (short)(src[i].nodes[0] / 3);
+			dst->nodes[1] = (short)(src[i].nodes[1] / 3);
+			dst->node_weights[0] = clamp01((real)src[i].node_weight * (1.0f / 32767.0f));
+			dst->node_weights[1] = 1.0f - dst->node_weights[0];
+		}
+	}
+	else
+	{
+		struct model_vertex_uncompressed const *src = (struct model_vertex_uncompressed const *)locked_vb;
+
+		for (i = 0; i < orig_vcount; i++)
+		{
+			struct model_vertex_uncompressed *dst = &orig_verts[i];
+			real w0, w1, wsum;
+
+			*dst = src[i];
+			if (!is_finite_real(dst->position.x) || !is_finite_real(dst->position.y) || !is_finite_real(dst->position.z))
+			{
+				dst->position.x = 0.0f;
+				dst->position.y = 0.0f;
+				dst->position.z = 0.0f;
+			}
+			vec3_ensure_unit(&dst->normal, 0.0f, 0.0f, 1.0f);
+			vec3_ensure_unit(&dst->tangent, 1.0f, 0.0f, 0.0f);
+			vec3_ensure_unit(&dst->binormal, 0.0f, 1.0f, 0.0f);
+			if (!is_finite_real(dst->texcoord.x)) dst->texcoord.x = 0.0f;
+			if (!is_finite_real(dst->texcoord.y)) dst->texcoord.y = 0.0f;
+			w0 = is_finite_real(dst->node_weights[0]) ? clamp01(dst->node_weights[0]) : 1.0f;
+			w1 = is_finite_real(dst->node_weights[1]) ? clamp01(dst->node_weights[1]) : (1.0f - w0);
+			wsum = w0 + w1;
+			if (wsum > 1e-6f)
+			{
+				dst->node_weights[0] = w0 / wsum;
+				dst->node_weights[1] = w1 / wsum;
+			}
+			else
+			{
+				dst->node_weights[0] = 1.0f;
+				dst->node_weights[1] = 0.0f;
+			}
+		}
+	}
+
+	{
+		unsigned short const *indices = (unsigned short const *)locked_ib;
+		long step_i = (part->triangle_buffer.type == _triangle_buffer_type_precompiled_strip) ? 1 : 3;
+
+		for (i = 0; i + 2 < index_count; i += step_i)
+		{
+			unsigned short a = indices[i];
+			unsigned short b = indices[i + 1];
+			unsigned short c = indices[i + 2];
+
+			if (a == b || b == c || a == c ||
+				a >= (unsigned short)orig_vcount ||
+				b >= (unsigned short)orig_vcount ||
+				c >= (unsigned short)orig_vcount)
+			{
+				continue;
+			}
+			if (part->triangle_buffer.type == _triangle_buffer_type_precompiled_strip && (i & 1))
+			{
+				unsigned short swap = b;
+
+				b = c;
+				c = swap;
+			}
+			orig_tris[orig_tcount * 3 + 0] = a;
+			orig_tris[orig_tcount * 3 + 1] = b;
+			orig_tris[orig_tcount * 3 + 2] = c;
+			orig_tcount++;
+		}
+	}
+
+	IDirect3DVertexBuffer8_Unlock((IDirect3DVertexBuffer8 *)part->vertex_buffer.hardware_format);
+	IDirect3DIndexBuffer8_Unlock((IDirect3DIndexBuffer8 *)part->triangle_buffer.hardware_format);
+
+	if (orig_tcount <= 0 || orig_tcount > MTESS_MAX_ORIG_TRIS)
+		goto cleanup;
+
+	if (!fp_bevel_enabled())
+	{
+		if (normal_profile == _mtess_normal_profile_none)
+			goto cleanup;
+		if (normal_profile == _mtess_normal_profile_launcher_body ||
+			normal_profile == _mtess_normal_profile_launcher_tubes)
+		{
+			int lpart = (normal_profile == _mtess_normal_profile_launcher_body)
+				? SCENERY_LAUNCHER_PART_BODY : SCENERY_LAUNCHER_PART_TUBES;
+			profile_verts = scenery_launcher_refine_part(
+				orig_verts, orig_vcount, orig_tris, orig_tcount, NULL, orig_tcount, lpart);
+		}
+		else
+		{
+			profile_verts = apply_fp_normal_profile(orig_verts, orig_vcount, normal_profile);
+		}
+		if (profile_verts <= 0)
+			goto cleanup;
+		pack_verts = orig_verts;
+		pack_vcount = orig_vcount;
+		pack_tris = orig_tris;
+		pack_tcount = orig_tcount;
+		goto repack_buffers;
+	}
+
+	/* Self-calibrate winding sign against authored vertex normals */
+	for (t = 0; t < orig_tcount; t++)
+	{
+		unsigned short ia = orig_tris[t * 3 + 0];
+		unsigned short ib = orig_tris[t * 3 + 1];
+		unsigned short ic = orig_tris[t * 3 + 2];
+		real_vector3d e1, e2, fn, avg_n;
+
+		e1.i = orig_verts[ib].position.x - orig_verts[ia].position.x;
+		e1.j = orig_verts[ib].position.y - orig_verts[ia].position.y;
+		e1.k = orig_verts[ib].position.z - orig_verts[ia].position.z;
+		e2.i = orig_verts[ic].position.x - orig_verts[ia].position.x;
+		e2.j = orig_verts[ic].position.y - orig_verts[ia].position.y;
+		e2.k = orig_verts[ic].position.z - orig_verts[ia].position.z;
+		vec3_cross(&e1, &e2, &fn);
+		avg_n.i = orig_verts[ia].normal.i + orig_verts[ib].normal.i + orig_verts[ic].normal.i;
+		avg_n.j = orig_verts[ia].normal.j + orig_verts[ib].normal.j + orig_verts[ic].normal.j;
+		avg_n.k = orig_verts[ia].normal.k + orig_verts[ib].normal.k + orig_verts[ic].normal.k;
+		winding_accum += vec3_dot(&fn, &avg_n);
+	}
+	winding_sign = (winding_accum < 0.0f) ? -1.0f : 1.0f;
+
+	/* Weld strictly by (position, dominant_bone) across sharp normal & UV splits */
+	orig_vert_weld = (long *)malloc((size_t)orig_vcount * sizeof(long));
+	orig_weld_pos = (real_point3d *)malloc((size_t)orig_vcount * sizeof(*orig_weld_pos));
+	orig_weld_node = (short *)malloc((size_t)orig_vcount * sizeof(short));
+	if (!orig_vert_weld || !orig_weld_pos || !orig_weld_node)
+		goto cleanup;
+
+	orig_weld_count = build_position_bone_welds(orig_verts, orig_vcount,
+		MTESS_WELD_EPS, MTESS_WELD_CELL, orig_vert_weld, orig_weld_pos, orig_weld_node);
+	if (orig_weld_count <= 0)
+		goto cleanup;
+
+	while (edge_table_size < (unsigned long)orig_tcount * 8UL)
+		edge_table_size <<= 1;
+	edge_table_mask = edge_table_size - 1;
+
+	face_unit_n = (real_vector3d *)malloc((size_t)orig_tcount * sizeof(*face_unit_n));
+	tri_bones = (struct mtess_tri_bones *)malloc((size_t)orig_tcount * sizeof(*tri_bones));
+	bevel_edges = (struct mtess_bevel_edge *)calloc(edge_table_size, sizeof(*bevel_edges));
+	v_bev_count = (long *)calloc((size_t)orig_weld_count, sizeof(long));
+	v_corner_shift = (real_vector3d *)calloc((size_t)orig_weld_count, sizeof(*v_corner_shift));
+	v_corner_mid = (real_vector3d *)calloc((size_t)orig_weld_count, sizeof(*v_corner_mid));
+	v_band_min = (real *)malloc((size_t)orig_weld_count * sizeof(real));
+	if (!face_unit_n || !tri_bones || !bevel_edges || !v_bev_count ||
+		!v_corner_shift || !v_corner_mid || !v_band_min)
+	{
+		goto cleanup;
+	}
+	for (w = 0; w < orig_weld_count; w++)
+		v_band_min[w] = 1.0f;
+
+	for (t = 0; t < orig_tcount; t++)
+	{
+		long wa = orig_vert_weld[orig_tris[t * 3 + 0]];
+		long wb = orig_vert_weld[orig_tris[t * 3 + 1]];
+		long wc = orig_vert_weld[orig_tris[t * 3 + 2]];
+		real_vector3d e1, e2, fn;
+
+		compute_tri_bone_set(orig_weld_node[wa], orig_weld_node[wb], orig_weld_node[wc], &tri_bones[t]);
+		if (wa == wb || wb == wc || wa == wc)
+		{
+			face_unit_n[t].i = 0.0f;
+			face_unit_n[t].j = 0.0f;
+			face_unit_n[t].k = 0.0f;
+			continue;
+		}
+		e1.i = orig_weld_pos[wb].x - orig_weld_pos[wa].x;
+		e1.j = orig_weld_pos[wb].y - orig_weld_pos[wa].y;
+		e1.k = orig_weld_pos[wb].z - orig_weld_pos[wa].z;
+		e2.i = orig_weld_pos[wc].x - orig_weld_pos[wa].x;
+		e2.j = orig_weld_pos[wc].y - orig_weld_pos[wa].y;
+		e2.k = orig_weld_pos[wc].z - orig_weld_pos[wa].z;
+		vec3_cross(&e1, &e2, &fn);
+		fn.i *= winding_sign;
+		fn.j *= winding_sign;
+		fn.k *= winding_sign;
+		if (vec3_normalize(&fn) <= 1e-8f)
+		{
+			fn.i = 0.0f;
+			fn.j = 0.0f;
+			fn.k = 0.0f;
+		}
+		face_unit_n[t] = fn;
+
+		bevel_edge_insert(bevel_edges, edge_table_mask, wa, wb, wc, t);
+		bevel_edge_insert(bevel_edges, edge_table_mask, wb, wc, wa, t);
+		bevel_edge_insert(bevel_edges, edge_table_mask, wc, wa, wb, t);
+	}
+
+	/* Detect sharp convex silhouette edges and compute circular-arc fillet parameters */
+	for (slot = 0; slot < edge_table_size; slot++)
+	{
+		struct mtess_bevel_edge *e = &bevel_edges[slot];
+		real_vector3d const *fn0;
+		real_vector3d const *fn1;
+		real_point3d const *pa;
+		real_point3d const *pb;
+		real_point3d const *pc0;
+		real_point3d const *pc1;
+		real_vector3d dc0, dc1, middle;
+		real dot_fn, alt0, alt1, alt, elen, rad, half_cos, sagitta, shift_mag, band;
+
+		if (e->adj_count != 2 || e->tri[0] == NONE || e->tri[1] == NONE)
+			continue;
+		if (tri_bone_sets_differ(&tri_bones[e->tri[0]], &tri_bones[e->tri[1]]))
+			continue;
+
+		fn0 = &face_unit_n[e->tri[0]];
+		fn1 = &face_unit_n[e->tri[1]];
+		if (vec3_dot(fn0, fn0) < 0.5f || vec3_dot(fn1, fn1) < 0.5f)
+			continue;
+
+		dot_fn = vec3_dot(fn0, fn1);
+		if (dot_fn < -0.49f || dot_fn > 0.974f)
+			continue;
+
+		pa = &orig_weld_pos[e->w_lo];
+		pb = &orig_weld_pos[e->w_hi];
+		pc0 = &orig_weld_pos[e->opp_weld[0]];
+		pc1 = &orig_weld_pos[e->opp_weld[1]];
+
+		/* Strict convexity test on both adjacent faces (never bevel concave inner creases) */
+		dc0.i = pc0->x - pa->x; dc0.j = pc0->y - pa->y; dc0.k = pc0->z - pa->z;
+		dc1.i = pc1->x - pa->x; dc1.j = pc1->y - pa->y; dc1.k = pc1->z - pa->z;
+		if (vec3_dot(fn1, &dc0) >= -1e-6f || vec3_dot(fn0, &dc1) >= -1e-6f)
+			continue;
+
+		alt0 = point_to_line_altitude(pc0, pa, pb);
+		alt1 = point_to_line_altitude(pc1, pa, pb);
+		alt = (alt0 < alt1) ? alt0 : alt1;
+		if (alt < 0.00018f)
+			continue;
+
+		elen = (real)sqrt((double)((pb->x - pa->x) * (pb->x - pa->x) +
+			(pb->y - pa->y) * (pb->y - pa->y) + (pb->z - pa->z) * (pb->z - pa->z)));
+		if (elen < 1e-6f)
+			continue;
+
+		middle.i = fn0->i + fn1->i;
+		middle.j = fn0->j + fn1->j;
+		middle.k = fn0->k + fn1->k;
+		if (vec3_normalize(&middle) <= 1e-6f)
+			continue;
+
+		rad = 0.00135f;
+		if (0.18f * alt < rad) rad = 0.18f * alt;
+		if (0.11f * elen < rad) rad = 0.11f * elen;
+
+		half_cos = (real)sqrt((double)(0.5f * (1.0f + dot_fn)));
+		if (half_cos < 0.15f)
+			half_cos = 0.15f;
+		sagitta = rad * (1.0f / half_cos - 1.0f);
+		shift_mag = (sagitta < 0.00072f) ? sagitta : 0.00072f;
+
+		band = 0.00175f;
+		if (0.36f * alt < band)
+			band = 0.36f * alt;
+		if (band < 0.00014f)
+			band = 0.00014f;
+
+		e->is_beveled = TRUE;
+		e->middle = middle;
+		e->shift.i = -middle.i * shift_mag;
+		e->shift.j = -middle.j * shift_mag;
+		e->shift.k = -middle.k * shift_mag;
+		e->band = band;
+		beveled_edge_count++;
+
+		v_bev_count[e->w_lo]++;
+		v_corner_shift[e->w_lo].i += e->shift.i;
+		v_corner_shift[e->w_lo].j += e->shift.j;
+		v_corner_shift[e->w_lo].k += e->shift.k;
+		v_corner_mid[e->w_lo].i += middle.i;
+		v_corner_mid[e->w_lo].j += middle.j;
+		v_corner_mid[e->w_lo].k += middle.k;
+		if (band < v_band_min[e->w_lo])
+			v_band_min[e->w_lo] = band;
+
+		v_bev_count[e->w_hi]++;
+		v_corner_shift[e->w_hi].i += e->shift.i;
+		v_corner_shift[e->w_hi].j += e->shift.j;
+		v_corner_shift[e->w_hi].k += e->shift.k;
+		v_corner_mid[e->w_hi].i += middle.i;
+		v_corner_mid[e->w_hi].j += middle.j;
+		v_corner_mid[e->w_hi].k += middle.k;
+		if (band < v_band_min[e->w_hi])
+			v_band_min[e->w_hi] = band;
+	}
+
+	if (beveled_edge_count == 0)
+	{
+		if (normal_profile == _mtess_normal_profile_none)
+			goto cleanup;
+		if (normal_profile == _mtess_normal_profile_launcher_body ||
+			normal_profile == _mtess_normal_profile_launcher_tubes)
+		{
+			int lpart = (normal_profile == _mtess_normal_profile_launcher_body)
+				? SCENERY_LAUNCHER_PART_BODY : SCENERY_LAUNCHER_PART_TUBES;
+			profile_verts = scenery_launcher_refine_part(
+				orig_verts, orig_vcount, orig_tris, orig_tcount, NULL, orig_tcount, lpart);
+		}
+		else
+		{
+			profile_verts = apply_fp_normal_profile(orig_verts, orig_vcount, normal_profile);
+		}
+		if (profile_verts <= 0)
+			goto cleanup;
+		pack_verts = orig_verts;
+		pack_vcount = orig_vcount;
+		pack_tris = orig_tris;
+		pack_tcount = orig_tcount;
+		goto repack_buffers;
+	}
+
+	for (w = 0; w < orig_weld_count; w++)
+	{
+		if (v_bev_count[w] > 0)
+		{
+			real inv_c = 1.0f / (real)v_bev_count[w];
+
+			v_corner_shift[w].i *= inv_c;
+			v_corner_shift[w].j *= inv_c;
+			v_corner_shift[w].k *= inv_c;
+			vec3_ensure_unit(&v_corner_mid[w], 0.0f, 0.0f, 1.0f);
+		}
+	}
+
+	/* Choose adaptive selective K respecting strict vertex/triangle budgets */
+	step_k = (orig_tcount <= 1300) ? 4 : ((orig_tcount <= 2500) ? 3 : 2);
+	while (step_k >= 2)
+	{
+		long est_v = 0, est_t = 0;
+
+		for (t = 0; t < orig_tcount; t++)
+		{
+			int bc = (v_bev_count[orig_vert_weld[orig_tris[t * 3 + 0]]] > 0 ? 1 : 0) +
+				(v_bev_count[orig_vert_weld[orig_tris[t * 3 + 1]]] > 0 ? 1 : 0) +
+				(v_bev_count[orig_vert_weld[orig_tris[t * 3 + 2]]] > 0 ? 1 : 0);
+
+			if (bc == 0)
+			{
+				est_v += 3;
+				est_t += 1;
+			}
+			else if (bc == 1)
+			{
+				est_v += 2 * step_k + 1;
+				est_t += 2 * step_k - 1;
+			}
+			else
+			{
+				est_v += ((step_k + 1) * (step_k + 2)) / 2;
+				est_t += step_k * step_k;
+			}
+		}
+		if (est_v <= MTESS_MAX_SUBDIV_VERTS && est_t <= MTESS_MAX_SUBDIV_TRIS)
+		{
+			sub_vcount = est_v;
+			sub_tcount = est_t;
+			break;
+		}
+		step_k--;
+	}
+	if (step_k < 2 || sub_vcount <= 0 || sub_tcount <= 0)
+	{
+		if (normal_profile == _mtess_normal_profile_none)
+			goto cleanup;
+		if (normal_profile == _mtess_normal_profile_launcher_body ||
+			normal_profile == _mtess_normal_profile_launcher_tubes)
+		{
+			int lpart = (normal_profile == _mtess_normal_profile_launcher_body)
+				? SCENERY_LAUNCHER_PART_BODY : SCENERY_LAUNCHER_PART_TUBES;
+			profile_verts = scenery_launcher_refine_part(
+				orig_verts, orig_vcount, orig_tris, orig_tcount, NULL, orig_tcount, lpart);
+		}
+		else
+		{
+			profile_verts = apply_fp_normal_profile(orig_verts, orig_vcount, normal_profile);
+		}
+		if (profile_verts <= 0)
+			goto cleanup;
+		pack_verts = orig_verts;
+		pack_vcount = orig_vcount;
+		pack_tris = orig_tris;
+		pack_tcount = orig_tcount;
+		goto repack_buffers;
+	}
+
+	sub_verts = (struct model_vertex_uncompressed *)malloc((size_t)sub_vcount * sizeof(*sub_verts));
+	sub_base_pos = (real_point3d *)malloc((size_t)sub_vcount * sizeof(*sub_base_pos));
+	sub_delta = (real_vector3d *)malloc((size_t)sub_vcount * sizeof(*sub_delta));
+	sub_tris = (unsigned short *)malloc((size_t)sub_tcount * 3UL * sizeof(unsigned short));
+	sub_tri_orig = (long *)malloc((size_t)sub_tcount * sizeof(long));
+	if (!sub_verts || !sub_base_pos || !sub_delta || !sub_tris || !sub_tri_orig)
+		goto cleanup;
+
+	/* Selective watertight triangulation & fillet evaluation */
+	v_cur = 0;
+	t_cur = 0;
+	for (t = 0; t < orig_tcount; t++)
+	{
+		unsigned short raw_idx[3];
+		int bc, rot = 0, k;
+		unsigned short ia, ib, ic;
+		long tri_w[3];
+		boolean bev[3];
+		struct mtess_bevel_edge const *tri_edges[3];
+		real tri_alts[3];
+		struct model_vertex_uncompressed const *va;
+		struct model_vertex_uncompressed const *vb;
+		struct model_vertex_uncompressed const *vc;
+
+		raw_idx[0] = orig_tris[t * 3 + 0];
+		raw_idx[1] = orig_tris[t * 3 + 1];
+		raw_idx[2] = orig_tris[t * 3 + 2];
+		bc = (v_bev_count[orig_vert_weld[raw_idx[0]]] > 0 ? 1 : 0) +
+			(v_bev_count[orig_vert_weld[raw_idx[1]]] > 0 ? 1 : 0) +
+			(v_bev_count[orig_vert_weld[raw_idx[2]]] > 0 ? 1 : 0);
+
+		/* For Case 1, rotate so the single beveled vertex sits at local slot 0 (preserving winding) */
+		if (bc == 1)
+		{
+			if (v_bev_count[orig_vert_weld[raw_idx[1]]] > 0)
+				rot = 1;
+			else if (v_bev_count[orig_vert_weld[raw_idx[2]]] > 0)
+				rot = 2;
+		}
+		ia = raw_idx[rot];
+		ib = raw_idx[(rot + 1) % 3];
+		ic = raw_idx[(rot + 2) % 3];
+		va = &orig_verts[ia];
+		vb = &orig_verts[ib];
+		vc = &orig_verts[ic];
+		tri_w[0] = orig_vert_weld[ia];
+		tri_w[1] = orig_vert_weld[ib];
+		tri_w[2] = orig_vert_weld[ic];
+		bev[0] = (v_bev_count[tri_w[0]] > 0);
+		bev[1] = (v_bev_count[tri_w[1]] > 0);
+		bev[2] = (v_bev_count[tri_w[2]] > 0);
+
+		if (bc == 0)
+		{
+			/* Case 0: Un-beveled interior/flat triangle -> kept as 1 untouched triangle */
+			unsigned short base_v = (unsigned short)v_cur;
+
+			sub_verts[v_cur] = *va;
+			sub_base_pos[v_cur] = va->position;
+			v_cur++;
+			sub_verts[v_cur] = *vb;
+			sub_base_pos[v_cur] = vb->position;
+			v_cur++;
+			sub_verts[v_cur] = *vc;
+			sub_base_pos[v_cur] = vc->position;
+			v_cur++;
+
+			sub_tris[t_cur * 3 + 0] = base_v;
+			sub_tris[t_cur * 3 + 1] = (unsigned short)(base_v + 1);
+			sub_tris[t_cur * 3 + 2] = (unsigned short)(base_v + 2);
+			sub_tri_orig[t_cur++] = t;
+			continue;
+		}
+
+		tri_edges[0] = bevel_edge_find(bevel_edges, edge_table_mask, tri_w[0], tri_w[1]);
+		tri_edges[1] = bevel_edge_find(bevel_edges, edge_table_mask, tri_w[1], tri_w[2]);
+		tri_edges[2] = bevel_edge_find(bevel_edges, edge_table_mask, tri_w[2], tri_w[0]);
+		tri_alts[0] = point_to_line_altitude(&vc->position, &va->position, &vb->position);
+		tri_alts[1] = point_to_line_altitude(&va->position, &vb->position, &vc->position);
+		tri_alts[2] = point_to_line_altitude(&vb->position, &vc->position, &va->position);
+
+		if (bc == 1)
+		{
+			/* Case 1: Only vertex A (slot 0) is beveled; edge BC stays unsplit (0 T-junctions) */
+			unsigned short v_apex = (unsigned short)v_cur;
+			unsigned short ab_v[8], ac_v[8];
+
+			eval_bevel_subvertex(va, vb, vc, tri_w, tri_edges, tri_alts,
+				v_bev_count, v_corner_shift, v_corner_mid, v_band_min,
+				1.0f, 0.0f, 0.0f, &sub_verts[v_cur], &sub_base_pos[v_cur]);
+			v_cur++;
+
+			for (k = 1; k <= step_k; k++)
+			{
+				real s = bevel_edge_param(k, step_k, TRUE, FALSE);
+
+				ab_v[k] = (unsigned short)v_cur;
+				eval_bevel_subvertex(va, vb, vc, tri_w, tri_edges, tri_alts,
+					v_bev_count, v_corner_shift, v_corner_mid, v_band_min,
+					1.0f - s, s, 0.0f, &sub_verts[v_cur], &sub_base_pos[v_cur]);
+				v_cur++;
+
+				ac_v[k] = (unsigned short)v_cur;
+				eval_bevel_subvertex(va, vb, vc, tri_w, tri_edges, tri_alts,
+					v_bev_count, v_corner_shift, v_corner_mid, v_band_min,
+					1.0f - s, 0.0f, s, &sub_verts[v_cur], &sub_base_pos[v_cur]);
+				v_cur++;
+			}
+
+			sub_tris[t_cur * 3 + 0] = v_apex;
+			sub_tris[t_cur * 3 + 1] = ab_v[1];
+			sub_tris[t_cur * 3 + 2] = ac_v[1];
+			sub_tri_orig[t_cur++] = t;
+
+			for (k = 1; k < step_k; k++)
+			{
+				sub_tris[t_cur * 3 + 0] = ab_v[k];
+				sub_tris[t_cur * 3 + 1] = ab_v[k + 1];
+				sub_tris[t_cur * 3 + 2] = ac_v[k + 1];
+				sub_tri_orig[t_cur++] = t;
+
+				sub_tris[t_cur * 3 + 0] = ab_v[k];
+				sub_tris[t_cur * 3 + 1] = ac_v[k + 1];
+				sub_tris[t_cur * 3 + 2] = ac_v[k];
+				sub_tri_orig[t_cur++] = t;
+			}
+		}
+		else
+		{
+			/* Case 2 & Case 3: K x K grid with exact boundary-matched edge_param spacing */
+			unsigned short grid[6][6];
+			long iy, ix;
+
+			for (iy = 0; iy <= step_k; iy++)
+			{
+				for (ix = 0; ix <= step_k - iy; ix++)
+				{
+					long iz = step_k - ix - iy;
+					real w0, w1, w2;
+
+					if (iz == 0)
+					{
+						/* Edge AB: ix goes step_k..0, iy goes 0..step_k */
+						real s = bevel_edge_param(iy, step_k, bev[0], bev[1]);
+
+						w0 = 1.0f - s;
+						w1 = s;
+						w2 = 0.0f;
+					}
+					else if (iy == 0)
+					{
+						/* Edge AC: ix goes step_k..0, iz goes 0..step_k */
+						real s = bevel_edge_param(iz, step_k, bev[0], bev[2]);
+
+						w0 = 1.0f - s;
+						w1 = 0.0f;
+						w2 = s;
+					}
+					else if (ix == 0)
+					{
+						/* Edge BC: iy goes step_k..0, iz goes 0..step_k */
+						real s = bevel_edge_param(iz, step_k, bev[1], bev[2]);
+
+						w0 = 0.0f;
+						w1 = 1.0f - s;
+						w2 = s;
+					}
+					else
+					{
+						/* Strictly interior grid point: smooth bevel-biased barycentrics */
+						real q0 = (real)pow((double)((real)ix / (real)step_k), 1.6);
+						real q1 = (real)pow((double)((real)iy / (real)step_k), 1.6);
+						real q2 = (real)pow((double)((real)iz / (real)step_k), 1.6);
+						real qs = q0 + q1 + q2;
+
+						w0 = q0 / qs;
+						w1 = q1 / qs;
+						w2 = q2 / qs;
+					}
+
+					grid[iy][ix] = (unsigned short)v_cur;
+					eval_bevel_subvertex(va, vb, vc, tri_w, tri_edges, tri_alts,
+						v_bev_count, v_corner_shift, v_corner_mid, v_band_min,
+						w0, w1, w2, &sub_verts[v_cur], &sub_base_pos[v_cur]);
+					v_cur++;
+				}
+			}
+
+			for (iy = 0; iy < step_k; iy++)
+			{
+				for (ix = 0; ix < step_k - iy; ix++)
+				{
+					/* Preserve original CCW/CW orientation: (ix,iy) -> (ix-1,iy+1) along AB, (ix,iy) -> (ix-1,iy) along AC */
+					/* Note: vertex A=(step_k,0), B=(0,step_k), C=(0,0) -> (ix+1,iy), (ix,iy+1), (ix,iy) matches (A,B,C)! */
+					sub_tris[t_cur * 3 + 0] = grid[iy][ix + 1];
+					sub_tris[t_cur * 3 + 1] = grid[iy + 1][ix];
+					sub_tris[t_cur * 3 + 2] = grid[iy][ix];
+					sub_tri_orig[t_cur++] = t;
+
+					if (ix + iy + 1 < step_k)
+					{
+						sub_tris[t_cur * 3 + 0] = grid[iy][ix + 1];
+						sub_tris[t_cur * 3 + 1] = grid[iy + 1][ix + 1];
+						sub_tris[t_cur * 3 + 2] = grid[iy + 1][ix];
+						sub_tri_orig[t_cur++] = t;
+					}
+				}
+			}
+		}
+	}
+
+	sub_vcount = v_cur;
+	sub_tcount = t_cur;
+
+	/* Group sub-vertices by (base_pos, dominant_bone) for watertight anti-fold back-off */
+	for (i = 0; i < sub_vcount; i++)
+	{
+		sub_delta[i].i = sub_verts[i].position.x - sub_base_pos[i].x;
+		sub_delta[i].j = sub_verts[i].position.y - sub_base_pos[i].y;
+		sub_delta[i].k = sub_verts[i].position.z - sub_base_pos[i].z;
+		/* Temporarily restore base_pos so build_position_bone_welds groups coincident seam verts */
+		sub_verts[i].position = sub_base_pos[i];
+	}
+
+	sub_vert_group = (long *)malloc((size_t)sub_vcount * sizeof(long));
+	sub_group_pos = (real_point3d *)malloc((size_t)sub_vcount * sizeof(*sub_group_pos));
+	sub_group_node = (short *)malloc((size_t)sub_vcount * sizeof(short));
+	if (!sub_vert_group || !sub_group_pos || !sub_group_node)
+		goto cleanup;
+
+	sub_group_count = build_position_bone_welds(sub_verts, sub_vcount,
+		MTESS_WELD_EPS, MTESS_WELD_CELL, sub_vert_group, sub_group_pos, sub_group_node);
+	if (sub_group_count <= 0)
+		goto cleanup;
+
+	group_scale = (real *)malloc((size_t)sub_group_count * sizeof(real));
+	if (!group_scale)
+		goto cleanup;
+	for (i = 0; i < sub_group_count; i++)
+		group_scale[i] = 1.0f;
+
+	for (i = 0; i < sub_vcount; i++)
+	{
+		sub_verts[i].position.x = sub_base_pos[i].x + sub_delta[i].i;
+		sub_verts[i].position.y = sub_base_pos[i].y + sub_delta[i].j;
+		sub_verts[i].position.z = sub_base_pos[i].z + sub_delta[i].k;
+	}
+
+	/* Watertight group back-off guaranteeing ZERO inverted or folded triangles */
+	for (step = 0; step < 16; step++)
+	{
+		boolean any_bad = FALSE;
+
+		for (t = 0; t < sub_tcount; t++)
+		{
+			unsigned short i0 = sub_tris[t * 3 + 0];
+			unsigned short i1 = sub_tris[t * 3 + 1];
+			unsigned short i2 = sub_tris[t * 3 + 2];
+			real_vector3d const *fn = &face_unit_n[sub_tri_orig[t]];
+			real_vector3d be1, be2, bcr, e1, e2, cr;
+			real base_area, cur_area;
+
+			be1.i = sub_base_pos[i1].x - sub_base_pos[i0].x;
+			be1.j = sub_base_pos[i1].y - sub_base_pos[i0].y;
+			be1.k = sub_base_pos[i1].z - sub_base_pos[i0].z;
+			be2.i = sub_base_pos[i2].x - sub_base_pos[i0].x;
+			be2.j = sub_base_pos[i2].y - sub_base_pos[i0].y;
+			be2.k = sub_base_pos[i2].z - sub_base_pos[i0].z;
+			vec3_cross(&be1, &be2, &bcr);
+			base_area = vec3_dot(&bcr, fn) * winding_sign;
+
+			e1.i = sub_verts[i1].position.x - sub_verts[i0].position.x;
+			e1.j = sub_verts[i1].position.y - sub_verts[i0].position.y;
+			e1.k = sub_verts[i1].position.z - sub_verts[i0].position.z;
+			e2.i = sub_verts[i2].position.x - sub_verts[i0].position.x;
+			e2.j = sub_verts[i2].position.y - sub_verts[i0].position.y;
+			e2.k = sub_verts[i2].position.z - sub_verts[i0].position.z;
+			vec3_cross(&e1, &e2, &cr);
+			cur_area = vec3_dot(&cr, fn) * winding_sign;
+
+			if (base_area > 1e-12f && cur_area < base_area * 0.24f)
+			{
+				group_scale[sub_vert_group[i0]] *= 0.45f;
+				group_scale[sub_vert_group[i1]] *= 0.45f;
+				group_scale[sub_vert_group[i2]] *= 0.45f;
+				any_bad = TRUE;
+			}
+		}
+
+		if (!any_bad)
+			break;
+
+		for (i = 0; i < sub_vcount; i++)
+		{
+			real sc = group_scale[sub_vert_group[i]];
+
+			sub_verts[i].position.x = sub_base_pos[i].x + sub_delta[i].i * sc;
+			sub_verts[i].position.y = sub_base_pos[i].y + sub_delta[i].j * sc;
+			sub_verts[i].position.z = sub_base_pos[i].z + sub_delta[i].k * sc;
+		}
+	}
+
+	if (normal_profile == _mtess_normal_profile_launcher_body ||
+		normal_profile == _mtess_normal_profile_launcher_tubes)
+	{
+		int lpart = (normal_profile == _mtess_normal_profile_launcher_body)
+			? SCENERY_LAUNCHER_PART_BODY : SCENERY_LAUNCHER_PART_TUBES;
+		profile_verts = scenery_launcher_refine_part(
+			sub_verts, sub_vcount, sub_tris, sub_tcount, sub_tri_orig, orig_tcount, lpart);
+	}
+	else if (normal_profile != _mtess_normal_profile_none)
+	{
+		profile_verts = apply_fp_normal_profile(sub_verts, sub_vcount, normal_profile);
+	}
+
+	pack_verts = sub_verts;
+	pack_vcount = sub_vcount;
+	pack_tris = sub_tris;
+	pack_tcount = sub_tcount;
+
+repack_buffers:
+	/* Repack in original vertex format and swap buffers (shared by primary raster & RT BLAS!) */
+	if (orig_vtype == _rasterizer_vertex_type_model_compressed)
+		vb_bytes = (unsigned long)pack_vcount * (unsigned long)sizeof(struct model_vertex_compressed);
+	else
+		vb_bytes = (unsigned long)pack_vcount * (unsigned long)sizeof(struct model_vertex_uncompressed);
+	ib_bytes = (unsigned long)pack_tcount * 3UL * (unsigned long)sizeof(unsigned short);
+
+	vb_mem = geometry_mem_alloc(vb_bytes, &vb_contiguous);
+	ib_mem = geometry_mem_alloc(ib_bytes, &ib_contiguous);
+	if (!vb_mem || !ib_mem)
+		goto cleanup;
+
+	if (orig_vtype == _rasterizer_vertex_type_model_compressed)
+	{
+		rasterizer_geometry_compress_vertices(
+			_rasterizer_vertex_type_model_uncompressed,
+			pack_vcount,
+			vb_mem,
+			(long)vb_bytes,
+			pack_verts,
+			pack_vcount * (long)sizeof(struct model_vertex_uncompressed));
+	}
+	else
+	{
+		memcpy(vb_mem, pack_verts, (size_t)vb_bytes);
+	}
+	memcpy(ib_mem, pack_tris, (size_t)ib_bytes);
+
+	snprintf(geo_name, sizeof(geo_name), "fp_bevel vb %ld", g_backup_count);
+	d3d8_geometry_named(vb_mem, vb_bytes, geo_name);
+	snprintf(geo_name, sizeof(geo_name), "fp_bevel ib %ld", g_backup_count);
+	d3d8_geometry_named(ib_mem, ib_bytes, geo_name);
+
+	if (!rasterizer_vertex_buffer_new(&new_vb, orig_vtype, pack_vcount, vb_mem, (long)vb_bytes) ||
+		!rasterizer_triangle_buffer_new(&new_ib, _triangle_buffer_type_triangles, pack_tcount, ib_mem))
+	{
+		if (new_ib.hardware_format)
+			rasterizer_triangle_buffer_delete(&new_ib);
+		if (new_vb.hardware_format)
+			rasterizer_vertex_buffer_delete(&new_vb);
+		goto cleanup;
+	}
+
+	{
+		struct mtess_backup *b = &g_backups[g_backup_count++];
+
+		b->part = part;
+		b->orig_vertex_buffer = part->vertex_buffer;
+		b->orig_triangle_buffer = part->triangle_buffer;
+		b->vb_mem = vb_mem;
+		b->vb_contiguous = vb_contiguous;
+		b->ib_mem = ib_mem;
+		b->ib_contiguous = ib_contiguous;
+
+		part->vertex_buffer = new_vb;
+		part->triangle_buffer = new_ib;
+	}
+
+	vb_mem = NULL;
+	ib_mem = NULL;
+	*out_old_tris = orig_tcount;
+	*out_new_tris = pack_tcount;
+	*out_beveled_edges = beveled_edge_count;
+	if (out_profile_verts)
+		*out_profile_verts = profile_verts;
+	ok = TRUE;
+
+cleanup:
+	if (vb_mem)
+	{
+		d3d8_geometry_unnamed(vb_mem);
+		geometry_mem_free(vb_mem, vb_contiguous);
+	}
+	if (ib_mem)
+	{
+		d3d8_geometry_unnamed(ib_mem);
+		geometry_mem_free(ib_mem, ib_contiguous);
+	}
+	safe_free(group_scale);
+	safe_free(sub_group_node);
+	safe_free(sub_group_pos);
+	safe_free(sub_vert_group);
+	safe_free(sub_tri_orig);
+	safe_free(sub_tris);
+	safe_free(sub_delta);
+	safe_free(sub_base_pos);
+	safe_free(sub_verts);
+	safe_free(v_band_min);
+	safe_free(v_corner_mid);
+	safe_free(v_corner_shift);
+	safe_free(v_bev_count);
+	safe_free(bevel_edges);
+	safe_free(tri_bones);
+	safe_free(face_unit_n);
+	safe_free(orig_weld_node);
+	safe_free(orig_weld_pos);
+	safe_free(orig_vert_weld);
+	safe_free(orig_tris);
+	safe_free(orig_verts);
+	return ok;
+}
+
+/* ---------- Scenery Rock Boulder Subdivision & Procedural Relief ---------- */
+
+static boolean process_scenery_rock_part(
+	struct mtess_model_geometry_part *part,
+	int profile,
+	long *out_old_tris,
+	long *out_new_tris)
+{
+	short orig_vtype = part->vertex_buffer.type;
+	long orig_vcount = part->vertex_buffer.count;
+	long index_count;
+	byte *locked_vb = NULL;
+	byte *locked_ib = NULL;
+	struct model_vertex_uncompressed *orig_verts = NULL;
+	unsigned short *orig_tris = NULL;
+	long orig_tcount = 0;
+	float *in_pos = NULL;
+	float *in_uv = NULL;
+	float *in_nrm = NULL;
+	float *ref_pos = NULL;
+	float *ref_nrm = NULL;
+	float *ref_uv = NULL;
+	unsigned short *ref_tris = NULL;
+	long ref_vcount = 0, ref_tcount = 0;
+	struct model_vertex_uncompressed *sub_verts = NULL;
+	real_vector3d *acc_t = NULL;
+	real_vector3d *acc_b = NULL;
+	unsigned long vb_bytes = 0, ib_bytes = 0;
+	void *vb_mem = NULL;
+	void *ib_mem = NULL;
+	boolean vb_contiguous = FALSE;
+	boolean ib_contiguous = FALSE;
+	struct vertex_buffer new_vb;
+	struct triangle_buffer new_ib;
+	char geo_name[64];
+	long i, t;
+	boolean ok = FALSE;
+
+	memset(&new_vb, 0, sizeof(new_vb));
+	memset(&new_ib, 0, sizeof(new_ib));
+
+	if (g_backup_count >= MTESS_MAX_BACKUPS)
+		return FALSE;
+
+	if (orig_vtype != _rasterizer_vertex_type_model_compressed &&
+		orig_vtype != _rasterizer_vertex_type_model_uncompressed)
+	{
+		return FALSE;
+	}
+
+	if (orig_vcount < 3 || orig_vcount >= UNSIGNED_SHORT_MAX)
+		return FALSE;
+
+	if (part->triangle_buffer.type == _triangle_buffer_type_precompiled_strip)
+		index_count = part->triangle_buffer.count + 2;
+	else if (part->triangle_buffer.type == _triangle_buffer_type_triangles)
+		index_count = part->triangle_buffer.count * 3;
+	else
+		return FALSE;
+
+	if (index_count < 3 || index_count > 262144)
+		return FALSE;
+
+	IDirect3DVertexBuffer8_Lock((IDirect3DVertexBuffer8 *)part->vertex_buffer.hardware_format,
+		0, 0, &locked_vb, D3DLOCK_READONLY);
+	IDirect3DIndexBuffer8_Lock((IDirect3DIndexBuffer8 *)part->triangle_buffer.hardware_format,
+		0, 0, &locked_ib, D3DLOCK_READONLY);
+	if (!locked_vb || !locked_ib)
+	{
+		if (locked_vb)
+			IDirect3DVertexBuffer8_Unlock((IDirect3DVertexBuffer8 *)part->vertex_buffer.hardware_format);
+		if (locked_ib)
+			IDirect3DIndexBuffer8_Unlock((IDirect3DIndexBuffer8 *)part->triangle_buffer.hardware_format);
+		return FALSE;
+	}
+
+	orig_verts = (struct model_vertex_uncompressed *)malloc((size_t)orig_vcount * sizeof(*orig_verts));
+	orig_tris = (unsigned short *)malloc((size_t)part->triangle_buffer.count * 3UL * sizeof(unsigned short));
+	if (!orig_verts || !orig_tris)
+	{
+		IDirect3DVertexBuffer8_Unlock((IDirect3DVertexBuffer8 *)part->vertex_buffer.hardware_format);
+		IDirect3DIndexBuffer8_Unlock((IDirect3DIndexBuffer8 *)part->triangle_buffer.hardware_format);
+		goto cleanup;
+	}
+
+	if (orig_vtype == _rasterizer_vertex_type_model_compressed)
+	{
+		struct model_vertex_compressed const *src = (struct model_vertex_compressed const *)locked_vb;
+
+		for (i = 0; i < orig_vcount; i++)
+		{
+			struct model_vertex_uncompressed *dst = &orig_verts[i];
+
+			dst->position = src[i].position;
+			if (!is_finite_real(dst->position.x) || !is_finite_real(dst->position.y) || !is_finite_real(dst->position.z))
+			{
+				dst->position.x = 0.0f;
+				dst->position.y = 0.0f;
+				dst->position.z = 0.0f;
+			}
+			dst->normal = uncompress_int32_to_real_vector3d(src[i].normal);
+			dst->binormal = uncompress_int32_to_real_vector3d(src[i].binormal);
+			dst->tangent = uncompress_int32_to_real_vector3d(src[i].tangent);
+			vec3_ensure_unit(&dst->normal, 0.0f, 0.0f, 1.0f);
+			vec3_ensure_unit(&dst->tangent, 1.0f, 0.0f, 0.0f);
+			vec3_ensure_unit(&dst->binormal, 0.0f, 1.0f, 0.0f);
+			dst->texcoord.x = ((real)src[i].texcoord.x * 2.0f + 1.0f) / 65535.0f;
+			dst->texcoord.y = ((real)src[i].texcoord.y * 2.0f + 1.0f) / 65535.0f;
+			dst->nodes[0] = (short)(src[i].nodes[0] / 3);
+			dst->nodes[1] = (short)(src[i].nodes[1] / 3);
+			dst->node_weights[0] = clamp01((real)src[i].node_weight * (1.0f / 32767.0f));
+			dst->node_weights[1] = 1.0f - dst->node_weights[0];
+		}
+	}
+	else
+	{
+		struct model_vertex_uncompressed const *src = (struct model_vertex_uncompressed const *)locked_vb;
+
+		for (i = 0; i < orig_vcount; i++)
+		{
+			struct model_vertex_uncompressed *dst = &orig_verts[i];
+
+			*dst = src[i];
+			if (!is_finite_real(dst->position.x) || !is_finite_real(dst->position.y) || !is_finite_real(dst->position.z))
+			{
+				dst->position.x = 0.0f;
+				dst->position.y = 0.0f;
+				dst->position.z = 0.0f;
+			}
+			vec3_ensure_unit(&dst->normal, 0.0f, 0.0f, 1.0f);
+			vec3_ensure_unit(&dst->tangent, 1.0f, 0.0f, 0.0f);
+			vec3_ensure_unit(&dst->binormal, 0.0f, 1.0f, 0.0f);
+			if (!is_finite_real(dst->texcoord.x)) dst->texcoord.x = 0.0f;
+			if (!is_finite_real(dst->texcoord.y)) dst->texcoord.y = 0.0f;
+		}
+	}
+
+	{
+		unsigned short const *indices = (unsigned short const *)locked_ib;
+		long step_i = (part->triangle_buffer.type == _triangle_buffer_type_precompiled_strip) ? 1 : 3;
+
+		for (i = 0; i + 2 < index_count; i += step_i)
+		{
+			unsigned short a = indices[i];
+			unsigned short b = indices[i + 1];
+			unsigned short c = indices[i + 2];
+
+			if (a == b || b == c || a == c ||
+				a >= (unsigned short)orig_vcount ||
+				b >= (unsigned short)orig_vcount ||
+				c >= (unsigned short)orig_vcount)
+			{
+				continue;
+			}
+			if (part->triangle_buffer.type == _triangle_buffer_type_precompiled_strip && (i & 1))
+			{
+				unsigned short swap = b;
+
+				b = c;
+				c = swap;
+			}
+			orig_tris[orig_tcount * 3 + 0] = a;
+			orig_tris[orig_tcount * 3 + 1] = b;
+			orig_tris[orig_tcount * 3 + 2] = c;
+			orig_tcount++;
+		}
+	}
+
+	IDirect3DVertexBuffer8_Unlock((IDirect3DVertexBuffer8 *)part->vertex_buffer.hardware_format);
+	IDirect3DIndexBuffer8_Unlock((IDirect3DIndexBuffer8 *)part->triangle_buffer.hardware_format);
+
+	if (orig_tcount <= 0 || orig_tcount * 4L > MTESS_ROCK_MAX_TRIS)
+		goto cleanup;
+
+	in_pos = (float *)malloc((size_t)orig_vcount * 3UL * sizeof(float));
+	in_uv = (float *)malloc((size_t)orig_vcount * 2UL * sizeof(float));
+	in_nrm = (float *)malloc((size_t)orig_vcount * 3UL * sizeof(float));
+	if (!in_pos || !in_uv || !in_nrm)
+		goto cleanup;
+
+	for (i = 0; i < orig_vcount; i++)
+	{
+		in_pos[i * 3 + 0] = (float)orig_verts[i].position.x;
+		in_pos[i * 3 + 1] = (float)orig_verts[i].position.y;
+		in_pos[i * 3 + 2] = (float)orig_verts[i].position.z;
+		in_uv[i * 2 + 0] = (float)orig_verts[i].texcoord.x;
+		in_uv[i * 2 + 1] = (float)orig_verts[i].texcoord.y;
+		in_nrm[i * 3 + 0] = (float)orig_verts[i].normal.i;
+		in_nrm[i * 3 + 1] = (float)orig_verts[i].normal.j;
+		in_nrm[i * 3 + 2] = (float)orig_verts[i].normal.k;
+	}
+
+	if (!scenery_rock_refine_mesh(
+			in_pos, in_uv, in_nrm, orig_vcount,
+			orig_tris, orig_tcount,
+			profile, MTESS_ROCK_MAX_LEVELS, MTESS_ROCK_MAX_TRIS,
+			&ref_pos, &ref_nrm, &ref_uv, &ref_vcount,
+			&ref_tris, &ref_tcount))
+	{
+		goto cleanup;
+	}
+
+	if (ref_vcount < 3 || ref_vcount >= UNSIGNED_SHORT_MAX || ref_tcount <= orig_tcount)
+		goto cleanup;
+
+	sub_verts = (struct model_vertex_uncompressed *)malloc((size_t)ref_vcount * sizeof(*sub_verts));
+	acc_t = (real_vector3d *)calloc((size_t)ref_vcount, sizeof(*acc_t));
+	acc_b = (real_vector3d *)calloc((size_t)ref_vcount, sizeof(*acc_b));
+	if (!sub_verts || !acc_t || !acc_b)
+		goto cleanup;
+
+	/* Accumulate UV-aligned tangent & binormal directions across refined triangles */
+	for (t = 0; t < ref_tcount; t++)
+	{
+		unsigned short i0 = ref_tris[t * 3 + 0];
+		unsigned short i1 = ref_tris[t * 3 + 1];
+		unsigned short i2 = ref_tris[t * 3 + 2];
+		real e1x = ref_pos[i1 * 3 + 0] - ref_pos[i0 * 3 + 0];
+		real e1y = ref_pos[i1 * 3 + 1] - ref_pos[i0 * 3 + 1];
+		real e1z = ref_pos[i1 * 3 + 2] - ref_pos[i0 * 3 + 2];
+		real e2x = ref_pos[i2 * 3 + 0] - ref_pos[i0 * 3 + 0];
+		real e2y = ref_pos[i2 * 3 + 1] - ref_pos[i0 * 3 + 1];
+		real e2z = ref_pos[i2 * 3 + 2] - ref_pos[i0 * 3 + 2];
+		real du1 = ref_uv[i1 * 2 + 0] - ref_uv[i0 * 2 + 0];
+		real dv1 = ref_uv[i1 * 2 + 1] - ref_uv[i0 * 2 + 1];
+		real du2 = ref_uv[i2 * 2 + 0] - ref_uv[i0 * 2 + 0];
+		real dv2 = ref_uv[i2 * 2 + 1] - ref_uv[i0 * 2 + 1];
+		real det = du1 * dv2 - du2 * dv1;
+
+		if (fabs((double)det) > 1e-12)
+		{
+			real s = (det >= 0.0f) ? 1.0f : -1.0f;
+			real tx = (dv2 * e1x - dv1 * e2x) * s;
+			real ty = (dv2 * e1y - dv1 * e2y) * s;
+			real tz = (dv2 * e1z - dv1 * e2z) * s;
+			real bx = (-du2 * e1x + du1 * e2x) * s;
+			real by = (-du2 * e1y + du1 * e2y) * s;
+			real bz = (-du2 * e1z + du1 * e2z) * s;
+
+			acc_t[i0].i += tx; acc_t[i0].j += ty; acc_t[i0].k += tz;
+			acc_t[i1].i += tx; acc_t[i1].j += ty; acc_t[i1].k += tz;
+			acc_t[i2].i += tx; acc_t[i2].j += ty; acc_t[i2].k += tz;
+
+			acc_b[i0].i += bx; acc_b[i0].j += by; acc_b[i0].k += bz;
+			acc_b[i1].i += bx; acc_b[i1].j += by; acc_b[i1].k += bz;
+			acc_b[i2].i += bx; acc_b[i2].j += by; acc_b[i2].k += bz;
+		}
+	}
+
+	/* Assemble vertices with Gram-Schmidt orthonormal TBN & original node skinning */
+	for (i = 0; i < ref_vcount; i++)
+	{
+		struct model_vertex_uncompressed *dst = &sub_verts[i];
+		real_vector3d n, tv, bv, cross_nt;
+		real dot_nt, hand;
+
+		dst->position.x = ref_pos[i * 3 + 0];
+		dst->position.y = ref_pos[i * 3 + 1];
+		dst->position.z = ref_pos[i * 3 + 2];
+
+		n.i = ref_nrm[i * 3 + 0];
+		n.j = ref_nrm[i * 3 + 1];
+		n.k = ref_nrm[i * 3 + 2];
+		vec3_ensure_unit(&n, 0.0f, 0.0f, 1.0f);
+
+		tv = acc_t[i];
+		dot_nt = vec3_dot(&n, &tv);
+		tv.i -= n.i * dot_nt;
+		tv.j -= n.j * dot_nt;
+		tv.k -= n.k * dot_nt;
+		if (vec3_normalize(&tv) <= 1e-6f)
+		{
+			real_vector3d ref;
+
+			ref.i = (fabs((double)n.i) < 0.9) ? 1.0f : 0.0f;
+			ref.j = (fabs((double)n.i) < 0.9) ? 0.0f : 1.0f;
+			ref.k = 0.0f;
+			vec3_cross(&n, &ref, &tv);
+			vec3_ensure_unit(&tv, 1.0f, 0.0f, 0.0f);
+		}
+
+		vec3_cross(&n, &tv, &cross_nt);
+		hand = (vec3_dot(&cross_nt, &acc_b[i]) < 0.0f) ? -1.0f : 1.0f;
+		bv.i = cross_nt.i * hand;
+		bv.j = cross_nt.j * hand;
+		bv.k = cross_nt.k * hand;
+		vec3_ensure_unit(&bv, 0.0f, 1.0f, 0.0f);
+
+		dst->normal = n;
+		dst->tangent = tv;
+		dst->binormal = bv;
+		dst->texcoord.x = ref_uv[i * 2 + 0];
+		dst->texcoord.y = ref_uv[i * 2 + 1];
+		dst->nodes[0] = orig_verts[0].nodes[0];
+		dst->nodes[1] = orig_verts[0].nodes[0];
+		dst->node_weights[0] = 1.0f;
+		dst->node_weights[1] = 0.0f;
+	}
+
+	if (orig_vtype == _rasterizer_vertex_type_model_compressed)
+		vb_bytes = (unsigned long)ref_vcount * (unsigned long)sizeof(struct model_vertex_compressed);
+	else
+		vb_bytes = (unsigned long)ref_vcount * (unsigned long)sizeof(struct model_vertex_uncompressed);
+	ib_bytes = (unsigned long)ref_tcount * 3UL * (unsigned long)sizeof(unsigned short);
+
+	vb_mem = geometry_mem_alloc(vb_bytes, &vb_contiguous);
+	ib_mem = geometry_mem_alloc(ib_bytes, &ib_contiguous);
+	if (!vb_mem || !ib_mem)
+		goto cleanup;
+
+	if (orig_vtype == _rasterizer_vertex_type_model_compressed)
+	{
+		rasterizer_geometry_compress_vertices(
+			_rasterizer_vertex_type_model_uncompressed,
+			ref_vcount,
+			vb_mem,
+			(long)vb_bytes,
+			sub_verts,
+			ref_vcount * (long)sizeof(struct model_vertex_uncompressed));
+	}
+	else
+	{
+		memcpy(vb_mem, sub_verts, (size_t)vb_bytes);
+	}
+	memcpy(ib_mem, ref_tris, (size_t)ib_bytes);
+
+	snprintf(geo_name, sizeof(geo_name), "scenery_rock vb %ld", g_backup_count);
+	d3d8_geometry_named(vb_mem, vb_bytes, geo_name);
+	snprintf(geo_name, sizeof(geo_name), "scenery_rock ib %ld", g_backup_count);
+	d3d8_geometry_named(ib_mem, ib_bytes, geo_name);
+
+	if (!rasterizer_vertex_buffer_new(&new_vb, orig_vtype, ref_vcount, vb_mem, (long)vb_bytes) ||
+		!rasterizer_triangle_buffer_new(&new_ib, _triangle_buffer_type_triangles, ref_tcount, ib_mem))
+	{
+		if (new_ib.hardware_format)
+			rasterizer_triangle_buffer_delete(&new_ib);
+		if (new_vb.hardware_format)
+			rasterizer_vertex_buffer_delete(&new_vb);
+		goto cleanup;
+	}
+
+	{
+		struct mtess_backup *b = &g_backups[g_backup_count++];
+
+		b->part = part;
+		b->orig_vertex_buffer = part->vertex_buffer;
+		b->orig_triangle_buffer = part->triangle_buffer;
+		b->vb_mem = vb_mem;
+		b->vb_contiguous = vb_contiguous;
+		b->ib_mem = ib_mem;
+		b->ib_contiguous = ib_contiguous;
+
+		part->vertex_buffer = new_vb;
+		part->triangle_buffer = new_ib;
+	}
+
+	vb_mem = NULL;
+	ib_mem = NULL;
+	*out_old_tris = orig_tcount;
+	*out_new_tris = ref_tcount;
+	ok = TRUE;
+
+cleanup:
+	if (vb_mem)
+	{
+		d3d8_geometry_unnamed(vb_mem);
+		geometry_mem_free(vb_mem, vb_contiguous);
+	}
+	if (ib_mem)
+	{
+		d3d8_geometry_unnamed(ib_mem);
+		geometry_mem_free(ib_mem, ib_contiguous);
+	}
+	safe_free(acc_b);
+	safe_free(acc_t);
+	safe_free(sub_verts);
+	safe_free(ref_tris);
+	safe_free(ref_uv);
+	safe_free(ref_nrm);
+	safe_free(ref_pos);
+	safe_free(in_nrm);
+	safe_free(in_uv);
+	safe_free(in_pos);
+	safe_free(orig_tris);
+	safe_free(orig_verts);
+	return ok;
+}
+
+/* ---------- Frag Grenade R2 Map-Load Geometry Reconstruction ---------- */
+
+static boolean frag_unpack_part_geometry(
+	struct mtess_model_geometry_part *part,
+	float **out_pos,
+	long *out_vcount,
+	unsigned short **out_tris,
+	long *out_tcount,
+	short out_nodes[2],
+	real out_weights[2])
+{
+	short orig_vtype = part->vertex_buffer.type;
+	long orig_vcount = part->vertex_buffer.count;
+	long index_count;
+	byte *locked_vb = NULL;
+	byte *locked_ib = NULL;
+	float *pos = NULL;
+	unsigned short *tris = NULL;
+	long tcount = 0;
+	long i;
+
+	if (orig_vtype != _rasterizer_vertex_type_model_compressed &&
+		orig_vtype != _rasterizer_vertex_type_model_uncompressed)
+	{
+		return FALSE;
+	}
+	if (orig_vcount < 3 || orig_vcount >= UNSIGNED_SHORT_MAX)
+		return FALSE;
+	if (part->triangle_buffer.type == _triangle_buffer_type_precompiled_strip)
+		index_count = part->triangle_buffer.count + 2;
+	else if (part->triangle_buffer.type == _triangle_buffer_type_triangles)
+		index_count = part->triangle_buffer.count * 3;
+	else
+		return FALSE;
+	if (index_count < 3 || index_count > 65536)
+		return FALSE;
+
+	IDirect3DVertexBuffer8_Lock((IDirect3DVertexBuffer8 *)part->vertex_buffer.hardware_format,
+		0, 0, &locked_vb, D3DLOCK_READONLY);
+	IDirect3DIndexBuffer8_Lock((IDirect3DIndexBuffer8 *)part->triangle_buffer.hardware_format,
+		0, 0, &locked_ib, D3DLOCK_READONLY);
+	if (!locked_vb || !locked_ib)
+	{
+		if (locked_vb)
+			IDirect3DVertexBuffer8_Unlock((IDirect3DVertexBuffer8 *)part->vertex_buffer.hardware_format);
+		if (locked_ib)
+			IDirect3DIndexBuffer8_Unlock((IDirect3DIndexBuffer8 *)part->triangle_buffer.hardware_format);
+		return FALSE;
+	}
+
+	pos = (float *)malloc((size_t)orig_vcount * 3UL * sizeof(float));
+	tris = (unsigned short *)malloc((size_t)part->triangle_buffer.count * 3UL * sizeof(unsigned short));
+	if (!pos || !tris)
+	{
+		IDirect3DVertexBuffer8_Unlock((IDirect3DVertexBuffer8 *)part->vertex_buffer.hardware_format);
+		IDirect3DIndexBuffer8_Unlock((IDirect3DIndexBuffer8 *)part->triangle_buffer.hardware_format);
+		safe_free(pos);
+		safe_free(tris);
+		return FALSE;
+	}
+
+	if (orig_vtype == _rasterizer_vertex_type_model_compressed)
+	{
+		struct model_vertex_compressed const *src = (struct model_vertex_compressed const *)locked_vb;
+
+		for (i = 0; i < orig_vcount; i++)
+		{
+			pos[i * 3 + 0] = (float)src[i].position.x;
+			pos[i * 3 + 1] = (float)src[i].position.y;
+			pos[i * 3 + 2] = (float)src[i].position.z;
+		}
+		out_nodes[0] = (short)(src[0].nodes[0] / 3);
+		out_nodes[1] = out_nodes[0];
+		out_weights[0] = 1.0f;
+		out_weights[1] = 0.0f;
+	}
+	else
+	{
+		struct model_vertex_uncompressed const *src = (struct model_vertex_uncompressed const *)locked_vb;
+
+		for (i = 0; i < orig_vcount; i++)
+		{
+			pos[i * 3 + 0] = (float)src[i].position.x;
+			pos[i * 3 + 1] = (float)src[i].position.y;
+			pos[i * 3 + 2] = (float)src[i].position.z;
+		}
+		out_nodes[0] = src[0].nodes[0];
+		out_nodes[1] = out_nodes[0];
+		out_weights[0] = 1.0f;
+		out_weights[1] = 0.0f;
+	}
+
+	{
+		unsigned short const *indices = (unsigned short const *)locked_ib;
+		long step_i = (part->triangle_buffer.type == _triangle_buffer_type_precompiled_strip) ? 1 : 3;
+
+		for (i = 0; i + 2 < index_count; i += step_i)
+		{
+			unsigned short a = indices[i];
+			unsigned short b = indices[i + 1];
+			unsigned short c = indices[i + 2];
+
+			if (a == b || b == c || a == c ||
+				a >= (unsigned short)orig_vcount ||
+				b >= (unsigned short)orig_vcount ||
+				c >= (unsigned short)orig_vcount)
+			{
+				continue;
+			}
+			if (part->triangle_buffer.type == _triangle_buffer_type_precompiled_strip && (i & 1))
+			{
+				unsigned short swap = b;
+
+				b = c;
+				c = swap;
+			}
+			tris[tcount * 3 + 0] = a;
+			tris[tcount * 3 + 1] = b;
+			tris[tcount * 3 + 2] = c;
+			tcount++;
+		}
+	}
+
+	IDirect3DVertexBuffer8_Unlock((IDirect3DVertexBuffer8 *)part->vertex_buffer.hardware_format);
+	IDirect3DIndexBuffer8_Unlock((IDirect3DIndexBuffer8 *)part->triangle_buffer.hardware_format);
+
+	if (tcount <= 0)
+	{
+		safe_free(pos);
+		safe_free(tris);
+		return FALSE;
+	}
+
+	*out_pos = pos;
+	*out_vcount = orig_vcount;
+	*out_tris = tris;
+	*out_tcount = tcount;
+	return TRUE;
+}
+
+static boolean frag_upload_part_mesh(
+	struct mtess_model_geometry_part *part,
+	const float *ref_pos,
+	const float *ref_nrm,
+	const float *ref_uv,
+	long ref_vcount,
+	const unsigned short *ref_tris,
+	long ref_tcount,
+	short const nodes[2],
+	real const weights[2],
+	char const *tag_label)
+{
+	short orig_vtype = part->vertex_buffer.type;
+	struct model_vertex_uncompressed *sub_verts = NULL;
+	real_vector3d *acc_t = NULL;
+	real_vector3d *acc_b = NULL;
+	unsigned long vb_bytes = 0, ib_bytes = 0;
+	void *vb_mem = NULL;
+	void *ib_mem = NULL;
+	boolean vb_contiguous = FALSE;
+	boolean ib_contiguous = FALSE;
+	struct vertex_buffer new_vb;
+	struct triangle_buffer new_ib;
+	char geo_name[64];
+	long i, t;
+	boolean ok = FALSE;
+
+	memset(&new_vb, 0, sizeof(new_vb));
+	memset(&new_ib, 0, sizeof(new_ib));
+
+	if (g_backup_count >= MTESS_MAX_BACKUPS || ref_vcount < 3 || ref_vcount >= UNSIGNED_SHORT_MAX || ref_tcount < 1)
+		return FALSE;
+
+	sub_verts = (struct model_vertex_uncompressed *)malloc((size_t)ref_vcount * sizeof(*sub_verts));
+	acc_t = (real_vector3d *)calloc((size_t)ref_vcount, sizeof(*acc_t));
+	acc_b = (real_vector3d *)calloc((size_t)ref_vcount, sizeof(*acc_b));
+	if (!sub_verts || !acc_t || !acc_b)
+		goto cleanup;
+
+	/* Accumulate UV-aligned tangent & binormal directions across triangles */
+	for (t = 0; t < ref_tcount; t++)
+	{
+		unsigned short i0 = ref_tris[t * 3 + 0];
+		unsigned short i1 = ref_tris[t * 3 + 1];
+		unsigned short i2 = ref_tris[t * 3 + 2];
+		real e1x = ref_pos[i1 * 3 + 0] - ref_pos[i0 * 3 + 0];
+		real e1y = ref_pos[i1 * 3 + 1] - ref_pos[i0 * 3 + 1];
+		real e1z = ref_pos[i1 * 3 + 2] - ref_pos[i0 * 3 + 2];
+		real e2x = ref_pos[i2 * 3 + 0] - ref_pos[i0 * 3 + 0];
+		real e2y = ref_pos[i2 * 3 + 1] - ref_pos[i0 * 3 + 1];
+		real e2z = ref_pos[i2 * 3 + 2] - ref_pos[i0 * 3 + 2];
+		real du1 = ref_uv[i1 * 2 + 0] - ref_uv[i0 * 2 + 0];
+		real dv1 = ref_uv[i1 * 2 + 1] - ref_uv[i0 * 2 + 1];
+		real du2 = ref_uv[i2 * 2 + 0] - ref_uv[i0 * 2 + 0];
+		real dv2 = ref_uv[i2 * 2 + 1] - ref_uv[i0 * 2 + 1];
+		real det = du1 * dv2 - du2 * dv1;
+
+		if (fabs((double)det) > 1e-12)
+		{
+			real s = (det >= 0.0f) ? 1.0f : -1.0f;
+			real tx = (dv2 * e1x - dv1 * e2x) * s;
+			real ty = (dv2 * e1y - dv1 * e2y) * s;
+			real tz = (dv2 * e1z - dv1 * e2z) * s;
+			real bx = (-du2 * e1x + du1 * e2x) * s;
+			real by = (-du2 * e1y + du1 * e2y) * s;
+			real bz = (-du2 * e1z + du1 * e2z) * s;
+
+			acc_t[i0].i += tx; acc_t[i0].j += ty; acc_t[i0].k += tz;
+			acc_t[i1].i += tx; acc_t[i1].j += ty; acc_t[i1].k += tz;
+			acc_t[i2].i += tx; acc_t[i2].j += ty; acc_t[i2].k += tz;
+
+			acc_b[i0].i += bx; acc_b[i0].j += by; acc_b[i0].k += bz;
+			acc_b[i1].i += bx; acc_b[i1].j += by; acc_b[i1].k += bz;
+			acc_b[i2].i += bx; acc_b[i2].j += by; acc_b[i2].k += bz;
+		}
+	}
+
+	for (i = 0; i < ref_vcount; i++)
+	{
+		struct model_vertex_uncompressed *dst = &sub_verts[i];
+		real_vector3d n, tv, bv, cross_nt;
+		real dot_nt, hand;
+
+		dst->position.x = ref_pos[i * 3 + 0];
+		dst->position.y = ref_pos[i * 3 + 1];
+		dst->position.z = ref_pos[i * 3 + 2];
+
+		n.i = ref_nrm[i * 3 + 0];
+		n.j = ref_nrm[i * 3 + 1];
+		n.k = ref_nrm[i * 3 + 2];
+		vec3_ensure_unit(&n, 0.0f, 0.0f, 1.0f);
+
+		tv = acc_t[i];
+		dot_nt = vec3_dot(&n, &tv);
+		tv.i -= n.i * dot_nt;
+		tv.j -= n.j * dot_nt;
+		tv.k -= n.k * dot_nt;
+		if (vec3_normalize(&tv) <= 1e-6f)
+		{
+			real_vector3d ref;
+
+			ref.i = (fabs((double)n.i) < 0.9) ? 1.0f : 0.0f;
+			ref.j = (fabs((double)n.i) < 0.9) ? 0.0f : 1.0f;
+			ref.k = 0.0f;
+			vec3_cross(&n, &ref, &tv);
+			vec3_ensure_unit(&tv, 1.0f, 0.0f, 0.0f);
+		}
+
+		vec3_cross(&n, &tv, &cross_nt);
+		hand = (vec3_dot(&cross_nt, &acc_b[i]) < 0.0f) ? -1.0f : 1.0f;
+		bv.i = cross_nt.i * hand;
+		bv.j = cross_nt.j * hand;
+		bv.k = cross_nt.k * hand;
+		vec3_ensure_unit(&bv, 0.0f, 1.0f, 0.0f);
+
+		dst->normal = n;
+		dst->tangent = tv;
+		dst->binormal = bv;
+		dst->texcoord.x = ref_uv[i * 2 + 0];
+		dst->texcoord.y = ref_uv[i * 2 + 1];
+		dst->nodes[0] = nodes[0];
+		dst->nodes[1] = nodes[1];
+		dst->node_weights[0] = weights[0];
+		dst->node_weights[1] = weights[1];
+	}
+
+	if (orig_vtype == _rasterizer_vertex_type_model_compressed)
+		vb_bytes = (unsigned long)ref_vcount * (unsigned long)sizeof(struct model_vertex_compressed);
+	else
+		vb_bytes = (unsigned long)ref_vcount * (unsigned long)sizeof(struct model_vertex_uncompressed);
+	ib_bytes = (unsigned long)ref_tcount * 3UL * (unsigned long)sizeof(unsigned short);
+
+	vb_mem = geometry_mem_alloc(vb_bytes, &vb_contiguous);
+	ib_mem = geometry_mem_alloc(ib_bytes, &ib_contiguous);
+	if (!vb_mem || !ib_mem)
+		goto cleanup;
+
+	if (orig_vtype == _rasterizer_vertex_type_model_compressed)
+	{
+		rasterizer_geometry_compress_vertices(
+			_rasterizer_vertex_type_model_uncompressed,
+			ref_vcount,
+			vb_mem,
+			(long)vb_bytes,
+			sub_verts,
+			ref_vcount * (long)sizeof(struct model_vertex_uncompressed));
+	}
+	else
+	{
+		memcpy(vb_mem, sub_verts, (size_t)vb_bytes);
+	}
+	memcpy(ib_mem, ref_tris, (size_t)ib_bytes);
+
+	snprintf(geo_name, sizeof(geo_name), "%s vb %ld", tag_label, g_backup_count);
+	d3d8_geometry_named(vb_mem, vb_bytes, geo_name);
+	snprintf(geo_name, sizeof(geo_name), "%s ib %ld", tag_label, g_backup_count);
+	d3d8_geometry_named(ib_mem, ib_bytes, geo_name);
+
+	if (!rasterizer_vertex_buffer_new(&new_vb, orig_vtype, ref_vcount, vb_mem, (long)vb_bytes) ||
+		!rasterizer_triangle_buffer_new(&new_ib, _triangle_buffer_type_triangles, ref_tcount, ib_mem))
+	{
+		if (new_ib.hardware_format)
+			rasterizer_triangle_buffer_delete(&new_ib);
+		if (new_vb.hardware_format)
+			rasterizer_vertex_buffer_delete(&new_vb);
+		goto cleanup;
+	}
+
+	{
+		struct mtess_backup *b = &g_backups[g_backup_count++];
+
+		b->part = part;
+		b->orig_vertex_buffer = part->vertex_buffer;
+		b->orig_triangle_buffer = part->triangle_buffer;
+		b->vb_mem = vb_mem;
+		b->vb_contiguous = vb_contiguous;
+		b->ib_mem = ib_mem;
+		b->ib_contiguous = ib_contiguous;
+
+		part->vertex_buffer = new_vb;
+		part->triangle_buffer = new_ib;
+	}
+
+	vb_mem = NULL;
+	ib_mem = NULL;
+	ok = TRUE;
+
+cleanup:
+	if (vb_mem)
+	{
+		d3d8_geometry_unnamed(vb_mem);
+		geometry_mem_free(vb_mem, vb_contiguous);
+	}
+	if (ib_mem)
+	{
+		d3d8_geometry_unnamed(ib_mem);
+		geometry_mem_free(ib_mem, ib_contiguous);
+	}
+	safe_free(acc_b);
+	safe_free(acc_t);
+	safe_free(sub_verts);
+	return ok;
+}
+
+static boolean process_frag_grenade_part(
+	struct mtess_model_geometry_part *part,
+	int frag_role,
+	long lod_slot,
+	const float *lod0_upper_pos,
+	long lod0_upper_vcount,
+	const unsigned short *lod0_upper_tris,
+	long lod0_upper_tcount,
+	long *out_old_tris,
+	long *out_new_tris)
+{
+	float *in_pos = NULL;
+	unsigned short *in_tris = NULL;
+	long in_vcount = 0, in_tcount = 0;
+	short nodes[2];
+	real weights[2];
+	float *ref_pos = NULL;
+	float *ref_nrm = NULL;
+	float *ref_uv = NULL;
+	unsigned short *ref_tris = NULL;
+	long ref_vcount = 0, ref_tcount = 0;
+	boolean ok = FALSE;
+
+	if (!frag_unpack_part_geometry(part, &in_pos, &in_vcount, &in_tris, &in_tcount, nodes, weights))
+		return FALSE;
+
+	if (frag_role == _mtess_frag_role_body)
+	{
+		int n_lon = (lod_slot >= 4) ? 60 : 32;
+		int n_lat_main = (lod_slot >= 4) ? 30 : 16;
+		int n_lat_seam = (lod_slot >= 4) ? 10 : 6;
+
+		if (!scenery_frag_check_body_bounds(in_pos, in_vcount))
+			goto cleanup;
+		if (!scenery_frag_build_sphere(n_lon, n_lat_main, n_lat_seam,
+				&ref_pos, &ref_nrm, &ref_uv, &ref_vcount, &ref_tris, &ref_tcount))
+		{
+			goto cleanup;
+		}
+		ok = frag_upload_part_mesh(part, ref_pos, ref_nrm, ref_uv, ref_vcount,
+			ref_tris, ref_tcount, nodes, weights, "scenery_frag body");
+	}
+	else if (frag_role == _mtess_frag_role_upper)
+	{
+		int levels = (lod_slot >= 4) ? 3 : 2;
+		const float *src_pos = (lod_slot < 4 && lod0_upper_pos && lod0_upper_vcount > 0) ? lod0_upper_pos : in_pos;
+		long src_vcount = (lod_slot < 4 && lod0_upper_pos && lod0_upper_vcount > 0) ? lod0_upper_vcount : in_vcount;
+		const unsigned short *src_tris = (lod_slot < 4 && lod0_upper_tris && lod0_upper_tcount > 0) ? lod0_upper_tris : in_tris;
+		long src_tcount = (lod_slot < 4 && lod0_upper_tris && lod0_upper_tcount > 0) ? lod0_upper_tcount : in_tcount;
+
+		if (!scenery_frag_build_upper(src_pos, src_vcount, src_tris, src_tcount, levels,
+				&ref_pos, &ref_nrm, &ref_uv, &ref_vcount, &ref_tris, &ref_tcount))
+		{
+			goto cleanup;
+		}
+		ok = frag_upload_part_mesh(part, ref_pos, ref_nrm, ref_uv, ref_vcount,
+			ref_tris, ref_tcount, nodes, weights, "scenery_frag upper");
+	}
+	else if (frag_role == _mtess_frag_role_decal)
+	{
+		/* Suppress the redundant 8-tri floating decal quad by collapsing it to
+		 * a single zero-area degenerate triangle at the grenade center so BOTH
+		 * raster Mode 0 and RT BLAS / Mode 1-2 skip it with zero z-fighting. */
+		static const float deg_pos[9] =
+		{
+			-0.00735f, 0.0091f, -0.00395f,
+			-0.00735f, 0.0091f, -0.00395f,
+			-0.00735f, 0.0091f, -0.00395f
+		};
+		static const float deg_nrm[9] =
+		{
+			0.0f, 0.0f, 1.0f,
+			0.0f, 0.0f, 1.0f,
+			0.0f, 0.0f, 1.0f
+		};
+		static const float deg_uv[6] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+		static const unsigned short deg_tris[3] = { 0, 0, 0 };
+
+		ref_vcount = 3;
+		ref_tcount = 1;
+		if (!scenery_frag_check_body_bounds(in_pos, in_vcount))
+			goto cleanup;
+		ok = frag_upload_part_mesh(part, deg_pos, deg_nrm, deg_uv, ref_vcount,
+			deg_tris, ref_tcount, nodes, weights, "scenery_frag decal");
+	}
+
+	if (ok)
+	{
+		*out_old_tris = in_tcount;
+		*out_new_tris = (frag_role == _mtess_frag_role_decal) ? 0 : ref_tcount;
+	}
+
+cleanup:
+	safe_free(ref_tris);
+	safe_free(ref_uv);
+	safe_free(ref_nrm);
+	safe_free(ref_pos);
+	safe_free(in_tris);
+	safe_free(in_pos);
+	return ok;
+}
+
+/* ---------- Scenery Flora (Fern/Tree/Shrub/Stump) Runtime Refinement ---------- */
+
+static boolean process_scenery_flora_part(
+	struct mtess_model_geometry_part *part,
+	int species,
+	int part_role,
+	float uv_scale_u,
+	float uv_scale_v,
+	long *out_old_tris,
+	long *out_new_tris)
+{
+	short orig_vtype = part->vertex_buffer.type;
+	long orig_vcount = part->vertex_buffer.count;
+	long index_count;
+	byte *locked_vb = NULL;
+	byte *locked_ib = NULL;
+	struct model_vertex_uncompressed *orig_verts = NULL;
+	unsigned short *orig_tris = NULL;
+	long orig_tcount = 0;
+	float *in_pos = NULL;
+	float *in_uv = NULL;
+	float *in_nrm = NULL;
+	float *ref_pos = NULL;
+	float *ref_nrm = NULL;
+	float *ref_uv = NULL;
+	unsigned short *ref_tris = NULL;
+	long *ref_src_vert = NULL;
+	long ref_vcount = 0, ref_tcount = 0;
+	struct model_vertex_uncompressed *sub_verts = NULL;
+	real_vector3d *acc_t = NULL;
+	real_vector3d *acc_b = NULL;
+	unsigned long vb_bytes = 0, ib_bytes = 0;
+	void *vb_mem = NULL;
+	void *ib_mem = NULL;
+	boolean vb_contiguous = FALSE;
+	boolean ib_contiguous = FALSE;
+	struct vertex_buffer new_vb;
+	struct triangle_buffer new_ib;
+	char geo_name[64];
+	long i, t;
+	boolean ok = FALSE;
+
+	memset(&new_vb, 0, sizeof(new_vb));
+	memset(&new_ib, 0, sizeof(new_ib));
+
+	if (g_backup_count >= MTESS_MAX_BACKUPS)
+		return FALSE;
+
+	if (orig_vtype != _rasterizer_vertex_type_model_compressed &&
+		orig_vtype != _rasterizer_vertex_type_model_uncompressed)
+	{
+		return FALSE;
+	}
+
+	if (orig_vcount < 3 || orig_vcount >= UNSIGNED_SHORT_MAX)
+		return FALSE;
+
+	if (part->triangle_buffer.type == _triangle_buffer_type_precompiled_strip)
+		index_count = part->triangle_buffer.count + 2;
+	else if (part->triangle_buffer.type == _triangle_buffer_type_triangles)
+		index_count = part->triangle_buffer.count * 3;
+	else
+		return FALSE;
+
+	if (index_count < 3 || index_count > 262144)
+		return FALSE;
+
+	IDirect3DVertexBuffer8_Lock((IDirect3DVertexBuffer8 *)part->vertex_buffer.hardware_format,
+		0, 0, &locked_vb, D3DLOCK_READONLY);
+	IDirect3DIndexBuffer8_Lock((IDirect3DIndexBuffer8 *)part->triangle_buffer.hardware_format,
+		0, 0, &locked_ib, D3DLOCK_READONLY);
+	if (!locked_vb || !locked_ib)
+	{
+		if (locked_vb)
+			IDirect3DVertexBuffer8_Unlock((IDirect3DVertexBuffer8 *)part->vertex_buffer.hardware_format);
+		if (locked_ib)
+			IDirect3DIndexBuffer8_Unlock((IDirect3DIndexBuffer8 *)part->triangle_buffer.hardware_format);
+		return FALSE;
+	}
+
+	orig_verts = (struct model_vertex_uncompressed *)malloc((size_t)orig_vcount * sizeof(*orig_verts));
+	orig_tris = (unsigned short *)malloc((size_t)part->triangle_buffer.count * 3UL * sizeof(unsigned short));
+	if (!orig_verts || !orig_tris)
+	{
+		IDirect3DVertexBuffer8_Unlock((IDirect3DVertexBuffer8 *)part->vertex_buffer.hardware_format);
+		IDirect3DIndexBuffer8_Unlock((IDirect3DIndexBuffer8 *)part->triangle_buffer.hardware_format);
+		goto cleanup;
+	}
+
+	if (orig_vtype == _rasterizer_vertex_type_model_compressed)
+	{
+		struct model_vertex_compressed const *src = (struct model_vertex_compressed const *)locked_vb;
+
+		for (i = 0; i < orig_vcount; i++)
+		{
+			struct model_vertex_uncompressed *dst = &orig_verts[i];
+
+			dst->position = src[i].position;
+			if (!is_finite_real(dst->position.x) || !is_finite_real(dst->position.y) || !is_finite_real(dst->position.z))
+			{
+				dst->position.x = 0.0f;
+				dst->position.y = 0.0f;
+				dst->position.z = 0.0f;
+			}
+			dst->normal = uncompress_int32_to_real_vector3d(src[i].normal);
+			dst->binormal = uncompress_int32_to_real_vector3d(src[i].binormal);
+			dst->tangent = uncompress_int32_to_real_vector3d(src[i].tangent);
+			vec3_ensure_unit(&dst->normal, 0.0f, 0.0f, 1.0f);
+			vec3_ensure_unit(&dst->tangent, 1.0f, 0.0f, 0.0f);
+			vec3_ensure_unit(&dst->binormal, 0.0f, 1.0f, 0.0f);
+			dst->texcoord.x = ((real)src[i].texcoord.x * 2.0f + 1.0f) / 65535.0f;
+			dst->texcoord.y = ((real)src[i].texcoord.y * 2.0f + 1.0f) / 65535.0f;
+			dst->nodes[0] = (short)(src[i].nodes[0] / 3);
+			dst->nodes[1] = (short)(src[i].nodes[1] / 3);
+			dst->node_weights[0] = clamp01((real)src[i].node_weight * (1.0f / 32767.0f));
+			dst->node_weights[1] = 1.0f - dst->node_weights[0];
+		}
+	}
+	else
+	{
+		struct model_vertex_uncompressed const *src = (struct model_vertex_uncompressed const *)locked_vb;
+
+		for (i = 0; i < orig_vcount; i++)
+		{
+			struct model_vertex_uncompressed *dst = &orig_verts[i];
+
+			*dst = src[i];
+			if (!is_finite_real(dst->position.x) || !is_finite_real(dst->position.y) || !is_finite_real(dst->position.z))
+			{
+				dst->position.x = 0.0f;
+				dst->position.y = 0.0f;
+				dst->position.z = 0.0f;
+			}
+			vec3_ensure_unit(&dst->normal, 0.0f, 0.0f, 1.0f);
+			vec3_ensure_unit(&dst->tangent, 1.0f, 0.0f, 0.0f);
+			vec3_ensure_unit(&dst->binormal, 0.0f, 1.0f, 0.0f);
+			if (!is_finite_real(dst->texcoord.x)) dst->texcoord.x = 0.0f;
+			if (!is_finite_real(dst->texcoord.y)) dst->texcoord.y = 0.0f;
+		}
+	}
+
+	{
+		unsigned short const *indices = (unsigned short const *)locked_ib;
+		long step_i = (part->triangle_buffer.type == _triangle_buffer_type_precompiled_strip) ? 1 : 3;
+
+		for (i = 0; i + 2 < index_count; i += step_i)
+		{
+			unsigned short a = indices[i];
+			unsigned short b = indices[i + 1];
+			unsigned short c = indices[i + 2];
+
+			if (a == b || b == c || a == c ||
+				a >= (unsigned short)orig_vcount ||
+				b >= (unsigned short)orig_vcount ||
+				c >= (unsigned short)orig_vcount)
+			{
+				continue;
+			}
+			if (part->triangle_buffer.type == _triangle_buffer_type_precompiled_strip && (i & 1))
+			{
+				unsigned short swap = b;
+
+				b = c;
+				c = swap;
+			}
+			orig_tris[orig_tcount * 3 + 0] = a;
+			orig_tris[orig_tcount * 3 + 1] = b;
+			orig_tris[orig_tcount * 3 + 2] = c;
+			orig_tcount++;
+		}
+	}
+
+	IDirect3DVertexBuffer8_Unlock((IDirect3DVertexBuffer8 *)part->vertex_buffer.hardware_format);
+	IDirect3DIndexBuffer8_Unlock((IDirect3DIndexBuffer8 *)part->triangle_buffer.hardware_format);
+
+	if (orig_tcount <= 0)
+		goto cleanup;
+
+	in_pos = (float *)malloc((size_t)orig_vcount * 3UL * sizeof(float));
+	in_uv = (float *)malloc((size_t)orig_vcount * 2UL * sizeof(float));
+	in_nrm = (float *)malloc((size_t)orig_vcount * 3UL * sizeof(float));
+	if (!in_pos || !in_uv || !in_nrm)
+		goto cleanup;
+
+	for (i = 0; i < orig_vcount; i++)
+	{
+		in_pos[i * 3 + 0] = (float)orig_verts[i].position.x;
+		in_pos[i * 3 + 1] = (float)orig_verts[i].position.y;
+		in_pos[i * 3 + 2] = (float)orig_verts[i].position.z;
+		in_uv[i * 2 + 0] = (float)orig_verts[i].texcoord.x;
+		in_uv[i * 2 + 1] = (float)orig_verts[i].texcoord.y;
+		in_nrm[i * 3 + 0] = (float)orig_verts[i].normal.i;
+		in_nrm[i * 3 + 1] = (float)orig_verts[i].normal.j;
+		in_nrm[i * 3 + 2] = (float)orig_verts[i].normal.k;
+	}
+
+	if (!scenery_flora_refine_part(
+			in_pos, in_uv, in_nrm, orig_vcount,
+			orig_tris, orig_tcount,
+			species, part_role,
+			uv_scale_u, uv_scale_v,
+			6000L,
+			&ref_pos, &ref_nrm, &ref_uv, &ref_vcount,
+			&ref_tris, &ref_tcount, &ref_src_vert))
+	{
+		goto cleanup;
+	}
+
+	if (ref_vcount < 3 || ref_vcount >= UNSIGNED_SHORT_MAX || ref_tcount <= 0)
+		goto cleanup;
+
+	sub_verts = (struct model_vertex_uncompressed *)malloc((size_t)ref_vcount * sizeof(*sub_verts));
+	acc_t = (real_vector3d *)calloc((size_t)ref_vcount, sizeof(*acc_t));
+	acc_b = (real_vector3d *)calloc((size_t)ref_vcount, sizeof(*acc_b));
+	if (!sub_verts || !acc_t || !acc_b)
+		goto cleanup;
+
+	for (t = 0; t < ref_tcount; t++)
+	{
+		unsigned short i0 = ref_tris[t * 3 + 0];
+		unsigned short i1 = ref_tris[t * 3 + 1];
+		unsigned short i2 = ref_tris[t * 3 + 2];
+		real e1x = ref_pos[i1 * 3 + 0] - ref_pos[i0 * 3 + 0];
+		real e1y = ref_pos[i1 * 3 + 1] - ref_pos[i0 * 3 + 1];
+		real e1z = ref_pos[i1 * 3 + 2] - ref_pos[i0 * 3 + 2];
+		real e2x = ref_pos[i2 * 3 + 0] - ref_pos[i0 * 3 + 0];
+		real e2y = ref_pos[i2 * 3 + 1] - ref_pos[i0 * 3 + 1];
+		real e2z = ref_pos[i2 * 3 + 2] - ref_pos[i0 * 3 + 2];
+		real du1 = ref_uv[i1 * 2 + 0] - ref_uv[i0 * 2 + 0];
+		real dv1 = ref_uv[i1 * 2 + 1] - ref_uv[i0 * 2 + 1];
+		real du2 = ref_uv[i2 * 2 + 0] - ref_uv[i0 * 2 + 0];
+		real dv2 = ref_uv[i2 * 2 + 1] - ref_uv[i0 * 2 + 1];
+		real det = du1 * dv2 - du2 * dv1;
+
+		if (fabs((double)det) > 1e-12)
+		{
+			real s = (det >= 0.0f) ? 1.0f : -1.0f;
+			real tx = (dv2 * e1x - dv1 * e2x) * s;
+			real ty = (dv2 * e1y - dv1 * e2y) * s;
+			real tz = (dv2 * e1z - dv1 * e2z) * s;
+			real bx = (-du2 * e1x + du1 * e2x) * s;
+			real by = (-du2 * e1y + du1 * e2y) * s;
+			real bz = (-du2 * e1z + du1 * e2z) * s;
+
+			acc_t[i0].i += tx; acc_t[i0].j += ty; acc_t[i0].k += tz;
+			acc_t[i1].i += tx; acc_t[i1].j += ty; acc_t[i1].k += tz;
+			acc_t[i2].i += tx; acc_t[i2].j += ty; acc_t[i2].k += tz;
+
+			acc_b[i0].i += bx; acc_b[i0].j += by; acc_b[i0].k += bz;
+			acc_b[i1].i += bx; acc_b[i1].j += by; acc_b[i1].k += bz;
+			acc_b[i2].i += bx; acc_b[i2].j += by; acc_b[i2].k += bz;
+		}
+	}
+
+	for (i = 0; i < ref_vcount; i++)
+	{
+		struct model_vertex_uncompressed *dst = &sub_verts[i];
+		real_vector3d n, tv, bv, cross_nt;
+		real dot_nt, hand;
+		long sv = (ref_src_vert && ref_src_vert[i] >= 0 && ref_src_vert[i] < orig_vcount)
+			? ref_src_vert[i] : 0;
+
+		dst->position.x = ref_pos[i * 3 + 0];
+		dst->position.y = ref_pos[i * 3 + 1];
+		dst->position.z = ref_pos[i * 3 + 2];
+
+		n.i = ref_nrm[i * 3 + 0];
+		n.j = ref_nrm[i * 3 + 1];
+		n.k = ref_nrm[i * 3 + 2];
+		vec3_ensure_unit(&n, 0.0f, 0.0f, 1.0f);
+
+		tv = acc_t[i];
+		dot_nt = vec3_dot(&n, &tv);
+		tv.i -= n.i * dot_nt;
+		tv.j -= n.j * dot_nt;
+		tv.k -= n.k * dot_nt;
+		if (vec3_normalize(&tv) <= 1e-6f)
+		{
+			real_vector3d ref;
+
+			ref.i = (fabs((double)n.i) < 0.9) ? 1.0f : 0.0f;
+			ref.j = (fabs((double)n.i) < 0.9) ? 0.0f : 1.0f;
+			ref.k = 0.0f;
+			vec3_cross(&n, &ref, &tv);
+			vec3_ensure_unit(&tv, 1.0f, 0.0f, 0.0f);
+		}
+
+		vec3_cross(&n, &tv, &cross_nt);
+		hand = (vec3_dot(&cross_nt, &acc_b[i]) < 0.0f) ? -1.0f : 1.0f;
+		bv.i = cross_nt.i * hand;
+		bv.j = cross_nt.j * hand;
+		bv.k = cross_nt.k * hand;
+		vec3_ensure_unit(&bv, 0.0f, 1.0f, 0.0f);
+
+		dst->normal = n;
+		dst->tangent = tv;
+		dst->binormal = bv;
+		dst->texcoord.x = ref_uv[i * 2 + 0];
+		dst->texcoord.y = ref_uv[i * 2 + 1];
+		dst->nodes[0] = orig_verts[sv].nodes[0];
+		dst->nodes[1] = orig_verts[sv].nodes[1];
+		dst->node_weights[0] = orig_verts[sv].node_weights[0];
+		dst->node_weights[1] = orig_verts[sv].node_weights[1];
+	}
+
+	if (orig_vtype == _rasterizer_vertex_type_model_compressed)
+		vb_bytes = (unsigned long)ref_vcount * (unsigned long)sizeof(struct model_vertex_compressed);
+	else
+		vb_bytes = (unsigned long)ref_vcount * (unsigned long)sizeof(struct model_vertex_uncompressed);
+	ib_bytes = (unsigned long)ref_tcount * 3UL * (unsigned long)sizeof(unsigned short);
+
+	vb_mem = geometry_mem_alloc(vb_bytes, &vb_contiguous);
+	ib_mem = geometry_mem_alloc(ib_bytes, &ib_contiguous);
+	if (!vb_mem || !ib_mem)
+		goto cleanup;
+
+	if (orig_vtype == _rasterizer_vertex_type_model_compressed)
+	{
+		rasterizer_geometry_compress_vertices(
+			_rasterizer_vertex_type_model_uncompressed,
+			ref_vcount,
+			vb_mem,
+			(long)vb_bytes,
+			sub_verts,
+			ref_vcount * (long)sizeof(struct model_vertex_uncompressed));
+	}
+	else
+	{
+		memcpy(vb_mem, sub_verts, (size_t)vb_bytes);
+	}
+	memcpy(ib_mem, ref_tris, (size_t)ib_bytes);
+
+	snprintf(geo_name, sizeof(geo_name), "scenery_flora vb %ld", g_backup_count);
+	d3d8_geometry_named(vb_mem, vb_bytes, geo_name);
+	snprintf(geo_name, sizeof(geo_name), "scenery_flora ib %ld", g_backup_count);
+	d3d8_geometry_named(ib_mem, ib_bytes, geo_name);
+
+	if (!rasterizer_vertex_buffer_new(&new_vb, orig_vtype, ref_vcount, vb_mem, (long)vb_bytes) ||
+		!rasterizer_triangle_buffer_new(&new_ib, _triangle_buffer_type_triangles, ref_tcount, ib_mem))
+	{
+		if (new_ib.hardware_format)
+			rasterizer_triangle_buffer_delete(&new_ib);
+		if (new_vb.hardware_format)
+			rasterizer_vertex_buffer_delete(&new_vb);
+		goto cleanup;
+	}
+
+	{
+		struct mtess_backup *b = &g_backups[g_backup_count++];
+
+		b->part = part;
+		b->orig_vertex_buffer = part->vertex_buffer;
+		b->orig_triangle_buffer = part->triangle_buffer;
+		b->vb_mem = vb_mem;
+		b->vb_contiguous = vb_contiguous;
+		b->ib_mem = ib_mem;
+		b->ib_contiguous = ib_contiguous;
+
+		part->vertex_buffer = new_vb;
+		part->triangle_buffer = new_ib;
+	}
+
+	vb_mem = NULL;
+	ib_mem = NULL;
+	if (out_old_tris)
+		*out_old_tris = orig_tcount;
+	if (out_new_tris)
+		*out_new_tris = ref_tcount;
+	ok = TRUE;
+
+cleanup:
+	if (vb_mem)
+	{
+		d3d8_geometry_unnamed(vb_mem);
+		geometry_mem_free(vb_mem, vb_contiguous);
+	}
+	if (ib_mem)
+	{
+		d3d8_geometry_unnamed(ib_mem);
+		geometry_mem_free(ib_mem, ib_contiguous);
+	}
+	safe_free(acc_b);
+	safe_free(acc_t);
+	safe_free(sub_verts);
+	safe_free(ref_src_vert);
+	safe_free(ref_tris);
+	safe_free(ref_uv);
+	safe_free(ref_nrm);
+	safe_free(ref_pos);
+	safe_free(in_nrm);
+	safe_free(in_uv);
+	safe_free(in_pos);
+	safe_free(orig_tris);
+	safe_free(orig_verts);
+	return ok;
+}
+
+static boolean mtess_unpack_part_uncompressed(
+	struct mtess_model_geometry_part const *part,
+	struct model_vertex_uncompressed **out_verts,
+	long *out_vcount,
+	unsigned short **out_tris,
+	long *out_tcount,
+	short *out_vtype)
+{
+	short orig_vtype;
+	long orig_vcount, orig_tcount = 0, index_count, i;
+	byte *locked_vb = NULL, *locked_ib = NULL;
+	struct model_vertex_uncompressed *orig_verts = NULL;
+	unsigned short *orig_tris = NULL;
+
+	if (!part || !out_verts || !out_vcount || !out_tris || !out_tcount || !out_vtype)
+		return FALSE;
+	orig_vtype = part->vertex_buffer.type;
+	orig_vcount = part->vertex_buffer.count;
+	if ((orig_vtype != _rasterizer_vertex_type_model_compressed &&
+		 orig_vtype != _rasterizer_vertex_type_model_uncompressed) ||
+		orig_vcount < 3 || orig_vcount >= UNSIGNED_SHORT_MAX)
+	{
+		return FALSE;
+	}
+	if (part->triangle_buffer.type == _triangle_buffer_type_precompiled_strip)
+		index_count = part->triangle_buffer.count + 2;
+	else if (part->triangle_buffer.type == _triangle_buffer_type_triangles)
+		index_count = part->triangle_buffer.count * 3;
+	else
+		return FALSE;
+	if (index_count < 3 || index_count > 262144)
+		return FALSE;
+
+	IDirect3DVertexBuffer8_Lock((IDirect3DVertexBuffer8 *)part->vertex_buffer.hardware_format,
+		0, 0, &locked_vb, D3DLOCK_READONLY);
+	IDirect3DIndexBuffer8_Lock((IDirect3DIndexBuffer8 *)part->triangle_buffer.hardware_format,
+		0, 0, &locked_ib, D3DLOCK_READONLY);
+	if (!locked_vb || !locked_ib)
+	{
+		if (locked_vb)
+			IDirect3DVertexBuffer8_Unlock((IDirect3DVertexBuffer8 *)part->vertex_buffer.hardware_format);
+		if (locked_ib)
+			IDirect3DIndexBuffer8_Unlock((IDirect3DIndexBuffer8 *)part->triangle_buffer.hardware_format);
+		return FALSE;
+	}
+
+	orig_verts = (struct model_vertex_uncompressed *)malloc((size_t)orig_vcount * sizeof(*orig_verts));
+	orig_tris = (unsigned short *)malloc((size_t)part->triangle_buffer.count * 3UL * sizeof(unsigned short));
+	if (!orig_verts || !orig_tris)
+	{
+		IDirect3DVertexBuffer8_Unlock((IDirect3DVertexBuffer8 *)part->vertex_buffer.hardware_format);
+		IDirect3DIndexBuffer8_Unlock((IDirect3DIndexBuffer8 *)part->triangle_buffer.hardware_format);
+		safe_free(orig_tris);
+		safe_free(orig_verts);
+		return FALSE;
+	}
+
+	if (orig_vtype == _rasterizer_vertex_type_model_compressed)
+	{
+		struct model_vertex_compressed const *src = (struct model_vertex_compressed const *)locked_vb;
+
+		for (i = 0; i < orig_vcount; i++)
+		{
+			struct model_vertex_uncompressed *dst = &orig_verts[i];
+
+			dst->position = src[i].position;
+			if (!is_finite_real(dst->position.x) || !is_finite_real(dst->position.y) || !is_finite_real(dst->position.z))
+			{
+				dst->position.x = 0.0f;
+				dst->position.y = 0.0f;
+				dst->position.z = 0.0f;
+			}
+			dst->normal = uncompress_int32_to_real_vector3d(src[i].normal);
+			dst->binormal = uncompress_int32_to_real_vector3d(src[i].binormal);
+			dst->tangent = uncompress_int32_to_real_vector3d(src[i].tangent);
+			vec3_ensure_unit(&dst->normal, 0.0f, 0.0f, 1.0f);
+			vec3_ensure_unit(&dst->tangent, 1.0f, 0.0f, 0.0f);
+			vec3_ensure_unit(&dst->binormal, 0.0f, 1.0f, 0.0f);
+			dst->texcoord.x = ((real)src[i].texcoord.x * 2.0f + 1.0f) / 65535.0f;
+			dst->texcoord.y = ((real)src[i].texcoord.y * 2.0f + 1.0f) / 65535.0f;
+			dst->nodes[0] = (short)(src[i].nodes[0] / 3);
+			dst->nodes[1] = (short)(src[i].nodes[1] / 3);
+			dst->node_weights[0] = clamp01((real)src[i].node_weight * (1.0f / 32767.0f));
+			dst->node_weights[1] = 1.0f - dst->node_weights[0];
+		}
+	}
+	else
+	{
+		struct model_vertex_uncompressed const *src = (struct model_vertex_uncompressed const *)locked_vb;
+
+		for (i = 0; i < orig_vcount; i++)
+		{
+			struct model_vertex_uncompressed *dst = &orig_verts[i];
+			real w0, w1, wsum;
+
+			*dst = src[i];
+			if (!is_finite_real(dst->position.x) || !is_finite_real(dst->position.y) || !is_finite_real(dst->position.z))
+			{
+				dst->position.x = 0.0f;
+				dst->position.y = 0.0f;
+				dst->position.z = 0.0f;
+			}
+			vec3_ensure_unit(&dst->normal, 0.0f, 0.0f, 1.0f);
+			vec3_ensure_unit(&dst->tangent, 1.0f, 0.0f, 0.0f);
+			vec3_ensure_unit(&dst->binormal, 0.0f, 1.0f, 0.0f);
+			if (!is_finite_real(dst->texcoord.x)) dst->texcoord.x = 0.0f;
+			if (!is_finite_real(dst->texcoord.y)) dst->texcoord.y = 0.0f;
+			w0 = is_finite_real(dst->node_weights[0]) ? clamp01(dst->node_weights[0]) : 1.0f;
+			w1 = is_finite_real(dst->node_weights[1]) ? clamp01(dst->node_weights[1]) : (1.0f - w0);
+			wsum = w0 + w1;
+			if (wsum > 1e-6f)
+			{
+				dst->node_weights[0] = w0 / wsum;
+				dst->node_weights[1] = w1 / wsum;
+			}
+			else
+			{
+				dst->node_weights[0] = 1.0f;
+				dst->node_weights[1] = 0.0f;
+			}
+		}
+	}
+
+	{
+		unsigned short const *indices = (unsigned short const *)locked_ib;
+		long step_i = (part->triangle_buffer.type == _triangle_buffer_type_precompiled_strip) ? 1 : 3;
+
+		for (i = 0; i + 2 < index_count; i += step_i)
+		{
+			unsigned short a = indices[i];
+			unsigned short b = indices[i + 1];
+			unsigned short c = indices[i + 2];
+
+			if (a == b || b == c || a == c ||
+				a >= (unsigned short)orig_vcount ||
+				b >= (unsigned short)orig_vcount ||
+				c >= (unsigned short)orig_vcount)
+			{
+				continue;
+			}
+			if (part->triangle_buffer.type == _triangle_buffer_type_precompiled_strip && (i & 1))
+			{
+				unsigned short swap = b;
+				b = c;
+				c = swap;
+			}
+			orig_tris[orig_tcount * 3 + 0] = a;
+			orig_tris[orig_tcount * 3 + 1] = b;
+			orig_tris[orig_tcount * 3 + 2] = c;
+			orig_tcount++;
+		}
+	}
+
+	IDirect3DVertexBuffer8_Unlock((IDirect3DVertexBuffer8 *)part->vertex_buffer.hardware_format);
+	IDirect3DIndexBuffer8_Unlock((IDirect3DIndexBuffer8 *)part->triangle_buffer.hardware_format);
+	if (orig_tcount <= 0)
+	{
+		safe_free(orig_tris);
+		safe_free(orig_verts);
+		return FALSE;
+	}
+	*out_verts = orig_verts;
+	*out_vcount = orig_vcount;
+	*out_tris = orig_tris;
+	*out_tcount = orig_tcount;
+	*out_vtype = orig_vtype;
+	return TRUE;
+}
+
+static boolean mtess_replace_part_buffers(
+	struct mtess_model_geometry_part *part,
+	short orig_vtype,
+	struct model_vertex_uncompressed *verts,
+	long vcount,
+	unsigned short const *tris,
+	long tcount,
+	char const *tag_prefix)
+{
+	void *vb_mem = NULL, *ib_mem = NULL;
+	boolean vb_contiguous = FALSE, ib_contiguous = FALSE;
+	unsigned long vb_bytes, ib_bytes;
+	struct vertex_buffer new_vb;
+	struct triangle_buffer new_ib;
+	char geo_name[64];
+
+	if (!part || !verts || !tris || vcount < 3 || vcount >= UNSIGNED_SHORT_MAX || tcount <= 0 ||
+		g_backup_count >= MTESS_MAX_BACKUPS)
+	{
+		return FALSE;
+	}
+	memset(&new_vb, 0, sizeof(new_vb));
+	memset(&new_ib, 0, sizeof(new_ib));
+
+	if (orig_vtype == _rasterizer_vertex_type_model_compressed)
+		vb_bytes = (unsigned long)vcount * (unsigned long)sizeof(struct model_vertex_compressed);
+	else
+		vb_bytes = (unsigned long)vcount * (unsigned long)sizeof(struct model_vertex_uncompressed);
+	ib_bytes = (unsigned long)tcount * 3UL * (unsigned long)sizeof(unsigned short);
+
+	vb_mem = geometry_mem_alloc(vb_bytes, &vb_contiguous);
+	ib_mem = geometry_mem_alloc(ib_bytes, &ib_contiguous);
+	if (!vb_mem || !ib_mem)
+	{
+		if (vb_mem) geometry_mem_free(vb_mem, vb_contiguous);
+		if (ib_mem) geometry_mem_free(ib_mem, ib_contiguous);
+		return FALSE;
+	}
+
+	if (orig_vtype == _rasterizer_vertex_type_model_compressed)
+	{
+		rasterizer_geometry_compress_vertices(
+			_rasterizer_vertex_type_model_uncompressed,
+			vcount,
+			vb_mem,
+			(long)vb_bytes,
+			verts,
+			vcount * (long)sizeof(struct model_vertex_uncompressed));
+	}
+	else
+	{
+		memcpy(vb_mem, verts, (size_t)vb_bytes);
+	}
+	memcpy(ib_mem, tris, (size_t)ib_bytes);
+
+	snprintf(geo_name, sizeof(geo_name), "%s vb %ld", tag_prefix, g_backup_count);
+	d3d8_geometry_named(vb_mem, vb_bytes, geo_name);
+	snprintf(geo_name, sizeof(geo_name), "%s ib %ld", tag_prefix, g_backup_count);
+	d3d8_geometry_named(ib_mem, ib_bytes, geo_name);
+
+	if (!rasterizer_vertex_buffer_new(&new_vb, orig_vtype, vcount, vb_mem, (long)vb_bytes) ||
+		!rasterizer_triangle_buffer_new(&new_ib, _triangle_buffer_type_triangles, tcount, ib_mem))
+	{
+		if (new_ib.hardware_format)
+			rasterizer_triangle_buffer_delete(&new_ib);
+		if (new_vb.hardware_format)
+			rasterizer_vertex_buffer_delete(&new_vb);
+		d3d8_geometry_unnamed(vb_mem);
+		geometry_mem_free(vb_mem, vb_contiguous);
+		d3d8_geometry_unnamed(ib_mem);
+		geometry_mem_free(ib_mem, ib_contiguous);
+		return FALSE;
+	}
+
+	{
+		struct mtess_backup *b = &g_backups[g_backup_count++];
+
+		b->part = part;
+		b->orig_vertex_buffer = part->vertex_buffer;
+		b->orig_triangle_buffer = part->triangle_buffer;
+		b->vb_mem = vb_mem;
+		b->vb_contiguous = vb_contiguous;
+		b->ib_mem = ib_mem;
+		b->ib_contiguous = ib_contiguous;
+		part->vertex_buffer = new_vb;
+		part->triangle_buffer = new_ib;
+	}
+	return TRUE;
+}
+
+static boolean process_scenery_pelican_part(
+	struct mtess_model_geometry_part *part,
+	int part_role,
+	long *out_old_tris,
+	long *out_new_tris)
+{
+	struct model_vertex_uncompressed *orig_verts = NULL, *ref_verts = NULL;
+	unsigned short *orig_tris = NULL, *ref_tris = NULL;
+	long orig_vcount = 0, orig_tcount = 0, ref_vcount = 0, ref_tcount = 0;
+	short orig_vtype = 0;
+	boolean ok = FALSE;
+
+	if (!mtess_unpack_part_uncompressed(part, &orig_verts, &orig_vcount, &orig_tris, &orig_tcount, &orig_vtype))
+		return FALSE;
+	if (scenery_pelican_refine_part(orig_verts, orig_vcount, orig_tris, orig_tcount,
+			part_role, 0L, &ref_verts, &ref_vcount, &ref_tris, &ref_tcount))
+	{
+		if (mtess_replace_part_buffers(part, orig_vtype, ref_verts, ref_vcount, ref_tris, ref_tcount, "scenery_pelican"))
+		{
+			if (out_old_tris) *out_old_tris = orig_tcount;
+			if (out_new_tris) *out_new_tris = ref_tcount;
+			ok = TRUE;
+		}
+	}
+	safe_free(ref_tris);
+	safe_free(ref_verts);
+	safe_free(orig_tris);
+	safe_free(orig_verts);
+	return ok;
+}
+
+static boolean process_scenery_scorpion_part(
+	struct mtess_model_geometry_part *part,
+	int part_role,
+	int lod_slot,
+	float uv_su,
+	float uv_sv,
+	long *out_old_tris,
+	long *out_new_tris)
+{
+	struct model_vertex_uncompressed *orig_verts = NULL, *ref_verts = NULL;
+	unsigned short *orig_tris = NULL, *ref_tris = NULL;
+	long orig_vcount = 0, orig_tcount = 0, ref_vcount = 0, ref_tcount = 0;
+	short orig_vtype = 0;
+	boolean ok = FALSE;
+
+	if (!mtess_unpack_part_uncompressed(part, &orig_verts, &orig_vcount, &orig_tris, &orig_tcount, &orig_vtype))
+		return FALSE;
+	if (scenery_scorpion_build_hull_part(orig_verts, orig_vcount, orig_tris, orig_tcount,
+			uv_su, uv_sv, part_role, lod_slot, &ref_verts, &ref_vcount, &ref_tris, &ref_tcount))
+	{
+		if (mtess_replace_part_buffers(part, orig_vtype, ref_verts, ref_vcount, ref_tris, ref_tcount, "scenery_scorpion"))
+		{
+			if (out_old_tris) *out_old_tris = orig_tcount;
+			if (out_new_tris) *out_new_tris = ref_tcount;
+			ok = TRUE;
+		}
+	}
+	safe_free(ref_tris);
+	safe_free(ref_verts);
+	safe_free(orig_tris);
+	safe_free(orig_verts);
+	return ok;
+}
+
+typedef int (*mtess_part_refine_cb)(
+	struct model_vertex_uncompressed const *in_verts, long in_vcount,
+	unsigned short const *in_tris, long in_tcount,
+	float uv_scale_u, float uv_scale_v,
+	int part_role, int lod_slot,
+	struct model_vertex_uncompressed **out_verts, long *out_vcount,
+	unsigned short **out_tris, long *out_tcount);
+
+static boolean process_scenery_standard_part(
+	struct mtess_model_geometry_part *part,
+	int part_role,
+	int lod_slot,
+	float uv_su,
+	float uv_sv,
+	char const *label,
+	mtess_part_refine_cb cb,
+	long *out_old_tris,
+	long *out_new_tris)
+{
+	struct model_vertex_uncompressed *orig_verts = NULL, *ref_verts = NULL;
+	unsigned short *orig_tris = NULL, *ref_tris = NULL;
+	long orig_vcount = 0, orig_tcount = 0, ref_vcount = 0, ref_tcount = 0;
+	short orig_vtype = 0;
+	boolean ok = FALSE;
+
+	if (!mtess_unpack_part_uncompressed(part, &orig_verts, &orig_vcount, &orig_tris, &orig_tcount, &orig_vtype))
+		return FALSE;
+	if (cb(orig_verts, orig_vcount, orig_tris, orig_tcount,
+			uv_su, uv_sv, part_role, lod_slot, &ref_verts, &ref_vcount, &ref_tris, &ref_tcount))
+	{
+		if (mtess_replace_part_buffers(part, orig_vtype, ref_verts, ref_vcount, ref_tris, ref_tcount, label))
+		{
+			if (out_old_tris) *out_old_tris = orig_tcount;
+			if (out_new_tris) *out_new_tris = ref_tcount;
+			ok = TRUE;
+		}
+	}
+	safe_free(ref_tris);
+	safe_free(ref_verts);
+	safe_free(orig_tris);
+	safe_free(orig_verts);
+	return ok;
+}
+
+static boolean process_scenery_ghost_part(
+	struct mtess_model_geometry_part *part,
+	int part_role,
+	int lod_slot,
+	float uv_su,
+	float uv_sv,
+	long *out_old_tris,
+	long *out_new_tris)
+{
+	return process_scenery_standard_part(part, part_role, lod_slot, uv_su, uv_sv,
+		"scenery_ghost", scenery_ghost_refine_part, out_old_tris, out_new_tris);
+}
+
+static boolean process_scenery_jackal_part(
+	struct mtess_model_geometry_part *part,
+	int part_role,
+	float uv_su,
+	float uv_sv,
+	long *out_old_tris,
+	long *out_new_tris)
+{
+	struct model_vertex_uncompressed *orig_verts = NULL, *ref_verts = NULL;
+	unsigned short *orig_tris = NULL, *ref_tris = NULL;
+	long orig_vcount = 0, orig_tcount = 0, ref_vcount = 0, ref_tcount = 0;
+	short orig_vtype = 0;
+	boolean ok = FALSE;
+
+	if (!mtess_unpack_part_uncompressed(part, &orig_verts, &orig_vcount, &orig_tris, &orig_tcount, &orig_vtype))
+		return FALSE;
+	if (part_role == SCENERY_JACKAL_PART_SHIELD)
+	{
+		if (scenery_jackal_subdivide_shield(orig_verts, orig_vcount, orig_tris, orig_tcount,
+				uv_su, uv_sv, 4, &ref_verts, &ref_vcount, &ref_tris, &ref_tcount))
+		{
+			if (mtess_replace_part_buffers(part, orig_vtype, ref_verts, ref_vcount, ref_tris, ref_tcount, "jackal_shield"))
+			{
+				if (out_old_tris) *out_old_tris = orig_tcount;
+				if (out_new_tris) *out_new_tris = ref_tcount;
+				ok = TRUE;
+			}
+		}
+	}
+	else if (part_role == SCENERY_JACKAL_PART_HEAD ||
+		part_role == SCENERY_JACKAL_PART_EYES ||
+		part_role == SCENERY_JACKAL_PART_ARMS)
+	{
+		if (scenery_jackal_refine_part(orig_verts, orig_vcount, orig_tris, orig_tcount,
+				uv_su, uv_sv, part_role) > 0)
+		{
+			if (mtess_replace_part_buffers(part, orig_vtype, orig_verts, orig_vcount, orig_tris, orig_tcount, "actor_jackal"))
+			{
+				if (out_old_tris) *out_old_tris = orig_tcount;
+				if (out_new_tris) *out_new_tris = orig_tcount;
+				ok = TRUE;
+			}
+		}
+	}
+	safe_free(ref_tris);
+	safe_free(ref_verts);
+	safe_free(orig_tris);
+	safe_free(orig_verts);
+	return ok;
+}
+
+static boolean process_scenery_covenant_part(
+	struct mtess_model_geometry_part *part,
+	int cov_prop,
+	int part_role,
+	float uv_scale_u,
+	float uv_scale_v,
+	long *out_old_tris,
+	long *out_new_tris)
+{
+	struct model_vertex_uncompressed *orig_verts = NULL, *sub_verts = NULL;
+	unsigned short *orig_tris = NULL, *ref_tris = NULL;
+	float *in_pos = NULL, *in_uv = NULL, *in_nrm = NULL;
+	float *ref_pos = NULL, *ref_nrm = NULL, *ref_uv = NULL;
+	long *ref_src_vert = NULL;
+	real_vector3d *acc_t = NULL, *acc_b = NULL;
+	long orig_vcount = 0, orig_tcount = 0, ref_vcount = 0, ref_tcount = 0, i, t;
+	long cov_budget = (part_role == SCENERY_COVENANT_PART_STORAGE_LARGE) ? 8500L : 6000L;
+	short orig_vtype = 0;
+	boolean ok = FALSE;
+
+	if (!mtess_unpack_part_uncompressed(part, &orig_verts, &orig_vcount, &orig_tris, &orig_tcount, &orig_vtype))
+		return FALSE;
+
+	in_pos = (float *)malloc((size_t)orig_vcount * 3UL * sizeof(float));
+	in_uv = (float *)malloc((size_t)orig_vcount * 2UL * sizeof(float));
+	in_nrm = (float *)malloc((size_t)orig_vcount * 3UL * sizeof(float));
+	if (!in_pos || !in_uv || !in_nrm)
+		goto cleanup;
+	for (i = 0; i < orig_vcount; i++)
+	{
+		in_pos[i * 3 + 0] = (float)orig_verts[i].position.x;
+		in_pos[i * 3 + 1] = (float)orig_verts[i].position.y;
+		in_pos[i * 3 + 2] = (float)orig_verts[i].position.z;
+		in_uv[i * 2 + 0] = (float)orig_verts[i].texcoord.x;
+		in_uv[i * 2 + 1] = (float)orig_verts[i].texcoord.y;
+		in_nrm[i * 3 + 0] = (float)orig_verts[i].normal.i;
+		in_nrm[i * 3 + 1] = (float)orig_verts[i].normal.j;
+		in_nrm[i * 3 + 2] = (float)orig_verts[i].normal.k;
+	}
+
+	if (!scenery_covenant_refine_part(in_pos, in_uv, in_nrm, orig_vcount,
+			orig_tris, orig_tcount, cov_prop, part_role, uv_scale_u, uv_scale_v, cov_budget,
+			&ref_pos, &ref_nrm, &ref_uv, &ref_vcount, &ref_tris, &ref_tcount, &ref_src_vert))
+	{
+		goto cleanup;
+	}
+	if (ref_vcount < 3 || ref_vcount >= UNSIGNED_SHORT_MAX || ref_tcount <= 0)
+		goto cleanup;
+
+	sub_verts = (struct model_vertex_uncompressed *)malloc((size_t)ref_vcount * sizeof(*sub_verts));
+	acc_t = (real_vector3d *)calloc((size_t)ref_vcount, sizeof(*acc_t));
+	acc_b = (real_vector3d *)calloc((size_t)ref_vcount, sizeof(*acc_b));
+	if (!sub_verts || !acc_t || !acc_b)
+		goto cleanup;
+
+	for (t = 0; t < ref_tcount; t++)
+	{
+		unsigned short i0 = ref_tris[t * 3 + 0];
+		unsigned short i1 = ref_tris[t * 3 + 1];
+		unsigned short i2 = ref_tris[t * 3 + 2];
+		real e1x = ref_pos[i1 * 3 + 0] - ref_pos[i0 * 3 + 0];
+		real e1y = ref_pos[i1 * 3 + 1] - ref_pos[i0 * 3 + 1];
+		real e1z = ref_pos[i1 * 3 + 2] - ref_pos[i0 * 3 + 2];
+		real e2x = ref_pos[i2 * 3 + 0] - ref_pos[i0 * 3 + 0];
+		real e2y = ref_pos[i2 * 3 + 1] - ref_pos[i0 * 3 + 1];
+		real e2z = ref_pos[i2 * 3 + 2] - ref_pos[i0 * 3 + 2];
+		real du1 = ref_uv[i1 * 2 + 0] - ref_uv[i0 * 2 + 0];
+		real dv1 = ref_uv[i1 * 2 + 1] - ref_uv[i0 * 2 + 1];
+		real du2 = ref_uv[i2 * 2 + 0] - ref_uv[i0 * 2 + 0];
+		real dv2 = ref_uv[i2 * 2 + 1] - ref_uv[i0 * 2 + 1];
+		real det = du1 * dv2 - du2 * dv1;
+
+		if (fabs((double)det) > 1e-12)
+		{
+			real inv_d = 1.0f / det;
+			real tx = (e1x * dv2 - e2x * dv1) * inv_d;
+			real ty = (e1y * dv2 - e2y * dv1) * inv_d;
+			real tz = (e1z * dv2 - e2z * dv1) * inv_d;
+			real bx = (e2x * du1 - e1x * du2) * inv_d;
+			real by = (e2y * du1 - e1y * du2) * inv_d;
+			real bz = (e2z * du1 - e1z * du2) * inv_d;
+			unsigned short idx[3];
+			int k;
+
+			idx[0] = i0; idx[1] = i1; idx[2] = i2;
+			for (k = 0; k < 3; k++)
+			{
+				acc_t[idx[k]].i += tx; acc_t[idx[k]].j += ty; acc_t[idx[k]].k += tz;
+				acc_b[idx[k]].i += bx; acc_b[idx[k]].j += by; acc_b[idx[k]].k += bz;
+			}
+		}
+	}
+
+	for (i = 0; i < ref_vcount; i++)
+	{
+		struct model_vertex_uncompressed *dst = &sub_verts[i];
+		long sv = (ref_src_vert && ref_src_vert[i] >= 0 && ref_src_vert[i] < orig_vcount) ? ref_src_vert[i] : 0;
+		real_vector3d n, tv, bv, cross_nt;
+		real dot_nt, hand;
+
+		dst->position.x = ref_pos[i * 3 + 0];
+		dst->position.y = ref_pos[i * 3 + 1];
+		dst->position.z = ref_pos[i * 3 + 2];
+		n.i = ref_nrm[i * 3 + 0]; n.j = ref_nrm[i * 3 + 1]; n.k = ref_nrm[i * 3 + 2];
+		vec3_ensure_unit(&n, 0.0f, 0.0f, 1.0f);
+		tv = acc_t[i];
+		dot_nt = vec3_dot(&n, &tv);
+		tv.i -= n.i * dot_nt; tv.j -= n.j * dot_nt; tv.k -= n.k * dot_nt;
+		if (vec3_normalize(&tv) <= 1e-6f)
+		{
+			real_vector3d ref;
+			ref.i = (fabs((double)n.i) < 0.9) ? 1.0f : 0.0f;
+			ref.j = (fabs((double)n.i) < 0.9) ? 0.0f : 1.0f;
+			ref.k = 0.0f;
+			vec3_cross(&n, &ref, &tv);
+			vec3_ensure_unit(&tv, 1.0f, 0.0f, 0.0f);
+		}
+		vec3_cross(&n, &tv, &cross_nt);
+		hand = (vec3_dot(&cross_nt, &acc_b[i]) < 0.0f) ? -1.0f : 1.0f;
+		bv.i = cross_nt.i * hand; bv.j = cross_nt.j * hand; bv.k = cross_nt.k * hand;
+		vec3_ensure_unit(&bv, 0.0f, 1.0f, 0.0f);
+
+		dst->normal = n;
+		dst->tangent = tv;
+		dst->binormal = bv;
+		dst->texcoord.x = ref_uv[i * 2 + 0];
+		dst->texcoord.y = ref_uv[i * 2 + 1];
+		dst->nodes[0] = orig_verts[sv].nodes[0];
+		dst->nodes[1] = orig_verts[sv].nodes[1];
+		dst->node_weights[0] = orig_verts[sv].node_weights[0];
+		dst->node_weights[1] = orig_verts[sv].node_weights[1];
+	}
+
+	if (mtess_replace_part_buffers(part, orig_vtype, sub_verts, ref_vcount, ref_tris, ref_tcount, "scenery_cov"))
+	{
+		if (out_old_tris) *out_old_tris = orig_tcount;
+		if (out_new_tris) *out_new_tris = ref_tcount;
+		ok = TRUE;
+	}
+
+cleanup:
+	safe_free(acc_b);
+	safe_free(acc_t);
+	safe_free(sub_verts);
+	safe_free(ref_src_vert);
+	safe_free(ref_tris);
+	safe_free(ref_uv);
+	safe_free(ref_nrm);
+	safe_free(ref_pos);
+	safe_free(in_nrm);
+	safe_free(in_uv);
+	safe_free(in_pos);
+	safe_free(orig_tris);
+	safe_free(orig_verts);
+	return ok;
+}
+
+/* ---------- registry refinement callbacks */
+
+static boolean mtess_refine_pn_part(
+	struct mtess_model_ctx *ctx,
+	struct mtess_model_geometry_part *part,
+	int shader_role,
+	long lod_slot,
+	struct mtess_study_stats *stats)
+{
+	long old_tris = 0, new_tris = 0;
+
+	(void)shader_role;
+	(void)stats;
+	if (!process_model_part(part, FALSE, lod_slot, &old_tris, &new_tris))
+		return FALSE;
+	ctx->global->smoothed_parts++;
+	ctx->global->total_old_tris += old_tris;
+	ctx->global->total_new_tris += new_tris;
+	ctx->model_had_smoothed = TRUE;
+	return TRUE;
+}
+
+static boolean mtess_refine_fp_hard_surface(
+	struct mtess_model_ctx *ctx,
+	struct mtess_model_geometry_part *part,
+	int shader_role,
+	long lod_slot,
+	struct mtess_study_stats *stats)
+{
+	long old_tris = 0, new_tris = 0;
+
+	(void)stats;
+	if ((shader_role & MTESS_FPHS_ORGANIC_BIT) != 0)
+	{
+		if (!process_model_part(part, FALSE, lod_slot, &old_tris, &new_tris))
+			return FALSE;
+		ctx->global->smoothed_parts++;
+		ctx->global->total_old_tris += old_tris;
+		ctx->global->total_new_tris += new_tris;
+		ctx->model_had_smoothed = TRUE;
+		return TRUE;
+	}
+	else
+	{
+		long part_bevel_edges = 0;
+		long part_profile_verts = 0;
+		int nprof = shader_role & 0xFF;
+
+		if (!process_hard_surface_bevel_part(part, nprof,
+				&old_tris, &new_tris, &part_bevel_edges, &part_profile_verts))
+		{
+			return FALSE;
+		}
+		ctx->global->beveled_parts++;
+		ctx->global->total_beveled_edges += part_bevel_edges;
+		ctx->global->total_old_tris += old_tris;
+		ctx->global->total_new_tris += new_tris;
+		if (nprof == _mtess_normal_profile_shotgun_fp)
+			ctx->global->shotgun_profile_verts += part_profile_verts;
+		else if (nprof == _mtess_normal_profile_pistol_fp)
+			ctx->global->pistol_profile_verts += part_profile_verts;
+		else if (nprof == _mtess_normal_profile_launcher_body ||
+			nprof == _mtess_normal_profile_launcher_tubes)
+		{
+			ctx->global->launcher_profile_verts += part_profile_verts;
+		}
+		ctx->model_had_smoothed = TRUE;
+		return TRUE;
+	}
+}
+
+static boolean mtess_refine_scenery_rock(
+	struct mtess_model_ctx *ctx,
+	struct mtess_model_geometry_part *part,
+	int shader_role,
+	long lod_slot,
+	struct mtess_study_stats *stats)
+{
+	long old_tris = 0, new_tris = 0;
+
+	(void)shader_role;
+	(void)lod_slot;
+	if (!process_scenery_rock_part(part, ctx->model_variant, &old_tris, &new_tris))
+		return FALSE;
+	stats->parts++;
+	stats->old_tris += old_tris;
+	stats->new_tris += new_tris;
+	stats->last_variant = ctx->model_variant;
+	ctx->model_touched = TRUE;
+	return TRUE;
+}
+
+static boolean mtess_refine_scenery_flora(
+	struct mtess_model_ctx *ctx,
+	struct mtess_model_geometry_part *part,
+	int shader_role,
+	long lod_slot,
+	struct mtess_study_stats *stats)
+{
+	long old_tris = 0, new_tris = 0;
+
+	(void)lod_slot;
+	if (!process_scenery_flora_part(part, ctx->model_variant, shader_role,
+			ctx->uv_su, ctx->uv_sv, &old_tris, &new_tris))
+	{
+		return FALSE;
+	}
+	stats->parts++;
+	stats->old_tris += old_tris;
+	stats->new_tris += new_tris;
+	ctx->model_touched = TRUE;
+	return TRUE;
+}
+
+static boolean mtess_refine_scenery_covenant(
+	struct mtess_model_ctx *ctx,
+	struct mtess_model_geometry_part *part,
+	int shader_role,
+	long lod_slot,
+	struct mtess_study_stats *stats)
+{
+	long old_tris = 0, new_tris = 0;
+
+	(void)lod_slot;
+	if (shader_role == SCENERY_COVENANT_PART_NONE)
+		return FALSE;
+	if (!process_scenery_covenant_part(part, ctx->model_variant, shader_role,
+			ctx->uv_su, ctx->uv_sv, &old_tris, &new_tris))
+	{
+		return FALSE;
+	}
+	stats->parts++;
+	stats->old_tris += old_tris;
+	stats->new_tris += new_tris;
+	ctx->model_touched = TRUE;
+	return TRUE;
+}
+
+static boolean mtess_refine_pelican(
+	struct mtess_model_ctx *ctx,
+	struct mtess_model_geometry_part *part,
+	int shader_role,
+	long lod_slot,
+	struct mtess_study_stats *stats)
+{
+	long old_tris = 0, new_tris = 0;
+
+	(void)lod_slot;
+	if (!process_scenery_pelican_part(part, shader_role, &old_tris, &new_tris))
+		return FALSE;
+	stats->parts++;
+	stats->old_tris += old_tris;
+	stats->new_tris += new_tris;
+	ctx->model_touched = TRUE;
+	return TRUE;
+}
+
+static boolean mtess_refine_jackal(
+	struct mtess_model_ctx *ctx,
+	struct mtess_model_geometry_part *part,
+	int shader_role,
+	long lod_slot,
+	struct mtess_study_stats *stats)
+{
+	long old_tris = 0, new_tris = 0;
+
+	(void)lod_slot;
+	if (!process_scenery_jackal_part(part, shader_role, ctx->uv_su, ctx->uv_sv, &old_tris, &new_tris))
+		return FALSE;
+	stats->parts++;
+	stats->old_tris += old_tris;
+	stats->new_tris += new_tris;
+	ctx->model_touched = TRUE;
+	return TRUE;
+}
+
+static boolean mtess_refine_ghost(
+	struct mtess_model_ctx *ctx,
+	struct mtess_model_geometry_part *part,
+	int shader_role,
+	long lod_slot,
+	struct mtess_study_stats *stats)
+{
+	long old_tris = 0, new_tris = 0;
+
+	if (!process_scenery_ghost_part(part, shader_role, (int)lod_slot,
+			ctx->uv_su, ctx->uv_sv, &old_tris, &new_tris))
+	{
+		return FALSE;
+	}
+	stats->parts++;
+	stats->old_tris += old_tris;
+	stats->new_tris += new_tris;
+	ctx->model_touched = TRUE;
+	return TRUE;
+}
+
+static boolean mtess_refine_pickups(
+	struct mtess_model_ctx *ctx,
+	struct mtess_model_geometry_part *part,
+	int shader_role,
+	long lod_slot,
+	struct mtess_study_stats *stats)
+{
+	long old_tris = 0, new_tris = 0;
+
+	if (!process_scenery_standard_part(part, shader_role, (int)lod_slot,
+			ctx->uv_su, ctx->uv_sv, "scenery_pickups", scenery_pickups_refine_mesh,
+			&old_tris, &new_tris))
+	{
+		return FALSE;
+	}
+	stats->parts++;
+	stats->old_tris += old_tris;
+	stats->new_tris += new_tris;
+	ctx->model_touched = TRUE;
+	return TRUE;
+}
+
+static boolean mtess_refine_banshee(
+	struct mtess_model_ctx *ctx,
+	struct mtess_model_geometry_part *part,
+	int shader_role,
+	long lod_slot,
+	struct mtess_study_stats *stats)
+{
+	long old_tris = 0, new_tris = 0;
+
+	if (!process_scenery_standard_part(part, shader_role, (int)lod_slot,
+			ctx->uv_su, ctx->uv_sv, "scenery_banshee", scenery_banshee_refine_part,
+			&old_tris, &new_tris))
+	{
+		return FALSE;
+	}
+	stats->parts++;
+	stats->old_tris += old_tris;
+	stats->new_tris += new_tris;
+	ctx->model_touched = TRUE;
+	return TRUE;
+}
+
+static boolean mtess_refine_wraith(
+	struct mtess_model_ctx *ctx,
+	struct mtess_model_geometry_part *part,
+	int shader_role,
+	long lod_slot,
+	struct mtess_study_stats *stats)
+{
+	long old_tris = 0, new_tris = 0;
+
+	if (!process_scenery_standard_part(part, shader_role, (int)lod_slot,
+			ctx->uv_su, ctx->uv_sv, "scenery_wraith", scenery_wraith_refine_part,
+			&old_tris, &new_tris))
+	{
+		return FALSE;
+	}
+	stats->parts++;
+	stats->old_tris += old_tris;
+	stats->new_tris += new_tris;
+	ctx->model_touched = TRUE;
+	return TRUE;
+}
+
+static boolean mtess_refine_shade(
+	struct mtess_model_ctx *ctx,
+	struct mtess_model_geometry_part *part,
+	int shader_role,
+	long lod_slot,
+	struct mtess_study_stats *stats)
+{
+	long old_tris = 0, new_tris = 0;
+
+	if (!process_scenery_standard_part(part, shader_role, (int)lod_slot,
+			ctx->uv_su, ctx->uv_sv, "scenery_shade", scenery_shade_refine_part,
+			&old_tris, &new_tris))
+	{
+		return FALSE;
+	}
+	stats->parts++;
+	stats->old_tris += old_tris;
+	stats->new_tris += new_tris;
+	ctx->model_touched = TRUE;
+	return TRUE;
+}
+
+static boolean mtess_refine_frag_grenade(
+	struct mtess_model_ctx *ctx,
+	struct mtess_model_geometry_part *part,
+	int shader_role,
+	long lod_slot,
+	struct mtess_study_stats *stats)
+{
+	long old_tris = 0, new_tris = 0;
+
+	if (shader_role == _mtess_frag_role_upper && lod_slot == 4 && !ctx->frag_lod0_upper_pos)
+	{
+		short tmp_nodes[2];
+		real tmp_weights[2];
+
+		frag_unpack_part_geometry(part,
+			&ctx->frag_lod0_upper_pos, &ctx->frag_lod0_upper_vcount,
+			&ctx->frag_lod0_upper_tris, &ctx->frag_lod0_upper_tcount,
+			tmp_nodes, tmp_weights);
+	}
+	if (shader_role == _mtess_frag_role_none)
+		return FALSE;
+	if (mtess_host_refine_active() && shader_role != _mtess_frag_role_decal)
+		return FALSE;
+	if (!process_frag_grenade_part(part, shader_role, lod_slot,
+			ctx->frag_lod0_upper_pos, ctx->frag_lod0_upper_vcount,
+			ctx->frag_lod0_upper_tris, ctx->frag_lod0_upper_tcount,
+			&old_tris, &new_tris))
+	{
+		return FALSE;
+	}
+	stats->parts++;
+	stats->old_tris += old_tris;
+	stats->new_tris += new_tris;
+	ctx->model_touched = TRUE;
+	return TRUE;
+}
+
+static boolean mtess_refine_vehicle(
+	struct mtess_model_ctx *ctx,
+	struct mtess_model_geometry_part *part,
+	int shader_role,
+	long lod_slot,
+	struct mtess_study_stats *stats)
+{
+	long old_tris = 0, new_tris = 0;
+
+	(void)stats;
+	if (shader_role == MTESS_VEH_ROLE_SCORPION_HULL_REFLECTIVE)
+	{
+		if (!process_scenery_scorpion_part(part, SCENERY_SCORPION_PART_HULL_REFLECTIVE,
+				(int)lod_slot, ctx->uv_su, ctx->uv_sv, &old_tris, &new_tris))
+		{
+			return FALSE;
+		}
+		ctx->global->scorpion_parts++;
+		ctx->global->scorpion_old_tris += old_tris;
+		ctx->global->scorpion_new_tris += new_tris;
+		return TRUE;
+	}
+	if (!process_model_part(part, shader_role == MTESS_VEH_ROLE_WARTHOG_HULL, lod_slot, &old_tris, &new_tris))
+		return FALSE;
+	ctx->global->smoothed_parts++;
+	ctx->global->total_old_tris += old_tris;
+	ctx->global->total_new_tris += new_tris;
+	ctx->model_had_smoothed = TRUE;
+	return TRUE;
+}
+
+/* Unified data-driven bone-attachment subsystem (synthetic 'sgla' glass tags,
+Pilot R4 curved smoked visor + elastomer seal, append/unload lifecycle). */
+#include "model_attachments.inc"
+
+/* ---------- Master Chief R15 multi-tier procedural geometry & bone attachments */
+
+static struct scenario const *mtess_get_loaded_scenario(void)
+{
+	struct scenario const *scnr = global_scenario_try_and_get();
+	long i;
+
+	if (scnr)
+		return scnr;
+	if (!global_tag_instances || global_tag_count <= 0)
+		return NULL;
+	for (i = 0; i < global_tag_count; i++)
+	{
+		if (global_tag_instances[i].group_tag == SCENARIO_TAG &&
+			global_tag_instances[i].base_address)
+		{
+			return (struct scenario const *)global_tag_instances[i].base_address;
+		}
+	}
+	return NULL;
+}
+
+static struct mtess_model_geometry_part *mtess_find_geom_part_by_shader(
+	struct mtess_model_geometry *geom,
+	short shader_index)
+{
+	long i;
+
+	if (!geom || !geom->parts.address || geom->parts.count <= 0)
+		return NULL;
+	for (i = 0; i < geom->parts.count && i < MAXIMUM_PARTS_PER_MODEL_GEOMETRY; i++)
+	{
+		struct mtess_model_geometry_part *part =
+			TAG_BLOCK_GET_ELEMENT(&geom->parts, i, struct mtess_model_geometry_part);
+
+		if (part && part->shader_index == shader_index &&
+			!TEST_FLAG(part->flags, _mtess_part_stripped_bit))
+		{
+			return part;
+		}
+	}
+	return NULL;
+}
+
+/* Compute retail.json UV SHA-256 over unflipped strip/list triangles in
+part_geometry order (after degenerate strip removal). */
+static boolean mtess_compute_part_raw_uv_sha256(
+	struct mtess_model_geometry_part const *part,
+	struct model_vertex_uncompressed const *verts,
+	long vcount,
+	float uv_su,
+	float uv_sv,
+	unsigned char out_digest[32])
+{
+	byte *locked_ib = NULL;
+	unsigned short const *indices;
+	long index_count, step_i, i;
+	struct mcc_sha256 sha;
+
+	if (!part || !verts || vcount < 3 || !part->triangle_buffer.hardware_format)
+		return FALSE;
+	if (part->triangle_buffer.type == _triangle_buffer_type_precompiled_strip)
+	{
+		index_count = part->triangle_buffer.count + 2;
+		step_i = 1;
+	}
+	else if (part->triangle_buffer.type == _triangle_buffer_type_triangles)
+	{
+		index_count = part->triangle_buffer.count * 3;
+		step_i = 3;
+	}
+	else
+	{
+		return FALSE;
+	}
+	if (index_count < 3 || index_count > 262144)
+		return FALSE;
+
+	IDirect3DIndexBuffer8_Lock((IDirect3DIndexBuffer8 *)part->triangle_buffer.hardware_format,
+		0, 0, &locked_ib, D3DLOCK_READONLY);
+	if (!locked_ib)
+		return FALSE;
+
+	indices = (unsigned short const *)locked_ib;
+	mcc_sha256_begin(&sha);
+	for (i = 0; i + 2 < index_count; i += step_i)
+	{
+		unsigned short a = indices[i];
+		unsigned short b = indices[i + 1];
+		unsigned short c = indices[i + 2];
+		float uv6[6];
+
+		if (a == b || b == c || a == c ||
+			a >= (unsigned short)vcount ||
+			b >= (unsigned short)vcount ||
+			c >= (unsigned short)vcount)
+		{
+			continue;
+		}
+		uv6[0] = (float)verts[a].texcoord.x * uv_su * 512.0f;
+		uv6[1] = (float)verts[a].texcoord.y * uv_sv * 512.0f;
+		uv6[2] = (float)verts[b].texcoord.x * uv_su * 512.0f;
+		uv6[3] = (float)verts[b].texcoord.y * uv_sv * 512.0f;
+		uv6[4] = (float)verts[c].texcoord.x * uv_su * 512.0f;
+		uv6[5] = (float)verts[c].texcoord.y * uv_sv * 512.0f;
+		mcc_sha256_add(&sha, uv6, (int)sizeof(uv6));
+	}
+	mcc_sha256_end(&sha, out_digest);
+
+	IDirect3DIndexBuffer8_Unlock((IDirect3DIndexBuffer8 *)part->triangle_buffer.hardware_format);
+	return TRUE;
+}
+
+static boolean mtess_snapshot_chief_part(
+	struct mtess_model_geometry_part const *part,
+	float uv_su,
+	float uv_sv,
+	boolean compute_sha,
+	struct actor_chief_part_snapshot *out_snap,
+	struct model_vertex_uncompressed **out_verts,
+	unsigned short **out_tris,
+	short *out_vtype)
+{
+	struct model_vertex_uncompressed *verts = NULL;
+	unsigned short *tris = NULL;
+	long vcount = 0, tcount = 0;
+	short vtype = 0;
+
+	memset(out_snap, 0, sizeof(*out_snap));
+	if (!part || !mtess_unpack_part_uncompressed(part, &verts, &vcount, &tris, &tcount, &vtype))
+		return FALSE;
+	if (compute_sha)
+	{
+		if (!mtess_compute_part_raw_uv_sha256(part, verts, vcount, uv_su, uv_sv, out_snap->uv_sha256))
+		{
+			safe_free(verts);
+			safe_free(tris);
+			return FALSE;
+		}
+		out_snap->has_uv_sha256 = 1;
+	}
+	out_snap->verts = verts;
+	out_snap->vcount = vcount;
+	out_snap->tris = tris;
+	out_snap->tcount = tcount;
+	*out_verts = verts;
+	*out_tris = tris;
+	if (out_vtype)
+		*out_vtype = vtype;
+	return TRUE;
+}
+
+static void mtess_apply_chief_r15(struct model *model, char const *model_name)
+{
+	char folded[256];
+	struct scenario const *scnr;
+	struct actor_chief_input input;
+	struct actor_chief_tier_result tiers[ACTOR_CHIEF_TIER_COUNT];
+	struct model_vertex_uncompressed *g0_a_v = NULL, *g0_v_v = NULL, *g2_a_v = NULL, *g2_v_v = NULL;
+	unsigned short *g0_a_t = NULL, *g0_v_t = NULL, *g2_a_t = NULL, *g2_v_t = NULL;
+	struct mtess_model_geometry *geoms[4];
+	struct mtess_model_geometry_part *armor_parts[4];
+	struct mtess_model_geometry_part *visor_parts[4];
+	short armor_vtypes[4], visor_vtypes[4];
+	float uv_su, uv_sv;
+	int far_lod_on;
+	long i, gi;
+
+	if (!model || !model_name || !actor_chief_geo_enabled())
+		return;
+
+	if (mtess_host_refine_active())
+		return;
+
+	/* Campaign/singleplayer only: preserve retail multiplayer & UI cyborg untouched */
+	scnr = mtess_get_loaded_scenario();
+	if (!scnr || scnr->type != _scenario_type_solo)
+		return;
+
+	fold_tag_name(model_name, folded, sizeof(folded));
+	if (!actor_chief_is_model(folded))
+		return;
+
+	if (!model->nodes.address || model->nodes.count != ACTOR_CHIEF_NODE_COUNT ||
+		!model->geometries.address || model->geometries.count < 4 ||
+		!model->shaders.address || model->shaders.count < 4)
+	{
+		return;
+	}
+
+	memset(&input, 0, sizeof(input));
+	memset(tiers, 0, sizeof(tiers));
+	uv_su = (model->base_map_scale.i > 1e-6f || model->base_map_scale.i < -1e-6f)
+		? (float)model->base_map_scale.i : 1.0f;
+	uv_sv = (model->base_map_scale.j > 1e-6f || model->base_map_scale.j < -1e-6f)
+		? (float)model->base_map_scale.j : 1.0f;
+	input.node_count = model->nodes.count;
+	input.uv_scale_u = uv_su;
+	input.uv_scale_v = uv_sv;
+
+	for (i = 0; i < ACTOR_CHIEF_NODE_COUNT; i++)
+	{
+		struct model_node const *node = TAG_BLOCK_GET_ELEMENT(&model->nodes, i, struct model_node);
+		real const (*m)[3];
+
+		if (!node)
+			return;
+		input.node_names[i] = node->name;
+		m = node->runtime_default_inverse_matrix.n;
+		input.node_pivots[i][0] = -(float)(m[3][0] * m[0][0] + m[3][1] * m[0][1] + m[3][2] * m[0][2]);
+		input.node_pivots[i][1] = -(float)(m[3][0] * m[1][0] + m[3][1] * m[1][1] + m[3][2] * m[1][2]);
+		input.node_pivots[i][2] = -(float)(m[3][0] * m[2][0] + m[3][1] * m[2][1] + m[3][2] * m[2][2]);
+	}
+
+	for (gi = 0; gi < 4; gi++)
+	{
+		geoms[gi] = TAG_BLOCK_GET_ELEMENT(&model->geometries, gi, struct mtess_model_geometry);
+		armor_parts[gi] = mtess_find_geom_part_by_shader(geoms[gi], 2);
+		visor_parts[gi] = mtess_find_geom_part_by_shader(geoms[gi], 3);
+		if (!geoms[gi] || !armor_parts[gi] || !visor_parts[gi])
+			return;
+		if (part_already_backed_up(armor_parts[gi]) || part_already_backed_up(visor_parts[gi]))
+			return;
+		armor_vtypes[gi] = armor_parts[gi]->vertex_buffer.type;
+		visor_vtypes[gi] = visor_parts[gi]->vertex_buffer.type;
+	}
+
+	/* Snapshot retail geo[0] and geo[2] parts BEFORE overwriting any geometry */
+	if (!mtess_snapshot_chief_part(armor_parts[0], uv_su, uv_sv, TRUE,
+			&input.geo0_armor, &g0_a_v, &g0_a_t, NULL) ||
+		!mtess_snapshot_chief_part(visor_parts[0], uv_su, uv_sv, FALSE,
+			&input.geo0_visor, &g0_v_v, &g0_v_t, NULL) ||
+		!mtess_snapshot_chief_part(armor_parts[2], uv_su, uv_sv, TRUE,
+			&input.geo2_armor, &g2_a_v, &g2_a_t, NULL) ||
+		!mtess_snapshot_chief_part(visor_parts[2], uv_su, uv_sv, FALSE,
+			&input.geo2_visor, &g2_v_v, &g2_v_t, NULL))
+	{
+		goto cleanup;
+	}
+
+	far_lod_on = actor_chief_far_lod_enabled();
+	if (!actor_chief_build_all(&input, far_lod_on, tiers))
+	{
+		platform_log("actor_chief_r15: skipped %s (fingerprint or skeleton mismatch; tcount=%ld sha=%02x%02x%02x%02x; keeping stock)",
+			model_name, input.geo0_armor.tcount,
+			(unsigned)input.geo0_armor.uv_sha256[0], (unsigned)input.geo0_armor.uv_sha256[1],
+			(unsigned)input.geo0_armor.uv_sha256[2], (unsigned)input.geo0_armor.uv_sha256[3]);
+		goto cleanup;
+	}
+
+	/* Phase 1: replace shell (part 2) & visor (part 3) in-place on original geom->parts
+	   (so g_backups holds original part pointers before Phase 2 reallocates geom->parts). */
+	for (gi = 0; gi < 4; gi++)
+	{
+		int src_tier = (gi == 3 && !far_lod_on) ? ACTOR_CHIEF_TIER_CROWD : (int)gi;
+		struct actor_chief_tier_result const *tr = &tiers[src_tier];
+
+		if (!tr->valid)
+			continue;
+		mtess_replace_part_buffers(armor_parts[gi], armor_vtypes[gi],
+			tr->shell_verts, tr->shell_vcount, tr->shell_tris, tr->shell_tcount, "chief_r15_shell");
+		mtess_replace_part_buffers(visor_parts[gi], visor_vtypes[gi],
+			tr->visor_verts, tr->visor_vcount, tr->visor_tris, tr->visor_tcount, "chief_r15_visor");
+	}
+
+	/* Phase 2: append separate attachment parts (all shader_index = 2) to geo[0..3] */
+	for (gi = 0; gi < 4; gi++)
+	{
+		int src_tier = (gi == 3 && !far_lod_on) ? ACTOR_CHIEF_TIER_CROWD : (int)gi;
+		struct actor_chief_tier_result const *tr = &tiers[src_tier];
+		struct mtess_attach_mesh_out meshes[ACTOR_CHIEF_ATTACH_MAX];
+		char const *labels[ACTOR_CHIEF_ATTACH_MAX];
+		short dnodes[ACTOR_CHIEF_ATTACH_MAX];
+		long ai;
+
+		if (!tr->valid || tr->attachment_count <= 0)
+			continue;
+		for (ai = 0; ai < tr->attachment_count; ai++)
+		{
+			struct actor_chief_attach_mesh const *am = &tr->attachments[ai];
+
+			meshes[ai].pos = am->pos;
+			meshes[ai].nrm = am->nrm;
+			meshes[ai].uv = am->uv;
+			meshes[ai].tris = am->tris;
+			meshes[ai].nodes2 = am->nodes2;
+			meshes[ai].weights2 = am->weights2;
+			meshes[ai].vcount = am->vcount;
+			meshes[ai].tcount = am->tcount;
+			labels[ai] = am->label;
+			dnodes[ai] = am->default_node;
+		}
+		mtess_append_geometry_attachment_parts(model, geoms[gi], 2,
+			meshes, labels, dnodes, tr->attachment_count, NULL, NULL);
+	}
+
+	{
+		struct actor_chief_tier_result const *t3 = far_lod_on
+			? &tiers[ACTOR_CHIEF_TIER_FAR] : &tiers[ACTOR_CHIEF_TIER_CROWD];
+
+		platform_log("actor_chief_r15: upgraded %s geo[0..3] (Near=%ld, Mid=%ld, Crowd=%ld, geo3[%s]=%ld tris; min_area=%.3f/%.3f/%.3f)",
+			model_name,
+			tiers[0].total_tris, tiers[1].total_tris, tiers[2].total_tris,
+			far_lod_on ? "Far" : "Crowd", t3->total_tris,
+			tiers[0].min_area_ratio, tiers[1].min_area_ratio, tiers[2].min_area_ratio);
+	}
+
+cleanup:
+	for (i = 0; i < ACTOR_CHIEF_TIER_COUNT; i++)
+		actor_chief_tier_free(&tiers[i]);
+	safe_free(g0_a_v); safe_free(g0_a_t);
+	safe_free(g0_v_v); safe_free(g0_v_t);
+	safe_free(g2_a_v); safe_free(g2_a_t);
+	safe_free(g2_v_v); safe_free(g2_v_t);
+}
+
 /* ---------- public code */
 
 void model_tessellate_tags_loaded(void)
 {
+	struct mtess_global_stats global_stats;
+	struct mtess_study_stats study_stats[MTESS_STUDY_COUNT];
+	boolean host_refine = mtess_host_refine_active();
+	boolean tess_on = model_tessellation_enabled();
+	boolean attach_on = host_refine ? FALSE : model_attachments_enabled();
 	long tag_idx;
-	long smoothed_parts = 0;
-	long smoothed_models = 0;
-	long total_old_tris = 0;
-	long total_new_tris = 0;
+	size_t si;
 
-	if (!model_tessellation_enabled())
+	if (host_refine)
+	{
+		/* Opaque geometry refinement runs on the 64-bit host; only collapse the
+		 * redundant transparent frag grenade decal when RT/PT + Frag R2 are active. */
+		if (!tess_on || !frag_grenade_r2_enabled() || !config_boolean("display.ray_traced_lighting"))
+			return;
+	}
+	else if (!tess_on && !attach_on)
+	{
 		return;
+	}
 	if (!global_d3d_device || !global_tag_instances || global_tag_count <= 0)
 		return;
 
+	memset(&global_stats, 0, sizeof(global_stats));
+	memset(study_stats, 0, sizeof(study_stats));
+	for (si = 0; si < MTESS_STUDY_COUNT; si++)
+	{
+		if (strcmp(g_mtess_studies[si].name, "scenery_rock") == 0)
+			study_stats[si].last_variant = SCENERY_ROCK_PROFILE_FOREST;
+	}
+
+	if (tess_on)
 	for (tag_idx = 0; tag_idx < global_tag_count; tag_idx++)
 	{
 		struct cache_file_tag_instance const *inst = &global_tag_instances[tag_idx];
+		struct mtess_study_desc const *study = NULL;
+		struct mtess_model_ctx ctx;
 		struct model *model;
-		boolean shader_skip[MAXIMUM_SHADERS_PER_MODEL];
-		boolean model_had_smoothed = FALSE;
-		int target_kind;
+		size_t study_idx = MTESS_STUDY_COUNT;
 		long s_idx, r_idx;
 
 		if (g_backup_count >= MTESS_MAX_BACKUPS)
 			break;
-		if (inst->group_tag != MODELS_GROUP_TAG || !inst->base_address)
+		if (inst->group_tag != MODELS_GROUP_TAG || !inst->base_address || !inst->name || !inst->name[0])
 			continue;
 
-		target_kind = classify_target_model(inst->name);
-		if (target_kind == _mtess_target_none)
+		memset(&ctx, 0, sizeof(ctx));
+		ctx.raw_name = inst->name;
+		ctx.global = &global_stats;
+		fold_tag_name(inst->name, ctx.folded_name, sizeof(ctx.folded_name));
+
+		for (si = 0; si < MTESS_STUDY_COUNT; si++)
+		{
+			struct mtess_study_desc const *cand = &g_mtess_studies[si];
+
+			if (host_refine && strcmp(cand->name, "scenery_frag") != 0)
+				continue;
+			if (cand->is_enabled && !cand->is_enabled())
+				continue;
+			if (cand->prefix && strncmp(ctx.folded_name, cand->prefix, strlen(cand->prefix)) != 0)
+				continue;
+			if (cand->match_model && !cand->match_model(ctx.raw_name, ctx.folded_name, &ctx.model_variant))
+				continue;
+			study = cand;
+			study_idx = si;
+			break;
+		}
+		if (!study)
 			continue;
 
 		model = (struct model *)inst->base_address;
@@ -1950,17 +6859,25 @@ void model_tessellate_tags_loaded(void)
 		{
 			continue;
 		}
+		ctx.model = model;
+		ctx.uv_su = (model->base_map_scale.i > 1e-6f || model->base_map_scale.i < -1e-6f)
+			? (float)model->base_map_scale.i : 1.0f;
+		ctx.uv_sv = (model->base_map_scale.j > 1e-6f || model->base_map_scale.j < -1e-6f)
+			? (float)model->base_map_scale.j : 1.0f;
 
 		for (s_idx = 0; s_idx < model->shaders.count; s_idx++)
 		{
 			struct mtess_model_shader_reference const *sref =
 				TAG_BLOCK_GET_ELEMENT(&model->shaders, s_idx, struct mtess_model_shader_reference);
 			char const *sname = NULL;
+			boolean is_transparent = FALSE;
+			boolean is_decal = FALSE;
 
-			shader_skip[s_idx] = FALSE;
+			ctx.shader_skip[s_idx] = FALSE;
+			ctx.shader_role[s_idx] = 0;
 			if (!sref)
 			{
-				shader_skip[s_idx] = TRUE;
+				ctx.shader_skip[s_idx] = TRUE;
 				continue;
 			}
 			if (sref->shader.index != NONE && tag_index_is_group(sref->shader.index, SHADER_DEFINITION_TAG))
@@ -1968,19 +6885,36 @@ void model_tessellate_tags_loaded(void)
 				struct shader *shader = shader_definition_get(sref->shader.index);
 
 				sname = tag_get_name(sref->shader.index);
-				if (shader && (shader_type_is_transparent(shader->base.type) || shader_is_decal(shader)))
-					shader_skip[s_idx] = TRUE;
+				if (shader)
+				{
+					is_transparent = shader_type_is_transparent(shader->base.type);
+					is_decal = shader_is_decal(shader);
+					if ((is_transparent && !(study->flags & MTESS_STUDY_FLAG_ALLOW_TRANSPARENT)) ||
+						(is_decal && !(study->flags & MTESS_STUDY_FLAG_ALLOW_DECAL)))
+					{
+						ctx.shader_skip[s_idx] = TRUE;
+					}
+				}
 			}
 			else if (sref->shader.name)
 			{
 				sname = sref->shader.name;
 			}
 
-			if (!shader_skip[s_idx] && sname && shader_name_should_skip(sname))
-				shader_skip[s_idx] = TRUE;
+			if (!ctx.shader_skip[s_idx] && sname &&
+				(study->flags & MTESS_STUDY_FLAG_SKIP_BY_NAME) &&
+				shader_name_should_skip(sname))
+			{
+				ctx.shader_skip[s_idx] = TRUE;
+			}
+
+			if (!ctx.shader_skip[s_idx] && study->classify_shader)
+			{
+				ctx.shader_role[s_idx] = study->classify_shader(
+					&ctx, sname, is_transparent, is_decal, &ctx.shader_skip[s_idx]);
+			}
 		}
 
-		/* Inspect high-detail geometries (super-high [4] and high [3]) */
 		for (r_idx = 0; r_idx < model->regions.count; r_idx++)
 		{
 			struct model_region const *region = TAG_BLOCK_GET_ELEMENT(&model->regions, r_idx, struct model_region);
@@ -1996,7 +6930,7 @@ void model_tessellate_tags_loaded(void)
 
 				if (!perm)
 					continue;
-				for (lod_slot = 4; lod_slot >= 3; lod_slot--)
+				for (lod_slot = (long)study->max_lod; lod_slot >= (host_refine ? 0L : (long)study->min_lod); lod_slot--)
 				{
 					short geom_idx = perm->geometry_indices[lod_slot];
 					struct mtess_model_geometry *geom;
@@ -2014,13 +6948,12 @@ void model_tessellate_tags_loaded(void)
 					{
 						struct mtess_model_geometry_part *part =
 							TAG_BLOCK_GET_ELEMENT(&geom->parts, part_idx, struct mtess_model_geometry_part);
-						long old_tris = 0, new_tris = 0;
 
 						if (g_backup_count >= MTESS_MAX_BACKUPS)
 							break;
 						if (!part || !VALID_INDEX(part->shader_index, model->shaders.count))
 							continue;
-						if (shader_skip[part->shader_index])
+						if (ctx.shader_skip[part->shader_index])
 							continue;
 						if (part_already_backed_up(part))
 							continue;
@@ -2044,32 +6977,113 @@ void model_tessellate_tags_loaded(void)
 							continue;
 						}
 
-						if (process_model_part(part, &old_tris, &new_tris))
-						{
-							smoothed_parts++;
-							total_old_tris += old_tris;
-							total_new_tris += new_tris;
-							model_had_smoothed = TRUE;
-						}
+						study->refine_part(&ctx, part, ctx.shader_role[part->shader_index],
+							lod_slot, &study_stats[study_idx]);
 					}
+
+					if (study->flags & MTESS_STUDY_FLAG_HIGHEST_LOD_ONLY)
+						break;
 				}
 			}
 		}
 
-		if (model_had_smoothed)
-			smoothed_models++;
+		safe_free(ctx.frag_lod0_upper_tris);
+		safe_free(ctx.frag_lod0_upper_pos);
+
+		if (ctx.model_had_smoothed)
+			global_stats.smoothed_models++;
+		if (ctx.model_touched)
+			study_stats[study_idx].models++;
 	}
 
-	if (smoothed_parts > 0)
+	if (global_stats.smoothed_parts > 0 || global_stats.beveled_parts > 0)
 	{
-		platform_log("model_tessellate: smoothed %ld parts across %ld models (%ld -> %ld tris)",
-			smoothed_parts, smoothed_models, total_old_tris, total_new_tris);
+		platform_log("model_tessellate: smoothed %ld parts, beveled %ld FP hard-surface parts (%ld convex edges) across %ld models (%ld -> %ld tris)",
+			global_stats.smoothed_parts, global_stats.beveled_parts, global_stats.total_beveled_edges,
+			global_stats.smoothed_models, global_stats.total_old_tris, global_stats.total_new_tris);
+	}
+	if (global_stats.shotgun_profile_verts > 0 || global_stats.pistol_profile_verts > 0 || global_stats.launcher_profile_verts > 0)
+	{
+		platform_log("model_tessellate: FP rest-space profiles refined %ld shotgun, %ld pistol, %ld launcher R5 verts",
+			global_stats.shotgun_profile_verts, global_stats.pistol_profile_verts, global_stats.launcher_profile_verts);
+	}
+	for (si = 0; si < MTESS_STUDY_COUNT; si++)
+	{
+		struct mtess_study_desc const *study = &g_mtess_studies[si];
+		struct mtess_study_stats const *st = &study_stats[si];
+
+		if (st->parts <= 0)
+			continue;
+		if (strcmp(study->name, "scenery_rock") == 0)
+		{
+			platform_log("scenery_rock: refined %ld boulder parts across %ld models [%s] (%ld -> %ld tris)",
+				st->parts, st->models, scenery_rock_profile_name(st->last_variant), st->old_tris, st->new_tris);
+		}
+		else if (strcmp(study->name, "scenery_flora") == 0)
+		{
+			platform_log("scenery_flora: refined %ld flora parts across %ld models (%ld -> %ld tris)",
+				st->parts, st->models, st->old_tris, st->new_tris);
+		}
+		else if (strcmp(study->name, "scenery_frag") == 0)
+		{
+			platform_log("scenery_frag: %s %ld frag grenade R2 %s (%ld -> %ld tris)",
+				host_refine ? "collapsed" : "rebuilt",
+				st->parts,
+				host_refine ? "decal parts" : "parts",
+				st->old_tris, st->new_tris);
+		}
+		else if (!(study->flags & MTESS_STUDY_FLAG_CUSTOM_LOG))
+		{
+			platform_log("%s: refined %ld %s parts (%ld -> %ld tris)",
+				study->name, st->parts, study->log_label ? study->log_label : study->name,
+				st->old_tris, st->new_tris);
+		}
+	}
+	if (global_stats.scorpion_parts > 0)
+	{
+		platform_log("scenery_scorpion: refined %ld Scorpion R4 hull parts (%ld -> %ld tris)",
+			global_stats.scorpion_parts, global_stats.scorpion_old_tris, global_stats.scorpion_new_tris);
+	}
+
+	/* Campaign Master Chief R15 multi-tier procedural geometry & bone attachments.
+	Runs after generic tessellation and shares LIFO backup/unload lifecycle. */
+	if (!host_refine && tess_on && actor_chief_geo_enabled())
+	{
+		long initial_tag_count = global_tag_count;
+
+		for (tag_idx = 0; tag_idx < initial_tag_count; tag_idx++)
+		{
+			struct cache_file_tag_instance const *inst = &global_tag_instances[tag_idx];
+
+			if (inst->group_tag != MODELS_GROUP_TAG || !inst->base_address || !inst->name || !inst->name[0])
+				continue;
+			mtess_apply_chief_r15((struct model *)inst->base_address, inst->name);
+		}
+	}
+
+	/* Run unified data-driven bone attachments after tessellation so any
+	reallocated geom->parts blocks copy already-refined parts cleanly and
+	unwind in strict LIFO order before g_backups on map unload. */
+	if (attach_on)
+	{
+		long initial_tag_count = global_tag_count;
+
+		for (tag_idx = 0; tag_idx < initial_tag_count; tag_idx++)
+		{
+			struct cache_file_tag_instance const *inst = &global_tag_instances[tag_idx];
+
+			if (inst->group_tag != MODELS_GROUP_TAG || !inst->base_address || !inst->name || !inst->name[0])
+				continue;
+			mtess_append_bone_attachments((struct model *)inst->base_address, inst->name);
+		}
 	}
 }
 
 void model_tessellate_tags_unloaded(void)
 {
 	long i;
+
+	mtess_unload_bone_attachments();
 
 	for (i = g_backup_count - 1; i >= 0; i--)
 	{

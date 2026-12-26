@@ -29,6 +29,10 @@ static struct
 {
 	boolean opened_once;
 	boolean hosting;
+	/* opened from host_server_setup's MAP row (or Lobby's MAP choice): selecting
+	a map returns straight back instead of advancing through the legacy wizard */
+	boolean picker;
+	boolean picker_from_lobby;
 	short kind;
 	short step;
 	short map_count;
@@ -53,6 +57,14 @@ static struct
 } host_map;
 
 static struct menu_scroll host_map_scroll;
+
+static boolean host_lobby_open_map_picker(struct widget_instance *widget, struct event_record *event, boolean *deleted)
+{
+	host_map.picker = TRUE;
+	host_map.picker_from_lobby = TRUE;
+	ui_play_audio_feedback_sound(SOUND_FORWARD);
+	return menu_tags_open(widget, event, "main_menu/multiplayer_type_select/connected/connected_map_select_wrapper", deleted);
+}
 static short host_map_scroll_told = NONE;
 static float host_map_scroll_pointer_was = -1.0f;
 
@@ -1157,6 +1169,8 @@ int pc_menu_host_map_action(struct widget_instance *widget, struct event_record 
 			ui_play_audio_feedback_sound(SOUND_BACK);
 			return TRUE;
 		}
+		host_map.picker = FALSE;
+		host_map.picker_from_lobby = FALSE;
 		menu_tags_back(widget, event, &widget_deleted);
 		*deleted = widget_deleted;
 		return TRUE;
@@ -1186,7 +1200,19 @@ int pc_menu_host_map_action(struct widget_instance *widget, struct event_record 
 				if (!level_name || !ui_widget_port_cooperative_level_choose(level_name, index))
 					return campaign_fail();
 			}
-			menu_tags_open(widget, event, HOST_MAP_SERVER_SETUP_SCREEN, &widget_deleted);
+			if (host_map.picker)
+			{
+				boolean from_lobby = host_map.picker_from_lobby;
+
+				host_map.picker = FALSE;
+				host_map.picker_from_lobby = FALSE;
+				if (!from_lobby)
+					host_setup_picker_returned_map();
+				ui_play_audio_feedback_sound(SOUND_FORWARD);
+				menu_tags_back(widget, event, &widget_deleted);
+			}
+			else
+				menu_tags_open(widget, event, HOST_MAP_SERVER_SETUP_SCREEN, &widget_deleted);
 			*deleted = widget_deleted;
 			return TRUE;
 		}
@@ -1197,19 +1223,68 @@ int pc_menu_host_map_action(struct widget_instance *widget, struct event_record 
 
 			if (item_kind == MAP_KIND_MULTIPLAYER)
 			{
+				boolean was_coop = hosting_cooperative();
+
 				if (!ui_widget_port_multiplayer_map_choose(item_entry))
 					return campaign_fail();
-				menu_tags_open(widget, event, HOST_MAP_GAMETYPE_SCREEN, &widget_deleted);
+				if (host_map.picker)
+				{
+					if (was_coop)
+					{
+						long gametypes[MAXIMUM_GAMETYPES];
+						short last_gt = 0;
+						short gt_count = ui_widget_port_gametypes(gametypes, MAXIMUM_GAMETYPES, &last_gt);
+
+						if (gt_count > 0)
+							ui_widget_port_gametype_choose(gametypes[PIN(last_gt, 0, gt_count - 1)]);
+					}
+					{
+						boolean from_lobby = host_map.picker_from_lobby;
+
+						host_map.picker = FALSE;
+						host_map.picker_from_lobby = FALSE;
+						if (!from_lobby)
+							host_setup_picker_returned_map();
+						ui_play_audio_feedback_sound(SOUND_FORWARD);
+						menu_tags_back(widget, event, &widget_deleted);
+					}
+				}
+				else
+					menu_tags_open(widget, event, HOST_MAP_GAMETYPE_SCREEN, &widget_deleted);
 				*deleted = widget_deleted;
 				return TRUE;
 			}
 			if (item_kind == MAP_KIND_CUSTOM_MULTIPLAYER)
 			{
 				short full_index = (short)(xbox_multiplayer_map_count(host_map.map_count) + item_entry);
+				boolean was_coop = hosting_cooperative();
 
 				if (!ui_widget_port_multiplayer_map_choose(full_index))
 					return campaign_fail();
-				menu_tags_open(widget, event, HOST_MAP_GAMETYPE_SCREEN, &widget_deleted);
+				if (host_map.picker)
+				{
+					if (was_coop)
+					{
+						long gametypes[MAXIMUM_GAMETYPES];
+						short last_gt = 0;
+						short gt_count = ui_widget_port_gametypes(gametypes, MAXIMUM_GAMETYPES, &last_gt);
+
+						if (gt_count > 0)
+							ui_widget_port_gametype_choose(gametypes[PIN(last_gt, 0, gt_count - 1)]);
+					}
+					{
+						boolean from_lobby = host_map.picker_from_lobby;
+
+						host_map.picker = FALSE;
+						host_map.picker_from_lobby = FALSE;
+						if (!from_lobby)
+							host_setup_picker_returned_map();
+						ui_play_audio_feedback_sound(SOUND_FORWARD);
+						menu_tags_back(widget, event, &widget_deleted);
+					}
+				}
+				else
+					menu_tags_open(widget, event, HOST_MAP_GAMETYPE_SCREEN, &widget_deleted);
 				*deleted = widget_deleted;
 				return TRUE;
 			}
@@ -1240,9 +1315,34 @@ int pc_menu_host_map_action(struct widget_instance *widget, struct event_record 
 					return campaign_fail();
 				if (!mcc_maps_campaign(mcc_index))
 				{
+					boolean was_coop = hosting_cooperative();
+
 					if (!ui_widget_port_mcc_multiplayer_map_choose(level_name))
 						return campaign_fail();
-					menu_tags_open(widget, event, HOST_MAP_GAMETYPE_SCREEN, &widget_deleted);
+					if (host_map.picker)
+					{
+						if (was_coop)
+						{
+							long gametypes[MAXIMUM_GAMETYPES];
+							short last_gt = 0;
+							short gt_count = ui_widget_port_gametypes(gametypes, MAXIMUM_GAMETYPES, &last_gt);
+
+							if (gt_count > 0)
+								ui_widget_port_gametype_choose(gametypes[PIN(last_gt, 0, gt_count - 1)]);
+						}
+						{
+							boolean from_lobby = host_map.picker_from_lobby;
+
+							host_map.picker = FALSE;
+							host_map.picker_from_lobby = FALSE;
+							if (!from_lobby)
+								host_setup_picker_returned_map();
+							ui_play_audio_feedback_sound(SOUND_FORWARD);
+							menu_tags_back(widget, event, &widget_deleted);
+						}
+					}
+					else
+						menu_tags_open(widget, event, HOST_MAP_GAMETYPE_SCREEN, &widget_deleted);
 					*deleted = widget_deleted;
 					return TRUE;
 				}

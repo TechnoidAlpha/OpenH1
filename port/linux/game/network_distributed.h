@@ -317,6 +317,9 @@ enum
 	to each OpenH1 client: the players' tallies that changed and the events
 	since, at most each 8 ticks */
 	_distributed_message_campaign_score = 160,
+	/* Path-Traced Time of Day (network_time_of_day.c), reliably, host to
+	OpenH1 clients */
+	_distributed_message_time_of_day = 161,
 
 	NUMBER_OF_DISTRIBUTED_MESSAGES
 };

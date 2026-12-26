@@ -1,0 +1,202 @@
+{
+  "schema_version": 1,
+  "seeded_from": "Wave 49-76 verified dual-GPU silicon numbers (rtx4090_w53_4k, w56_bench, omarchy_w76_pt_beta2)",
+  "thresholds": {
+    "max_pct": 3.0,
+    "max_ms": 0.25
+  },
+  "hosts": {
+    "5900x": {
+      "ssh_host": "5900x.fabric",
+      "gpu": "NVIDIA GeForce RTX 4090",
+      "width": 3840,
+      "height": 2160,
+      "aa": "dlss",
+      "binary": "$HOME/goat-rig/builds/pt-beta2/build/linux_x86_64/halo",
+      "require_omm": true,
+      "profiles": {
+        "4k_050": {
+          "render_scale": 0.50,
+          "maps": {
+            "c40": {
+              "scene": "c40_hall",
+              "frame_ms": 7.72,
+              "max_anyhit": 0,
+              "kernels_ms": {
+                "DLSS RR": 2.571,
+                "lt2_pt_ser_bounce.rgen": 2.515,
+                "lt2_pt_wf_di_*": 1.736,
+                "lt2_visbuf_shade": 0.167,
+                "lt2_pt_volume.comp": 0.004
+              }
+            },
+            "b30": {
+              "scene": "b30_beach",
+              "frame_ms": 6.742,
+              "max_anyhit": 30000,
+              "kernels_ms": {
+                "DLSS RR": 2.636,
+                "lt2_pt_ser_bounce.rgen": 0.473,
+                "lt2_pt_wf_di_*": 1.16,
+                "lt2_visbuf_shade": 0.237,
+                "lt2_pt_volume.comp": 0.021,
+                "lt2_reflect_water_*": 0.224
+              }
+            },
+            "bloodgulch": {
+              "scene": "bloodgulch",
+              "frame_ms": 5.844,
+              "max_anyhit": null,
+              "kernels_ms": {
+                "DLSS RR": 2.579,
+                "lt2_pt_ser_bounce.rgen": 0.509,
+                "lt2_pt_wf_di_*": 1.109,
+                "lt2_visbuf_shade": 0.21,
+                "lt2_pt_volume.comp": 0.024
+              }
+            }
+          }
+        },
+        "4k_058": {
+          "render_scale": 0.58,
+          "maps": {
+            "c40": {
+              "scene": "c40_hall",
+              "frame_ms": 9.71,
+              "max_anyhit": 0,
+              "kernels_ms": {}
+            },
+            "b30": {
+              "scene": "b30_beach",
+              "frame_ms": 8.20,
+              "max_anyhit": 30000,
+              "kernels_ms": {}
+            }
+          }
+        }
+      }
+    },
+    "omarchy": {
+      "ssh_host": "omarchy.fabric",
+      "gpu": "AMD Radeon 8060S (Strix Halo)",
+      "width": 1920,
+      "height": 1080,
+      "aa": "auto",
+      "binary": "$HOME/goat-rig/builds/pt-beta2/build/linux_x86_64/halo",
+      "require_omm": false,
+      "profiles": {
+        "1080p_100": {
+          "render_scale": 1.00,
+          "maps": {
+            "b30": {
+              "scene": "b30_beach",
+              "frame_ms": 8.63,
+              "max_anyhit": null,
+              "kernels_ms": {
+                "lt2_pt_wf_di_*": 1.521,
+                "lt2_pt_wf_half_resolve.comp": 0.235,
+                "lt2_visbuf_shade": 0.733,
+                "lt2_reflect_water_*": 0.088
+              }
+            },
+            "c40": {
+              "scene": "c40_hall",
+              "frame_ms": 9.974,
+              "max_anyhit": null,
+              "kernels_ms": {
+                "lt2_pt_wf_di_*": 2.676,
+                "lt2_pt_wf_half_resolve.comp": 0.561,
+                "lt2_visbuf_shade": 0.882
+              }
+            }
+          }
+        },
+        "1080p_067": {
+          "render_scale": 0.67,
+          "maps": {
+            "c40": {
+              "scene": "c40_hall",
+              "frame_ms": 7.001,
+              "max_anyhit": null,
+              "kernels_ms": {
+                "lt2_pt_wf_di_*": 1.29,
+                "lt2_pt_wf_half_resolve.comp": 0.338,
+                "lt2_visbuf_shade": 0.408
+              }
+            },
+            "b30": {
+              "scene": "b30_beach",
+              "frame_ms": 7.157,
+              "max_anyhit": null,
+              "kernels_ms": {
+                "lt2_pt_wf_di_*": 0.936,
+                "lt2_pt_wf_half_resolve.comp": 0.149,
+                "lt2_visbuf_shade": 0.438,
+                "lt2_reflect_water_*": 0.074
+              }
+            },
+            "bloodgulch": {
+              "scene": "bloodgulch",
+              "frame_ms": 6.051,
+              "max_anyhit": null,
+              "kernels_ms": {
+                "lt2_pt_wf_di_*": 0.559,
+                "lt2_pt_wf_half_resolve.comp": 0.143,
+                "lt2_visbuf_shade": 0.427
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "reference_runs": {
+    "5900x_1080p_067_w56": {
+      "source": "w56_bench/summary.json",
+      "gpu": "NVIDIA GeForce RTX 4090",
+      "width": 1920,
+      "height": 1080,
+      "render_scale": 0.67,
+      "aa": "dlss",
+      "maps": {
+        "c40": {
+          "scene": "c40_hall",
+          "frame_ms": 3.896,
+          "gpu_ms": 3.901,
+          "kernels_ms": {
+            "DLSS RR": 1.089,
+            "lt2_pt_ser_bounce.rgen": 0.828,
+            "lt2_pt_wf_di_*": 0.894,
+            "lt2_visbuf_shade": 0.114,
+            "lt2_pt_volume.comp": 0.002
+          }
+        },
+        "b30": {
+          "scene": "b30_beach",
+          "frame_ms": 3.764,
+          "gpu_ms": 3.766,
+          "kernels_ms": {
+            "DLSS RR": 1.086,
+            "lt2_pt_ser_bounce.rgen": 0.29,
+            "lt2_pt_wf_di_*": 0.614,
+            "lt2_visbuf_shade": 0.159,
+            "lt2_pt_volume.comp": 0.01,
+            "lt2_reflect_water_*": 0.095
+          }
+        },
+        "bloodgulch": {
+          "scene": "bloodgulch",
+          "frame_ms": 4.328,
+          "gpu_ms": 4.439,
+          "kernels_ms": {
+            "DLSS RR": 1.54,
+            "lt2_pt_ser_bounce.rgen": 0.431,
+            "lt2_pt_wf_di_*": 0.752,
+            "lt2_visbuf_shade": 0.163,
+            "lt2_pt_volume.comp": 0.017
+          }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>GOAT H1 · Study library</title>
+<link rel="stylesheet" href="review.css?v=__VERSION__">
+<body data-revision="__VERSION__">
+<aside>
+  <header>
+    <svg width="30" height="30" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="3"><ellipse cx="16" cy="16" rx="16" ry="7" transform="rotate(-39 16 16)"/><path d="M6 20a11 11 0 0 1 13-15m7 7A11 11 0 0 1 13 27" stroke-width="2"/></svg>
+    <strong>GOAT H1</strong><span>Studies</span><button id="close" aria-label="Close library">×</button>
+  </header>
+  <label id="search"><svg width="16" height="16" viewBox="0 0 20 20" stroke="currentColor" stroke-width="1.8" fill="none"><circle cx="8" cy="8" r="6"/><path d="m13 13 5 5"/></svg><input type="search" id="query" aria-label="Find a study" placeholder="Find a study"><kbd>/</kbd></label>
+  <label id="filter"><input type="checkbox" id="hideImported">Hide imported <small id="importCount"></small></label>
+  <button hidden id="dismiss">Dismiss all new badges</button>
+  <nav id="library" aria-label="Studies"></nav>
+  <a id="mapAudit" hidden href="../mp-surfaces/index.html" target="_blank" rel="noopener">Multiplayer audit ↗</a>
+</aside>
+<main>
+  <header>
+    <button id="toggle" title="Toggle library (L)" aria-label="Toggle library"><svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="1.5" y="3" width="17" height="14" rx="2"/><path d="M8 3v14"/></svg></button>
+    <h1></h1>
+    <div class="row" id="modes">
+      <button id="before">Reference</button><button id="compare">Wipe</button><button id="after">Study</button>
+    </div>
+    <button id="motion" hidden>▷ Motion</button>
+    <div class="row" id="tools">
+      <button id="mono" aria-pressed="false" title="Grayscale (G)" aria-label="Grayscale">B&amp;W</button>
+      <button id="detail" hidden title="Zoom to the featured detail">Detail</button>
+      <button id="fit" title="Zoom or reset (double-click image)">2×</button>
+      <button id="full" title="Full screen (F)" aria-label="Full screen"><svg width="17" height="17" viewBox="0 0 18 18" stroke="currentColor" stroke-width="1.6" fill="none"><path d="M7 2H2v5m9-5h5v5M2 11v5h5m9-5v5h-5"/></svg></button>
+    </div>
+  </header>
+  <section id="stage">
+    <div id="frame">
+      <div id="base" class="plane"></div><div id="new" class="plane"></div>
+      <span id="left"></span><span id="right">Study</span>
+      <div id="line"><b>‹ ›</b></div>
+      <video controls muted loop playsinline hidden></video>
+    </div>
+    <button hidden id="update">New renders · Reload</button>
+    <output hidden></output>
+  </section>
+  <footer>
+    <div id="meta">
+      <div class="row"><strong id="label"></strong><span id="size"></span><select id="refs" hidden aria-label="Comparison reference"><option>Classic</option><option>Stock PT</option></select></div>
+      <span id="tip">Hold <kbd>Space</kbd> for reference &nbsp; · &nbsp; Scroll to zoom</span>
+      <div class="row">
+        <a id="playtest" hidden target="_blank" rel="noopener" title="Open the original in-game screenshot">F8 playtest ↗</a>
+        <a id="referenceImage" hidden target="_blank" rel="noopener">Full reference ↗</a>
+        <a id="source" target="_blank" rel="noopener" title="Open the study at full resolution">Full study ↗</a>
+        <a id="extraViews" hidden>More views ↗</a>
+      </div>
+    </div>
+    <div class="row" id="rail">
+      <button id="prev" title="Previous (←)" aria-label="Previous view">‹</button>
+      <nav id="shots" aria-label="Views"></nav>
+      <button id="next" title="Next (→)" aria-label="Next view">›</button>
+    </div>
+  </footer>
+</main>
+<script src="catalog.js?v=__VERSION__"></script>
+<script src="review.js?v=__VERSION__"></script>
+</body>
+</html>

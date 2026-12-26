@@ -22,7 +22,10 @@ OUTPUT_H = ROOT / "port/linux/vulkan/xgpu_vulkan_galaxy_shaders.h"
 
 VERTEX = r'''#version 450
 layout(push_constant) uniform U {
-    vec4 uCam0; vec4 uCam1; vec4 uFit; vec4 uSig; vec4 uTone;
+    vec4 uProjX;
+    vec4 uProjY;
+    vec4 uInvFit;
+    vec4 uParam;
 };
 layout(location=0) in vec4 iA;
 layout(location=1) in vec4 iB;
@@ -30,46 +33,30 @@ layout(location=0) out vec2 vQ;
 layout(location=1) out vec3 vC;
 void main() {
     vec2 corner = vec2(float(gl_VertexIndex & 1), float(gl_VertexIndex >> 1)) * 2.0 - 1.0;
-    float c = cos(uCam1.z), s = sin(uCam1.z);
-    vec2 q = vec2(c * iA.x + s * iA.y, -s * iA.x + c * iA.y);
-    float si = sin(uCam1.y), ci = cos(uCam1.y);
-    float Xi = q.x, Yi = -q.y * si + iA.z * ci;
-    float cr = cos(uCam1.x), sr = sin(uCam1.x);
-    float u = cr * Xi + sr * Yi, v = -sr * Xi + cr * Yi;
-    vec2 centre = vec2(uCam0.x + u * uCam0.z, uCam0.y - v * uCam0.z * uCam0.w);
-    // uCam1.w: the detail.  The mid-size particles, of 1 to 2 1x texels
-    // (2.5 to 5 times the 0.4-texel floor uSig.x), are drawn this many times
-    // as wide, easing back to full width over that band; each keeps its
-    // light (the colour below is divided by the drawn area).  0: none.
-    float sp = iA.w * uCam0.z;
-    if (uCam1.w > 0.0)
-        sp *= mix(uCam1.w, 1.0, smoothstep(2.5 * uSig.x, 5.0 * uSig.x, sp));
-    sp = clamp(sp, uSig.x, uSig.y);
-    // uTone.z, uTone.w: this pass's particles, those with sp at most uTone.z
-    // (uTone.w 1: the full image) or past it (uTone.w -1: the coarse image)
-    bool other = uTone.w > 0.5 ? sp > uTone.z : (uTone.w < -0.5 ? sp <= uTone.z : false);
-    float trans = exp(-iB.w * (1.0 - tanh(iA.z / uFit.z)) / max(si, uSig.z));
-    vec3 colour = uSig.w * iB.rgb * trans / (6.28318530718 * sp * sp);
-    float extent = uFit.w * sp;
-    bool outside = centre.x + extent < 0.0 || centre.x - extent > uFit.x ||
-                   centre.y + extent < 0.0 || centre.y - extent > uFit.y;
-    if (max(max(colour.r, colour.g), colour.b) < 1e-5 || outside || other) {
+    vec2 centre = vec2(dot(uProjX.xyz, iA.xyz) + uProjX.w,
+                       dot(uProjY.xyz, iA.xyz) + uProjY.w);
+    float extent = iA.w;
+    if (centre.x + extent < 0.0 || centre.x - extent > uInvFit.z ||
+        centre.y + extent < 0.0 || centre.y - extent > uInvFit.w) {
         gl_Position = vec4(2.0, 2.0, 0.0, 1.0); vQ = vec2(0.0); vC = vec3(0.0); return;
     }
     vec2 pos = centre + corner * extent;
-    gl_Position = vec4(pos.x / uFit.x * 2.0 - 1.0, pos.y / uFit.y * 2.0 - 1.0, 0.0, 1.0);
-    vQ = corner; vC = colour;
+    gl_Position = vec4(pos * uInvFit.xy - 1.0, 0.0, 1.0);
+    vQ = corner; vC = iB.rgb;
 }
 '''
 
 FRAGMENT = r'''#version 450
 layout(push_constant) uniform U {
-    vec4 uCam0; vec4 uCam1; vec4 uFit; vec4 uSig; vec4 uTone;
+    vec4 uProjX;
+    vec4 uProjY;
+    vec4 uInvFit;
+    vec4 uParam;
 };
 layout(location=0) in vec2 vQ;
 layout(location=1) in vec3 vC;
 layout(location=0) out vec4 outColor;
-void main() { outColor = vec4(vC * exp(-0.5 * uFit.w * uFit.w * dot(vQ, vQ)), 0.0); }
+void main() { outColor = vec4(vC * exp(-uParam.x * dot(vQ, vQ)), 0.0); }
 '''
 
 RESOLVE_VERTEX = r'''#version 450

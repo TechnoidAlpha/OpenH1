@@ -1,0 +1,510 @@
+// LT2_SURFACE_BAKE_CHIEF.COMP
+//
+// Track 4 — Load-Time Procedural Master Chief R15 PBR Baker (2048x2048, 12 Toksvig mips):
+// Bakes Master Chief's campaign armor atlas (512x512 top-left V-down retail layout -> 2048x2048)
+// once at map load:
+//   - Exact signed plate contour `sd` & gradient from all 17 rounded polygons (422 vertices)
+//     in chief_plates_sdf.glsl (build/ar-study/v2/chief-study/plates.json).
+//   - Rolled armor plate edges, stamped thigh grooves (thigh.glsl, chart 2 U>122, V>265, zero Y-junction),
+//     forearm/arm/boot/ankle/rear plate seams, carrier micro-braid weave, recessed plate seals & welts,
+//     neck seal 4-panel recess & piping, and rear pack gasket.
+//   - All 20 attachment gutter tiles (U in [400..496], V in [8..72], 6x4 grid of 16x16-px cells =
+//     64x64 texels each at 2048^2) populated with exact base roughness/metallic/AO/neutral normal
+//     for secondary RT parity (PBR_EVAL_NO_SCENERY).
+//   - Strictly observes the anti-double-relief rule: ZERO macro fold bumps baked over geometrically
+//     displaced waist, collar, or joint folds (micro-braid / micro-grain only).
+//
+// Downsampled across mips 1..11 by lt2_surface_mip_toksvig.comp for physical Toksvig normal-variance
+// roughness broadening (and filtered `sd` in normal.a).
+//
+// Outputs (mip 0):
+//   binding 0 (out_normal, RGBA16F):
+//       RGB = DX tangent normal encoded as (n * 127 + 128) / 255
+//             matching pt_eval_pbr.glsl::pbr_decode_dx_normal_tbn (T * t.x - B * t.y + N * t.z),
+//             so slope_tb (along +T, +B) packs as normalize(vec3(slope_tb.x, -slope_tb.y, 1.0)).
+//       A   = Retail shell atlas: clamp(sd / 16.0 * 0.5 + 0.5, 0.0, 1.0) (signed plate contour in
+//             [-16, +16] 512-px units; > 0.5 inside painted armor plates, <= 0.5 on undersuit/seals).
+//             Attachment gutter tiles (U in [400..496], V in [8..72]): exact per-fitting MP paint_mask
+//             (1.0 for painted fittings: 80 visor_lip, 76 pelvic plate, 6 vent olive, 19 lamp bezel olive;
+//             0.0 for all 16 non-painted fittings: gasket, tread, digits, seat, indicator, bellows,
+//             optics/lamps, frame metal, latch, rubber trim/pad, lamp outer, vent/lamp inner).
+//             (Campaign Chief never reads normal.a inside gutter tiles, preserving Campaign bit-for-bit.)
+//   binding 1 (out_orm, RGBA8):
+//       R   = cavity / groove / contact AO [0, 1]
+//       G   = mip-0 linear GGX roughness [0, 1] (Toksvig-broadened across mips 1..11)
+//       B   = exposed-alloy / conductor metallic weight [0, 1]
+//       A   = tint-safe albedo multiplier packed as (mul - 0.25) / 1.50 (0.5 => 1.0x neutral)
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+#include "chief_plates_sdf.glsl"
+#include "chief_r152.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, rgba16f) uniform writeonly image2D out_normal;
+layout(set = 0, binding = 1, rgba8)   uniform writeonly image2D out_orm;
+layout(set = 0, binding = 2) uniform sampler2D src_base;
+layout(set = 0, binding = 3) uniform sampler2D src_multi;
+
+layout(push_constant) uniform Push
+{
+    uvec4 params; // x = bake_w (2048), y = bake_h (2048), z = profile (0 = armor), w = has_multi
+} pc;
+
+const float CB_PI = 3.14159265;
+
+// ---------- Math & SDF helpers (exact match to r15/{new,thigh,suit,rear}.glsl)
+
+float cb_lobe(float x, float w)
+{
+    float t = x / max(w, 1.0e-4);
+    return exp(-(t * t));
+}
+
+float cb_rail_dist(vec2 p, vec2 a, vec2 b)
+{
+    vec2 e = b - a;
+    return length(p - a - e * clamp(dot(p - a, e) / max(dot(e, e), 1.0e-8), 0.0, 1.0));
+}
+
+vec2 cb_rail_offset_seg(vec2 p, vec2 a, vec2 b)
+{
+    vec2 e = b - a;
+    vec2 closest = a + e * clamp(dot(p - a, e) / max(dot(e, e), 1.0e-8), 0.0, 1.0);
+    return p - closest;
+}
+
+// Exact copy of r15/thigh.glsl (zero Y-junction; mirrored thighs share chart 2)
+vec2 cb_rail_offset_arc(vec2 q, float radius)
+{
+    vec2 radial = max(q, vec2(0.0));
+    if (max(q.x, q.y) <= 0.0)
+        return q.x > q.y ? vec2(q.x - radius, 0.0) : vec2(0.0, q.y - radius);
+    return radial - radius * normalize(radial);
+}
+
+vec2 cb_thigh_offset(vec2 st)
+{
+    vec2 outer;
+    if (st.y > 308.0)
+        outer = cb_rail_offset_arc(st - vec2(137.5, 322.5), 2.0);
+    else if (st.x >= 147.5)
+        outer = cb_rail_offset_arc(st - vec2(147.5, 282.5), 4.0);
+    else
+        outer = -cb_rail_offset_arc(vec2(147.5, 294.5) - st, 8.0);
+    vec2 inner = -cb_rail_offset_arc(vec2(172.5, 310.5) - st, 16.0);
+    return dot(outer, outer) < dot(inner, inner) ? outer : inner;
+}
+
+float cb_hash21(vec2 p)
+{
+    vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z);
+}
+
+vec3 cb_vnoise_g(vec2 p)
+{
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    vec2 u = f * f * (3.0 - 2.0 * f);
+    vec2 du = 6.0 * f * (1.0 - f);
+    float a = cb_hash21(i);
+    float b = cb_hash21(i + vec2(1.0, 0.0));
+    float c = cb_hash21(i + vec2(0.0, 1.0));
+    float d = cb_hash21(i + vec2(1.0, 1.0));
+    float k0 = a;
+    float k1 = b - a;
+    float k2 = c - a;
+    float k3 = a - b - c + d;
+    float val = (k0 + k1 * u.x + k2 * u.y + k3 * u.x * u.y) * 2.0 - 1.0;
+    vec2 g = vec2(k1 + k3 * u.y, k2 + k3 * u.x) * (2.0 * du);
+    return vec3(val, g);
+}
+
+float cb_neck_recess(vec2 st)
+{
+    vec2 a = abs(st - vec2(250.25, 135.45)) - vec2(19.6, 1.75);
+    vec2 b = abs(st - vec2(250.25, 149.35)) - vec2(19.6, 2.05);
+    return min(length(max(a, vec2(0.0))) + min(0.0, max(a.x, a.y)),
+               length(max(b, vec2(0.0))) + min(0.0, max(b.x, b.y))) - 3.6;
+}
+
+vec4 cb_pack_dx_normal_sd(vec2 slope_tb, float max_slope, float sd_encoded)
+{
+    float sl = length(slope_tb);
+    if (sl > max_slope)
+        slope_tb *= max_slope / sl;
+    // pt_eval_pbr::pbr_decode_dx_normal_tbn computes T * t.x - B * t.y + N * t.z
+    vec3 n = normalize(vec3(slope_tb.x, -slope_tb.y, 1.0));
+    vec3 enc = clamp((n * 127.0 + vec3(128.0)) / 255.0, vec3(0.0), vec3(1.0));
+    return vec4(enc, clamp(sd_encoded, 0.0, 1.0));
+}
+
+float cb_pack_albedo_mod(float mul)
+{
+    return clamp((mul - 0.25) / 1.50, 0.0, 1.0);
+}
+
+// Evaluate secondary-RT base ORM and MP paint mask for the 20 attachment sub-material gutter tiles
+// (U in [400..496], V in [8..72], 6x4 grid of 16x16-px cells = 64x64 texels at 2048^2).
+// paint_mask == 1.0 strictly on painted armor fittings (80 visor_lip, 76 pelvic plate,
+// 6 vent olive, 19 lamp bezel olive); 0.0 on all gaskets, tread, rubber, metal frames, bellows,
+// dark seats, and emissive optics/indicators.
+void cb_eval_gutter_tile(int row, int col, out float ao, out float rough, out float metal,
+                         out float alb_mod, out float paint_mask)
+{
+    ao = 0.90;
+    rough = 0.55;
+    metal = 0.0;
+    alb_mod = 0.85;
+    paint_mask = 0.0;
+
+    if (row == 0)
+    {
+        if (col == 0)      { ao = 1.00; rough = 0.365; metal = 0.04; alb_mod = 1.00; paint_mask = 1.0; } // 80: visor_lip (painted)
+        else if (col == 1) { ao = 0.72; rough = 0.590; metal = 0.00; alb_mod = 0.38; } // 81: visor_gasket
+        else if (col == 2) { ao = 0.85; rough = 0.610; metal = 0.00; alb_mod = 0.45; } // 56: tread
+        else if (col == 3) { ao = 0.90; rough = 0.716; metal = 0.00; alb_mod = 0.52; } // 69: digits
+        else if (col == 4) { ao = 0.65; rough = 0.618; metal = 0.00; alb_mod = 0.40; } // 60: dark seat/frame
+        else if (col == 5) { ao = 1.00; rough = 0.246; metal = 0.06; alb_mod = 1.00; } // 66: indicator blue
+    }
+    else if (row == 1)
+    {
+        if (col == 0)      { ao = 0.85; rough = 0.645; metal = 0.00; alb_mod = 0.48; } // 67: bellows/cuff
+        else if (col == 1) { ao = 0.92; rough = 0.448; metal = 0.34; alb_mod = 0.75; } // 70: optic rim
+        else if (col == 2) { ao = 0.55; rough = 0.315; metal = 0.00; alb_mod = 0.35; } // 71: optic recess
+        else if (col == 3) { ao = 1.00; rough = 0.220; metal = 0.45; alb_mod = 1.10; } // 72: optic lens/emit
+        else if (col == 4) { ao = 0.92; rough = 0.490; metal = 0.40; alb_mod = 0.70; } // 73: frame metal
+        else if (col == 5) { ao = 0.88; rough = 0.490; metal = 0.28; alb_mod = 0.55; } // 74: latch slide
+    }
+    else if (row == 2)
+    {
+        if (col == 0)      { ao = 0.96; rough = 0.363; metal = 0.05; alb_mod = 1.00; paint_mask = 1.0; } // 76: pelvic plate (painted)
+        else if (col == 1) { ao = 0.78; rough = 0.690; metal = 0.00; alb_mod = 0.38; } // 77: rubber trim
+        else if (col == 2) { ao = 0.92; rough = 0.430; metal = 0.06; alb_mod = 0.62; } // 78: rubber pad
+        else if (col == 3) { ao = 0.75; rough = 0.618; metal = 0.00; alb_mod = 0.42; } // 2:  lamp outer
+        else if (col == 4) { ao = 0.94; rough = 0.363; metal = 0.14; alb_mod = 0.98; paint_mask = 1.0; } // 6:  vent housing (painted)
+        else if (col == 5) { ao = 0.60; rough = 0.618; metal = 0.00; alb_mod = 0.38; } // 7:  vent dark
+    }
+    else if (row == 3)
+    {
+        if (col == 0)      { ao = 0.65; rough = 0.618; metal = 0.00; alb_mod = 0.40; } // 17: lamp/vent inner
+        else if (col == 1) { ao = 0.94; rough = 0.363; metal = 0.14; alb_mod = 0.98; paint_mask = 1.0; } // 19: lamp bezel (painted)
+    }
+}
+
+void main()
+{
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    uvec2 sz = pc.params.xy;
+    if (px.x >= int(sz.x) || px.y >= int(sz.y))
+        return;
+
+    vec2 uv = (vec2(px) + 0.5) / vec2(sz);
+    vec2 st = uv * 512.0;
+
+    // 1. Attachment gutter tiles: U in [400..496], V in [8..72] (6x4 grid of 16x16-px cells)
+    if (st.x >= 400.0 && st.x < 496.0 && st.y >= 8.0 && st.y < 72.0)
+    {
+        int col = clamp(int((st.x - 400.0) * (1.0 / 16.0)), 0, 5);
+        int row = clamp(int((st.y - 8.0) * (1.0 / 16.0)), 0, 3);
+        float ao, rough, metal, alb_mod, paint_mask;
+        cb_eval_gutter_tile(row, col, ao, rough, metal, alb_mod, paint_mask);
+        imageStore(out_normal, px, vec4(128.0 / 255.0, 128.0 / 255.0, 1.0, paint_mask));
+        imageStore(out_orm, px, vec4(clamp(ao, 0.0, 1.0),
+                                     clamp(rough, 0.06, 0.96),
+                                     clamp(metal, 0.0, 1.0),
+                                     cb_pack_albedo_mod(alb_mod)));
+        return;
+    }
+
+    // 2. Retail shell atlas: exact signed plate contour & gradient
+    float sd_raw = chief_plates_sdf(st);
+    float sd_enc = clamp(sd_raw / 16.0 * 0.5 + 0.5, 0.0, 1.0);
+
+    vec2 grad_sd = vec2(0.0);
+    if (abs(sd_raw) < 6.5)
+    {
+        const float eps = 0.35;
+        float sxp = chief_plates_sdf(st + vec2(eps, 0.0));
+        float sxm = chief_plates_sdf(st - vec2(eps, 0.0));
+        float syp = chief_plates_sdf(st + vec2(0.0, eps));
+        float sym = chief_plates_sdf(st - vec2(0.0, eps));
+        grad_sd = vec2(sxp - sxm, syp - sym) / (2.0 * eps);
+        float gl = length(grad_sd);
+        if (gl > 1.0)
+            grad_sd /= gl;
+    }
+
+    // Hand plate oblique cut on chart 13 (id == 43, new.glsl:26)
+    float sd = sd_raw;
+    bool is_chart13 = (st.x >= 254.0 && st.x <= 385.0 && st.y >= 200.0 && st.y <= 277.0);
+    if (is_chart13)
+        sd = min(sd, st.y - 241.0 + 0.045 * (st.x - 315.0));
+
+    bool green = (sd > 0.0);
+    bool is_helmet_region = (st.x >= 170.0 && st.x <= 369.0 && st.y >= 48.0 && st.y <= 182.0);
+    bool is_boot_sole = (st.x >= 287.0 && st.x <= 382.0 && st.y >= 2.0 && st.y <= 46.0);
+    bool is_neck_seal = (!green && st.x >= 211.0 && st.x <= 283.0 && st.y >= 112.0 && st.y <= 162.0);
+    bool is_dogleg = (!green && st.x >= 216.0 && st.x < 276.0 && st.y >= 342.0 && st.y <= 506.0);
+    bool is_rear_pack = (st.x >= 385.0 && st.x <= 474.0 && st.y >= 92.0 && st.y <= 278.0);
+    bool is_waist_chart = (!green && st.x >= 276.0 && st.x <= 502.0 && st.y > 464.0);
+
+    vec3 micro_g = cb_vnoise_g(st * 1.45 + vec2(7.3, 13.1));
+    vec3 stain_g = cb_vnoise_g(st * 0.14 + vec2(3.1, 19.7));
+
+    float ao = 1.0;
+    float rough = 0.52;
+    float metal = 0.0;
+    float alb_mod = 1.0;
+    vec2 slope_tb = vec2(0.0);
+
+    if (is_boot_sole)
+    {
+        ao = 0.86;
+        rough = clamp(0.61 + 0.04 * stain_g.x, 0.48, 0.80);
+        metal = 0.0;
+        alb_mod = 0.48;
+        slope_tb = micro_g.yz * 0.040;
+    }
+    else if (green)
+    {
+        // Painted olive armor plates (wear.glsl + new.glsl + thigh.glsl + rear.glsl)
+        float contact = is_helmet_region ? 0.0 : cb_lobe(sd, 0.47);
+        float rolled = is_helmet_region ? 0.0 : cb_lobe(sd - 0.49, 0.89);
+        float rim = cb_lobe(sd - 0.79, 1.20);
+
+        float seam = 100.0;
+        vec2 seam_dir = vec2(0.0);
+        float groove_w = 0.56;
+        bool is_thigh_groove = false;
+        vec2 thigh_rel = vec2(0.0);
+
+        // Chart 1 (id == 31): shoulder & forearm seams
+        if (st.x < 200.0 && st.y < 236.0)
+        {
+            if (st.y <= 139.0)
+            {
+                vec2 r0 = cb_rail_offset_seg(st, vec2(62.0, 54.0), vec2(21.0, 101.0));
+                vec2 r1 = cb_rail_offset_seg(st, vec2(62.0, 54.0), vec2(103.0, 108.0));
+                vec2 r2 = cb_rail_offset_seg(st, vec2(21.0, 101.0), vec2(19.0, 57.0));
+                vec2 r3 = cb_rail_offset_seg(st, vec2(104.0, 107.0), vec2(105.0, 61.0));
+                vec2 best = r0;
+                if (dot(r1, r1) < dot(best, best)) best = r1;
+                if (dot(r2, r2) < dot(best, best)) best = r2;
+                if (dot(r3, r3) < dot(best, best)) best = r3;
+                seam = length(best);
+                seam_dir = (seam > 1.0e-4) ? (best / seam) : vec2(0.0);
+            }
+            else
+            {
+                float sideU = min(st.x, 224.0 - st.x);
+                float cut_v = st.y - 152.4 - 0.0069 * pow(max(sideU - 55.0, 0.0), 2.0);
+                float d_h = abs(st.y - 206.0) + 0.55 * max(0.0, abs(st.x - 111.0) - 62.0);
+                float d_c = abs(cut_v) + max(0.0, sideU - 81.0);
+                if (d_h < d_c)
+                {
+                    seam = d_h;
+                    seam_dir = vec2(0.0, sign(st.y - 206.0));
+                }
+                else
+                {
+                    seam = d_c;
+                    float dside_du = (st.x < 112.0) ? 1.0 : -1.0;
+                    float dcut_du = -0.0138 * max(sideU - 55.0, 0.0) * dside_du;
+                    seam_dir = normalize(vec2(dcut_du, 1.0)) * sign(cut_v);
+                }
+            }
+        }
+        // Chart 2 (id == 32): stamped thigh grooves (thigh.glsl, zero Y-junction)
+        else if (st.x > 122.0 && st.x < 205.0 && st.y > 265.0 && st.y < 390.0)
+        {
+            thigh_rel = cb_thigh_offset(st);
+            seam = length(thigh_rel);
+            groove_w = 0.79;
+            is_thigh_groove = true;
+        }
+        // Chart 0 (id == 30): lower leg horizontal seam
+        else if (st.x < 200.0 && st.y > 405.0)
+        {
+            vec2 r0 = cb_rail_offset_seg(st, vec2(28.0, 448.0), vec2(173.0, 448.0));
+            seam = length(r0);
+            seam_dir = (seam > 1.0e-4) ? (r0 / seam) : vec2(0.0);
+        }
+        // Chart 5 (id == 35): boot toe seam
+        else if (st.x > 142.0 && st.x < 285.0 && st.y < 66.0)
+        {
+            vec2 r0 = cb_rail_offset_seg(st, vec2(207.0, 18.0), vec2(208.0, 39.0));
+            seam = length(r0);
+            seam_dir = (seam > 1.0e-4) ? (r0 / seam) : vec2(0.0);
+        }
+        // Chart 23 (id == 53): backpack horizontal break
+        else if (is_rear_pack)
+        {
+            seam = abs(st.y - 211.0);
+            seam_dir = vec2(0.0, sign(st.y - 211.0));
+        }
+
+        float groove = cb_lobe(seam, groove_w);
+        float bevel = cb_lobe(seam - 0.96, 0.44);
+
+        // Rolled edge bevel normal + stamped thigh / panel seam relief
+        slope_tb = micro_g.yz * 0.012 - 0.38 * rolled * grad_sd;
+        if (is_thigh_groove)
+            slope_tb -= 0.49 * cb_lobe(seam, 1.08) * thigh_rel;
+        else if (seam < 4.5)
+            slope_tb -= 0.24 * cb_lobe(seam, 0.95) * seam_dir * clamp(seam, 0.0, 1.0);
+
+        ao = clamp(1.0 - 0.62 * groove - 0.41 * contact, 0.22, 1.0);
+        rough = clamp(0.363 + 0.038 * stain_g.x + 0.12 * groove, 0.22, 0.85);
+        metal = clamp(0.18 * rim + 0.14 * bevel + 0.08 * smoothstep(0.35, 0.85, stain_g.x + 0.5 * rim), 0.0, 0.65);
+        alb_mod = clamp(1.0 + 0.05 * stain_g.x + 0.04 * bevel, 0.60, 1.25);
+
+        // Chart 15 rear equipment rail split & crest polish (rear.glsl:2-17)
+        if (st.x > 274.0 && st.x < 318.0 && st.y > 350.0 && st.y < 458.0)
+        {
+            float sp = min(min(cb_rail_dist(st, vec2(295.0, 426.0), vec2(295.7, 437.0)),
+                               cb_rail_dist(st, vec2(295.7, 437.0), vec2(304.8, 442.8))),
+                           min(cb_rail_dist(st, vec2(304.8, 442.8), vec2(305.2, 450.6)),
+                               cb_rail_dist(st, vec2(305.2, 450.6), vec2(301.0, 454.8))));
+            float cut = cb_lobe(sp, 0.85) * smoothstep(426.0, 431.0, st.y);
+            ao *= (1.0 - 0.78 * cut);
+            rough = clamp(rough + 0.18 * cut, 0.20, 0.90);
+            metal *= (1.0 - 0.56 * cut);
+
+            float crest = min(cb_rail_dist(st, vec2(278.0, 377.0), vec2(283.0, 417.0)),
+                              cb_rail_dist(st, vec2(283.0, 417.0), vec2(286.4, 449.0)));
+            float polish = cb_lobe(crest, 1.4);
+            rough = mix(rough, 0.32, polish);
+            metal = mix(metal, 0.42, polish);
+        }
+
+        // Chart 23 rear pack intake throats & lower gasket (new.glsl:201-217, rear.glsl:30-40)
+        if (is_rear_pack)
+        {
+            vec2 ta = (st - vec2(398.2, 129.8)) / vec2(5.4, 6.1);
+            vec2 tb = (st - vec2(411.0, 128.5)) / vec2(5.4, 6.1);
+            vec2 tc = (st - vec2(440.0, 132.0)) / vec2(16.0, 3.8);
+            vec2 q = (abs(ta.x) < abs(tb.x)) ? ta : tb;
+            if (st.x > 419.0 && st.x < 461.0)
+                q = tc;
+            float border = max(abs(q.x), abs(q.y));
+            float aperture = 1.0 - smoothstep(0.78, 1.03, border);
+            float shade = aperture * (1.0 - smoothstep(-0.70, 0.87, q.y));
+            ao *= (1.0 - 0.72 * shade);
+            rough = clamp(rough + 0.17 * shade, 0.22, 0.92);
+            metal *= (1.0 - 0.85 * shade);
+
+            if (st.y > 210.0)
+            {
+                float gasket = smoothstep(210.0, 212.0, st.y);
+                float roll = cb_lobe(st.y - 235.0, 2.1);
+                float seam_g = cb_lobe(st.y - 238.1, 0.93) + cb_lobe(st.y - 230.0, 0.88);
+                ao = mix(ao, clamp(1.0 - 0.70 * seam_g, 0.24, 1.0), gasket);
+                rough = mix(rough, clamp(0.54 - 0.15 * roll + 0.11 * seam_g, 0.30, 0.85), gasket);
+                metal *= (1.0 - gasket);
+                alb_mod = mix(alb_mod, 0.45, gasket);
+                slope_tb.y += 0.18 * roll * (st.y - 235.0) * gasket;
+            }
+        }
+    }
+    else if (is_neck_seal)
+    {
+        // Neck seal 4-panel recess & piping (new.glsl:153-174)
+        float recess = cb_neck_recess(st);
+        const float eps_n = 0.35;
+        vec2 r_grad = vec2(cb_neck_recess(st + vec2(eps_n, 0.0)) - cb_neck_recess(st - vec2(eps_n, 0.0)),
+                           cb_neck_recess(st + vec2(0.0, eps_n)) - cb_neck_recess(st - vec2(0.0, eps_n))) / (2.0 * eps_n);
+        float mask = 1.0 - smoothstep(-1.1, 0.24, recess);
+        float rib = 1.0 - smoothstep(2.0, 4.6, recess);
+        float frame = (1.0 - mask) * rib * (1.0 - smoothstep(146.0, 158.0, st.y));
+        float piping = cb_lobe(recess - 0.83, 0.82);
+
+        ao = clamp(1.0 - 0.48 * mask, 0.42, 1.0);
+        rough = clamp(0.54 + 0.12 * mask - 0.15 * frame + 0.035 * stain_g.x - 0.065 * piping, 0.30, 0.85);
+        metal = 0.0;
+        alb_mod = 0.44;
+        slope_tb = micro_g.yz * 0.015 + r_grad * (0.30 * cb_lobe(recess, 0.75) - 0.20 * piping * sign(recess - 0.83));
+    }
+    else if (is_dogleg)
+    {
+        // Side torso dogleg channel & rolled worn silver crest (new.glsl:188-200)
+        float rail = min(cb_rail_dist(st, vec2(245.0, 359.0), vec2(222.0, 417.0)),
+                         cb_rail_dist(st, vec2(222.0, 417.0), vec2(228.0, 474.0)));
+        float glint = cb_lobe(rail, 0.94 + 0.27 * stain_g.x);
+        ao = 0.78;
+        rough = mix(0.618 + 0.05 * stain_g.x, 0.381, glint);
+        metal = mix(0.0, 0.55, glint);
+        alb_mod = mix(0.45, 1.05, glint);
+        slope_tb = micro_g.yz * 0.025;
+    }
+    else
+    {
+        // Flex suit carrier: two-scale ballistic diamond-cord + micro-braid weave & recessed plate seal.
+        // Anti-double-relief: NO macro waist/collar/joint fold bumps baked here.
+        // Orthogonal 36.5-deg bias weave frame; gradients rotated back via transpose(rot_b) so
+        // baked normals form a true conservative tangent heightfield across mips 0..11.
+        const mat2 rot_b = mat2(0.804, 0.595, -0.595, 0.804);
+        vec2 m_rot = rot_b * st;
+
+        // Scale 1: mesoscale ballistic diamond-cord weave (~8.8 bake texels/cycle -> crisp at mip 0..2)
+        vec2 mp = m_rot * vec2(0.46, 0.44);
+        float c_x = cos(2.0 * CB_PI * mp.x);
+        float c_y = cos(2.0 * CB_PI * mp.y);
+        float meso_crown = 0.5 * (c_x + c_y);
+        float meso_cell = c_x * c_y;
+        vec2 s_xy = sin(2.0 * CB_PI * mp);
+        // -grad(h) for raised cord crowns at mp = (0, 0) tilts outward along +sin
+        vec2 g_meso_st = transpose(rot_b) * (0.72 * s_xy + 0.28 * vec2(s_xy.x * c_y, c_x * s_xy.y));
+
+        // Scale 2: fine micro-braid fiber pick (~3.3 bake texels/cycle -> macro crisp, Toksvig-filtered at mip 1+)
+        vec2 fp = m_rot * vec2(1.22, 1.18);
+        float fine_pick = cos(CB_PI * fp.x) * cos(CB_PI * fp.y);
+        vec2 g_fine_st = transpose(rot_b) * sin(2.0 * CB_PI * fp);
+
+        float seal = 1.0 - smoothstep(0.51, 1.51, -sd);
+        float welt = cb_lobe(sd + 0.97, 0.37);
+
+        // Damp weave relief over the waist chart (V > 464) where smooth laminated geometric rolls sit
+        float meso_amp = is_waist_chart ? 0.08 : 0.26;
+        float fine_amp = is_waist_chart ? 0.06 : 0.14;
+        float micro_amp = is_waist_chart ? 0.018 : 0.025;
+        vec2 weave_slope = meso_amp * g_meso_st + fine_amp * g_fine_st + micro_g.yz * micro_amp;
+        vec2 seal_slope = grad_sd * (0.42 * cb_lobe(sd + 0.44, 0.45) - 0.30 * cb_lobe(sd + 1.23, 0.34));
+        slope_tb = mix(weave_slope, seal_slope, seal);
+
+        float weave_h = clamp(0.5 + 0.38 * meso_crown + 0.12 * meso_cell, 0.0, 1.0);
+        float carrier_ao = is_waist_chart
+            ? mix(0.82, 1.00, weave_h)
+            : clamp(mix(0.56, 1.00, weave_h) + 0.04 * fine_pick, 0.45, 1.0);
+        ao = clamp(mix(carrier_ao, 0.42 + 0.42 * welt, seal), 0.32, 1.0);
+        rough = clamp(mix(is_waist_chart ? 0.42 : mix(0.58, 0.36, weave_h), 0.62, seal) + 0.030 * stain_g.x, 0.28, 0.88);
+        metal = 0.0;
+        alb_mod = mix(0.52, 0.38, seal);
+    }
+
+    // Keep signed-distance alpha intact. These unpainted fittings must not take MP tint.
+    if (chief_brow(st))
+    {
+        slope_tb=.014*micro_g.yz;
+        ao=.96; rough=.372; metal=.24; alb_mod=.76;
+    }
+    if (st.x<68. && st.y>=300. && st.y<366.)
+    {
+        vec4 m=chief_strap(st);
+        vec2 g=vec2(chief_strap_height(st-vec2(.25,0))-chief_strap_height(st+vec2(.25,0)),
+                    chief_strap_height(st-vec2(0,.25))-chief_strap_height(st+vec2(0,.25)));
+        slope_tb=mix(slope_tb,.67*g+.017*micro_g.yz,m.x);
+        ao=mix(ao,.95-.42*m.y,m.x);
+        rough=mix(rough,.645-.23*m.w-.062*m.z,m.x);
+        metal=mix(metal,.46*m.w+.32*m.z,m.x);
+        alb_mod=mix(alb_mod,.52+.21*m.w-.22*m.y,m.x);
+    }
+    imageStore(out_normal, px, cb_pack_dx_normal_sd(slope_tb, 0.68, sd_enc));
+    imageStore(out_orm, px, vec4(clamp(ao, 0.0, 1.0),
+                                 clamp(rough, 0.06, 0.96),
+                                 clamp(metal, 0.0, 1.0),
+                                 cb_pack_albedo_mod(alb_mod)));
+}

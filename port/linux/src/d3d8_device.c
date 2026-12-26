@@ -116,9 +116,18 @@ the lens flares over its tone map are (halo_motion_view_drawn). */
 static struct
 {
 	float factor;
+	float factor_xy[2];
 	float display[2];
 	BOOL rendering, upscaled;
-} temporal = { 1.0f, { 1.0f, 1.0f }, FALSE, FALSE };
+	unsigned int reset_mask;
+	struct
+	{
+		BOOL valid;
+		float factor;
+		unsigned long target_number;
+		long corners[4];
+	} history[4];
+} temporal = { 1.0f, { 1.0f, 1.0f }, { 1.0f, 1.0f }, FALSE, FALSE, 0u };
 static long ui_offset;
 #define UI_OFFSET ((long)ui_offset)
 /* display.temporal_aa's technique (port/linux/game/motion_vectors.c: 0
@@ -208,6 +217,7 @@ static int anti_aliasing_samples;
 static void anti_aliasing_prepare(void);
 int lt_lights_pass_on(void); /* port/linux/game/lt_lights.h */
 int photo_mode_pt_native(void); /* port/linux/game/photo_mode.h */
+int theater_cinema_pt_native(void); /* port/linux/game/theater_cinema.h */
 
 /* display.anti_aliasing's value (none of them: the first, off) */
 static void anti_aliasing_read(void)
@@ -380,6 +390,14 @@ static float render_scale_dlss_auto(void)
 	{
 		return 2.0f / 3.0f;
 	}
+	/* Under AMD FSR on non-pt_recommended GPUs (Strix Halo, RX 6600/7600, handhelds),
+	   step down one tier so unified full-res 1-spp DI + STBN+SHaRC holds 60-80 FPS
+	   while delivering 2.25-9x higher lighting ray density than 480p quad_di. */
+	if (technique == 1 && !xgpu_backend_capabilities.pt_recommended)
+	{
+		return pixels < 1920.0 * 1080.0 ? (2.0f / 3.0f) : pixels < 2560.0 * 1440.0 ? 0.59f :
+			pixels <= 3840.0 * 2160.0 ? 0.5f : (1.0f / 3.0f);
+	}
 	return pixels < 1920.0 * 1080.0 ? 1.0f : pixels <= 2560.0 * 1440.0 ? 2.0f / 3.0f :
 		pixels <= 3840.0 * 2160.0 ? 0.5f : 1.0f / 3.0f;
 }
@@ -402,6 +420,12 @@ static float render_scale_configured(void)
 		{
 			setting = value;
 			factor = !(value > 0.0f) || value >= 1.0f ? 1.0f : value < RENDER_SCALE_LEAST ? RENDER_SCALE_LEAST : value;
+			/* Snap the settings menu's 3-digit 2/3 (0.667) and 1/3 (0.333) presets to exact thirds so
+			   3840x2160 and 1920x1080 hit exact 2560x1440 / 1280x720 / 640x360 instead of odd dimensions. */
+			if (factor > 0.666f && factor < 0.668f)
+				factor = 2.0f / 3.0f;
+			else if (factor > 0.332f && factor < 0.334f)
+				factor = 1.0f / 3.0f;
 			if (value > 1.0f || (value > 0.0f && value < RENDER_SCALE_LEAST))
 				platform_log("render scale: %g is outside %g to 1, so %g", value, RENDER_SCALE_LEAST, factor);
 			else
@@ -426,8 +450,9 @@ static float render_scale_configured(void)
 				platform_log("render scale: %.2f (%s Auto mode: %s at %.0f pixels)", automatic,
 					technique == 2 ? "NVIDIA DLSS" : "AMD FSR",
 					automatic >= 1.0f ? (technique == 2 ? "DLAA" : "Native") :
-					automatic > 0.6f ? "Quality" : automatic >= 0.5f ? "Performance" :
-					"Ultra Performance", render_scale_output_pixels);
+					automatic > 0.6f ? "Quality" : automatic > 0.55f ? "Balanced" :
+					automatic >= 0.5f ? "Performance" : "Ultra Performance",
+					render_scale_output_pixels);
 		}
 		if (automatic > 0.0f)
 			return automatic;
@@ -481,7 +506,7 @@ static float render_scale_wanted(void)
 {
 	float factor;
 
-	if (photo_mode_pt_native())
+	if (photo_mode_pt_native() || theater_cinema_pt_native())
 		return 1.0f;
 	factor = render_scale_configured();
 
@@ -690,6 +715,7 @@ static BOOL journal_playing;
 
 int lt_lights_pass_on(void); /* port/linux/game/lt_lights.h */
 int photo_mode_pt_native(void); /* port/linux/game/photo_mode.h */
+int theater_cinema_pt_native(void); /* port/linux/game/theater_cinema.h */
 void lt_lights_update(void);
 
 static int rt_reflections_wanted(void)
@@ -821,15 +847,16 @@ static struct
 	(world_ao_twins) */
 	BOOL preparing, twins;
 	/* "ray_traced": the draw's object's owner among the ray-traced scene's
-	instances (0 none: halo_world_ao_object) */
+	instances (0 none: halo_world_ao_object), and its 32-bit object datum handle */
 	unsigned long rays_owner;
+	unsigned long object_key;
 	/* the draws are a two-sided model shader's cards (halo_world_ao_cards) */
 	BOOL cards;
 	/* the pre-pass begun is the window's own walk of its surfaces, played
 	twice (xgpu_backend_world_ao_walk); once it is ended, whether it is
 	played again (halo_world_ao_prepass_walked) */
 	BOOL walk;
-} world_ao = { FALSE, FALSE, WORLD_AO_OWNER_NONE, 1.0f, FALSE, FALSE, FALSE, 2.0f, FALSE, FALSE, 0, FALSE, FALSE };
+} world_ao = { FALSE, FALSE, WORLD_AO_OWNER_NONE, 1.0f, FALSE, FALSE, FALSE, 2.0f, FALSE, FALSE, 0, 0, FALSE, FALSE };
 
 /* display.temporal_aa's motion (port/linux/game/motion_vectors.c,
 halo_motion_*): a window's draws jittered (on) by so many of the game's
@@ -991,45 +1018,82 @@ static uint32_t draw_uniform_own_dirty = DRAW_UNIFORM_DIRTY_ALL;
 void halo_world_ao_window(float const field[2][4], float const parameters[2][4], float const (*proxies)[3][4],
 	int count, float const grid[2][4], unsigned int const (*cells)[4])
 {
-	/* (19 KB with the grid: on the heap, made once, not on the stack or in
-	the image) */
+	/* (24 KB with the grid & lighting: on the heap, made once, not on the stack
+	or in the image) */
 	static struct xgpu_world_ao_block *made;
+	static BOOL made_clean;
 
 	if (count >= 0 && !made)
-		made = malloc(sizeof(*made));
+	{
+		made = calloc(1, sizeof(*made));
+		made_clean = TRUE;
+	}
 	if (count >= 0 && !made)
 		count = -1;
 	world_ao.active = count >= 0;
 	world_ao.owner = WORLD_AO_OWNER_NONE;
 	world_ao.reference = 1.0f;
 	world_ao.rays_owner = 0;
+	world_ao.object_key = 0;
 	world_ao.cards = FALSE;
-	draw_uniform_own_dirty |= DRAW_UNIFORM_DIRTY_WORLD_AO;
+	draw_uniform_own_dirty |= DRAW_UNIFORM_DIRTY_WORLD_AO | DRAW_UNIFORM_DIRTY_MATERIAL;
 	/* (found once a pixel: no more) */
 	if (world_ao.sampled || world_ao.prepass)
 		xgpu_backend_world_ao_prepass(XGPU_WORLD_AO_PREPASS_NONE, 0, NULL);
 	world_ao.sampled = world_ao.prepass = world_ao.walk = FALSE;
 	if (count < 0)
 	{
+		/* Under Pure PT when the window's block had zero proxies and zero owner
+		lighting (made_clean), the host block already holds count == 0, fade == 0,
+		proxies == 0, cells == 0, lighting == 0, and world_ao.active is now FALSE
+		so no post-window draw reads world AO. Skip emitting a redundant 24.7 KB
+		zero block at window_end. */
+		if (made_clean && !world_ao.preparing && lt_lights_pass_on())
+		{
+			const char *pt = getenv("HALO_PT");
+
+			if (!pt || strcmp(pt, "0") != 0)
+				return;
+		}
 		xgpu_backend_world_ao_window(NULL);
 		return;
 	}
 	world_ao.view = config_boolean("debug.world_ao_view");
 	if (count > XGPU_WORLD_AO_PROXIES_MAXIMUM)
 		count = XGPU_WORLD_AO_PROXIES_MAXIMUM;
-	memset(made, 0, sizeof(*made));
-	memcpy(made->field, field, sizeof(made->field));
-	memcpy(made->parameters, parameters, sizeof(made->parameters));
-	if (count)
-		memcpy(made->proxies, proxies, (size_t)count * sizeof(made->proxies[0]));
-	made->parameters[0][3] = (float)count;
 	/* (found once a pixel: at a quarter of the pixels, or each) */
 	world_ao.scale = config_boolean("debug.world_ao_full_resolution") ? 1.0f : 2.0f;
-	made->parameters[1][3] = world_ao.scale;
-	memcpy(made->grid, grid, sizeof(made->grid));
-	memcpy(made->cells, cells, sizeof(made->cells));
-	if (world_ao_lighting_nonzero)
-		memcpy(made->lighting, world_ao_lighting, sizeof(made->lighting));
+	if (count == 0 && !world_ao_lighting_nonzero)
+	{
+		/* Proxies (3 KB), cells (16 KB), and lighting (5 KB) are all zero;
+		zero the block once after any non-empty window and copy only the
+		96-byte header + grid (camera position in grid[0].xyz). */
+		if (!made_clean)
+		{
+			memset(made, 0, sizeof(*made));
+			made_clean = TRUE;
+		}
+		memcpy(made->field, field, sizeof(made->field));
+		memcpy(made->parameters, parameters, sizeof(made->parameters));
+		made->parameters[0][3] = 0.0f;
+		made->parameters[1][3] = world_ao.scale;
+		memcpy(made->grid, grid, sizeof(made->grid));
+	}
+	else
+	{
+		made_clean = FALSE;
+		memset(made, 0, sizeof(*made));
+		memcpy(made->field, field, sizeof(made->field));
+		memcpy(made->parameters, parameters, sizeof(made->parameters));
+		if (count)
+			memcpy(made->proxies, proxies, (size_t)count * sizeof(made->proxies[0]));
+		made->parameters[0][3] = (float)count;
+		made->parameters[1][3] = world_ao.scale;
+		memcpy(made->grid, grid, sizeof(made->grid));
+		memcpy(made->cells, cells, sizeof(made->cells));
+		if (world_ao_lighting_nonzero)
+			memcpy(made->lighting, world_ao_lighting, sizeof(made->lighting));
+	}
 	xgpu_backend_world_ao_window(made);
 }
 
@@ -1038,7 +1102,8 @@ void halo_world_ao_object(int owner, float reference, unsigned long rays_owner)
 	world_ao.owner = owner;
 	world_ao.reference = reference;
 	world_ao.rays_owner = rays_owner < XGPU_WORLD_AO_INSTANCE_OWNERS ? rays_owner : 0;
-	draw_uniform_own_dirty |= DRAW_UNIFORM_DIRTY_WORLD_AO;
+	world_ao.object_key = world_ao_object_key();
+	draw_uniform_own_dirty |= DRAW_UNIFORM_DIRTY_WORLD_AO | DRAW_UNIFORM_DIRTY_MATERIAL;
 }
 
 void halo_world_ao_cards(int cards)
@@ -1136,6 +1201,27 @@ void halo_world_rt_skinned_mesh(unsigned long id, void const *data, unsigned lon
 		xgpu_backend_world_rt_skinned_mesh(id, data, size);
 }
 
+_Static_assert(sizeof(struct world_rt_source_part) == sizeof(struct xgpu_world_rt_skinned_part) &&
+	offsetof(struct world_rt_source_part, vb_id) == offsetof(struct xgpu_world_rt_skinned_part, vb_id) &&
+	offsetof(struct world_rt_source_part, first_vertex) == offsetof(struct xgpu_world_rt_skinned_part, first_vertex) &&
+	offsetof(struct world_rt_source_part, vertex_count) == offsetof(struct xgpu_world_rt_skinned_part, vertex_count),
+	"the ray-traced scene's skinned mesh part table");
+
+void halo_world_rt_skinned_parts(unsigned long id, void const *parts, unsigned long count)
+{
+	if (xgpu_backend_capabilities.ray_queries && parts && count)
+		xgpu_backend_world_rt_skinned_parts(id, (struct xgpu_world_rt_skinned_part const *)parts, count);
+}
+
+unsigned long halo_world_rt_vb_id(void const *vb_data)
+{
+	unsigned long address = (unsigned long)vb_data;
+
+	if (address >= PLATFORM_CONTIGUOUS_BASE && address - PLATFORM_CONTIGUOUS_BASE < PLATFORM_CONTIGUOUS_SIZE)
+		return (address - PLATFORM_CONTIGUOUS_BASE) + 1UL;
+	return 0UL;
+}
+
 _Static_assert(sizeof(struct world_rt_pose) == sizeof(struct xgpu_world_rt_pose) && WORLD_RT_POSES == XGPU_WORLD_RT_POSES &&
 	WORLD_RT_NODES == XGPU_WORLD_RT_POSE_NODES, "the ray-traced scene's poses");
 
@@ -1171,7 +1257,7 @@ void halo_world_rt_material_frame(struct world_rt_material_frame const *frames, 
 
 _Static_assert(WORLD_RT_INSTANCE_COLOUR_ENTRIES == XGPU_WORLD_RT_INSTANCE_COLOUR_ENTRIES, "the instances' colours");
 _Static_assert(sizeof(struct world_rt_glow) == sizeof(struct xgpu_world_rt_glow) && WORLD_RT_GLOWS == XGPU_WORLD_RT_GLOWS &&
-	WORLD_RT_GLOW == XGPU_WORLD_AO_INSTANCE_GLOW, "the glows");
+	WORLD_RT_GLOW == XGPU_WORLD_AO_INSTANCE_GLOW && WORLD_RT_CAMO == XGPU_WORLD_AO_INSTANCE_CAMO, "the glows and camo");
 
 void halo_world_rt_glows(struct world_rt_glow const *glows, unsigned long count)
 {
@@ -1212,7 +1298,9 @@ _Static_assert(sizeof(struct world_rt_weather) == sizeof(struct xgpu_world_rt_we
 	offsetof(struct world_rt_weather, flags) == offsetof(struct xgpu_world_rt_weather, flags) &&
 	WORLD_RT_WEATHER_RAIN == XGPU_WORLD_RT_WEATHER_RAIN &&
 	WORLD_RT_WEATHER_SNOW == XGPU_WORLD_RT_WEATHER_SNOW &&
-	WORLD_RT_WEATHER_FLAG_VISOR == XGPU_WORLD_RT_WEATHER_FLAG_VISOR,
+	WORLD_RT_WEATHER_FLAG_VISOR == XGPU_WORLD_RT_WEATHER_FLAG_VISOR &&
+	WORLD_RT_WEATHER_FLAG_SKY_VALID == XGPU_WORLD_RT_WEATHER_FLAG_SKY_VALID &&
+	WORLD_RT_WEATHER_FLAG_SKY_VISIBLE == XGPU_WORLD_RT_WEATHER_FLAG_SKY_VISIBLE,
 	"the renderer's weather");
 
 extern void xgpu_backend_world_rt_weather(const void *weather);
@@ -1232,7 +1320,8 @@ _Static_assert(sizeof(struct world_rt_blast) == sizeof(struct xgpu_world_rt_blas
 	WORLD_RT_BLAST_FUEL_ROD == XGPU_WORLD_RT_BLAST_FUEL_ROD &&
 	WORLD_RT_BLAST_WRAITH == XGPU_WORLD_RT_BLAST_WRAITH &&
 	WORLD_RT_BLAST_NEEDLER == XGPU_WORLD_RT_BLAST_NEEDLER &&
-	WORLD_RT_BLAST_VEHICLE == XGPU_WORLD_RT_BLAST_VEHICLE,
+	WORLD_RT_BLAST_VEHICLE == XGPU_WORLD_RT_BLAST_VEHICLE &&
+	WORLD_RT_BLAST_FRAG == XGPU_WORLD_RT_BLAST_FRAG,
 	"the renderer's volumetric blasts");
 
 extern void xgpu_backend_world_rt_blasts(const void *blasts, unsigned int count);
@@ -1241,6 +1330,63 @@ void halo_world_rt_blasts(struct world_rt_blast const *blasts, unsigned int coun
 {
 	if (xgpu_backend_capabilities.ray_queries)
 		xgpu_backend_world_rt_blasts(blasts, count);
+}
+
+_Static_assert(sizeof(struct world_rt_vol_effect) == sizeof(struct xgpu_world_rt_vol_effect) &&
+	offsetof(struct world_rt_vol_effect, p1) == offsetof(struct xgpu_world_rt_vol_effect, p1) &&
+	offsetof(struct world_rt_vol_effect, color0) == offsetof(struct xgpu_world_rt_vol_effect, color0) &&
+	offsetof(struct world_rt_vol_effect, kind_flags) == offsetof(struct xgpu_world_rt_vol_effect, kind_flags) &&
+	offsetof(struct world_rt_vol_effect, param) == offsetof(struct xgpu_world_rt_vol_effect, param) &&
+	WORLD_RT_VOL_EFFECTS == XGPU_WORLD_RT_VOL_EFFECTS &&
+	WORLD_RT_VOL_EFFECT_CAPSULE == XGPU_WORLD_RT_VOL_EFFECT_CAPSULE &&
+	WORLD_RT_VOL_EFFECT_BEAM == XGPU_WORLD_RT_VOL_EFFECT_BEAM &&
+	WORLD_RT_VOL_EFFECT_SMOKE_TUBE == XGPU_WORLD_RT_VOL_EFFECT_SMOKE_TUBE &&
+	WORLD_RT_VOL_EFFECT_ARC == XGPU_WORLD_RT_VOL_EFFECT_ARC &&
+	WORLD_RT_VOL_EFFECT_FLAG_FIRST_PERSON == XGPU_WORLD_RT_VOL_EFFECT_FLAG_FIRST_PERSON &&
+	WORLD_RT_VOL_EFFECT_FLAG_TURBULENT == XGPU_WORLD_RT_VOL_EFFECT_FLAG_TURBULENT &&
+	WORLD_RT_VOL_EFFECT_FLAG_ADDITIVE == XGPU_WORLD_RT_VOL_EFFECT_FLAG_ADDITIVE,
+	"the renderer's volumetric effects");
+
+void halo_world_rt_vol_effects(struct world_rt_vol_effect const *effects, unsigned int count)
+{
+	if (xgpu_backend_capabilities.ray_queries)
+		xgpu_backend_world_rt_vol_effects(effects, count);
+}
+
+_Static_assert(sizeof(struct world_rt_sky_atmo) == sizeof(struct xgpu_world_rt_sky_atmo) &&
+	offsetof(struct world_rt_sky_atmo, wind_speed) == offsetof(struct xgpu_world_rt_sky_atmo, wind_speed) &&
+	WORLD_RT_SKY_ATMO_FLAG_ON == XGPU_WORLD_RT_SKY_ATMO_FLAG_ON &&
+	WORLD_RT_SKY_ATMO_FLAG_CLOUDS == XGPU_WORLD_RT_SKY_ATMO_FLAG_CLOUDS &&
+	WORLD_RT_SKY_ATMO_FLAG_NIGHT == XGPU_WORLD_RT_SKY_ATMO_FLAG_NIGHT &&
+	WORLD_RT_SKY_ATMO_FLAG_OVERCAST == XGPU_WORLD_RT_SKY_ATMO_FLAG_OVERCAST &&
+	WORLD_RT_SKY_ATMO_FLAG_HAS_SUN == XGPU_WORLD_RT_SKY_ATMO_FLAG_HAS_SUN,
+	"the renderer's physical sky atmosphere");
+
+extern void xgpu_backend_world_rt_sky_atmo(const void *atmo);
+
+void halo_world_rt_sky_atmo(struct world_rt_sky_atmo const *atmo)
+{
+	if (xgpu_backend_capabilities.ray_queries)
+		xgpu_backend_world_rt_sky_atmo(atmo);
+}
+
+_Static_assert(sizeof(struct world_rt_blood_decal) == sizeof(struct xgpu_world_rt_blood_decal) &&
+	offsetof(struct world_rt_blood_decal, slab_depth) == offsetof(struct xgpu_world_rt_blood_decal, slab_depth) &&
+	WORLD_RT_BLOOD_DECALS == XGPU_WORLD_RT_BLOOD_DECALS,
+	"the renderer's world-space PBR blood decals");
+
+void halo_world_rt_blood_decals(struct world_rt_blood_decal const *decals, unsigned int count)
+{
+	if (xgpu_backend_capabilities.ray_queries)
+		xgpu_backend_world_rt_blood_decals(decals, count);
+}
+
+void halo_world_rt_cluster_pvs(void const *data, unsigned long size);
+
+void halo_world_rt_cluster_pvs(void const *data, unsigned long size)
+{
+	if (xgpu_backend_capabilities.ray_queries)
+		xgpu_backend_world_rt_cluster_pvs(data, size);
 }
 
 void halo_world_ao_mesh_release(unsigned long id)
@@ -1443,6 +1589,7 @@ static void screen_mode_choose(long *width, float scale[2])
 	scale[0] = scale[1] = 1.0f;
 	screen_supersampling = screen_supersampling_asked = 1.0f;
 	temporal.factor = 1.0f;
+	temporal.factor_xy[0] = temporal.factor_xy[1] = 1.0f;
 	if (platform_screen_mode(&display_width, &display_height) && display_width > 0 && display_height > 0)
 	{
 		long wanted = (SCREEN_HEIGHT * display_width + display_height / 2) / display_height;
@@ -1486,6 +1633,29 @@ static void screen_mode_choose(long *width, float scale[2])
 				scale[1] *= factor;
 				screen_supersampling = factor;
 			}
+			if (temporal.factor < 1.0f)
+			{
+				float base_w = (float)(*width) * scale[0];
+				float base_h = (float)SCREEN_HEIGHT * scale[1];
+				unsigned long disp_w = (unsigned long)(base_w + 0.5f);
+				unsigned long disp_h = (unsigned long)(base_h + 0.5f);
+				unsigned long ren_w = (unsigned long)(base_w * temporal.factor * 0.5f + 0.5f) * 2ul;
+				unsigned long ren_h = (unsigned long)(base_h * temporal.factor * 0.5f + 0.5f) * 2ul;
+
+				if (ren_w < 2ul)
+					ren_w = 2ul;
+				if (disp_w >= 2ul && ren_w > (disp_w & ~1ul))
+					ren_w = disp_w & ~1ul;
+				if (ren_h < 2ul)
+					ren_h = 2ul;
+				if (disp_h >= 2ul && ren_h > (disp_h & ~1ul))
+					ren_h = disp_h & ~1ul;
+				if (base_w > 0.0f && base_h > 0.0f)
+				{
+					temporal.factor_xy[0] = (float)ren_w / base_w;
+					temporal.factor_xy[1] = (float)ren_h / base_h;
+				}
+			}
 		}
 	}
 }
@@ -1509,7 +1679,7 @@ static void screen_mode_log(long width, const float scale[2])
 			SCREEN_HEIGHT * scale[1]);
 	if (temporal.factor < 1.0f)
 		platform_log("screen: the 3D view drawn at %.0fx%.0f, render scale %.3g (the HUD and menus at the display's)",
-			width * scale[0] * temporal.factor, SCREEN_HEIGHT * scale[1] * temporal.factor, temporal.factor);
+			width * scale[0] * temporal.factor_xy[0], SCREEN_HEIGHT * scale[1] * temporal.factor_xy[1], temporal.factor);
 }
 
 long halo_screen_width(void)
@@ -3694,6 +3864,10 @@ long halo_screen_commit(void)
 	float scale[2];
 	/* (display.temporal_aa "fsr": the 3D view's scale as last chosen) */
 	float temporal_factor = temporal.factor;
+	float temporal_xy[2];
+
+	temporal_xy[0] = temporal.factor_xy[0];
+	temporal_xy[1] = temporal.factor_xy[1];
 
 	/* (display.battery_saver first: on, it reads the settings below at
 	cheaper values) */
@@ -3755,7 +3929,12 @@ long halo_screen_commit(void)
 	it) */
 	temporal_scale_display();
 	screen_mode_choose(&width, scale);
-	if (temporal.factor != temporal_factor && width == screen_width && scale[0] == screen_scale[0] &&
+	if (temporal.factor != temporal_factor || temporal.factor_xy[0] != temporal_xy[0] ||
+		temporal.factor_xy[1] != temporal_xy[1] || width != screen_width || scale[0] != screen_scale[0] ||
+		scale[1] != screen_scale[1])
+		temporal.reset_mask = 0xFu;
+	if ((temporal.factor != temporal_factor || temporal.factor_xy[0] != temporal_xy[0] ||
+			temporal.factor_xy[1] != temporal_xy[1]) && width == screen_width && scale[0] == screen_scale[0] &&
 		scale[1] == screen_scale[1])
 		render_targets_evict();
 	if (width != screen_width || scale[0] != screen_scale[0] || scale[1] != screen_scale[1])
@@ -4726,8 +4905,8 @@ static BOOL render_target_stale(const struct render_target_entry *entry)
 			return TRUE;
 		/* (display.temporal_aa "fsr": the 3D view's scale is found too) */
 		return ((entry->target.scale[0] != screen_scale[0] || entry->target.scale[1] != screen_scale[1]) &&
-				(temporal.factor >= 1.0f || entry->target.scale[0] != screen_scale[0] * temporal.factor ||
-				entry->target.scale[1] != screen_scale[1] * temporal.factor)) ||
+				(temporal.factor >= 1.0f || entry->target.scale[0] != screen_scale[0] * temporal.factor_xy[0] ||
+				entry->target.scale[1] != screen_scale[1] * temporal.factor_xy[1])) ||
 			(!entry->view && entry->target.height == SCREEN_HEIGHT &&
 				entry->target.width != (unsigned long)halo_screen_width()) ||
 			(render_target_screen_colour(entry) && entry->target.format != hdr_back_buffer_format());
@@ -5641,6 +5820,16 @@ structure's pass, how the draw is drawn and the view's axis, their
 uniforms' material[0] to [2] and [4] to [6]: the first three taken from the
 draw inputs (draw_material_take), the axis as the game last gave it */
 static float draw_material[8];
+static unsigned long draw_camo_object_key = 0;
+
+void halo_camo_object_key(unsigned long key)
+{
+	if (draw_camo_object_key != key)
+	{
+		draw_camo_object_key = key;
+		draw_uniform_own_dirty |= DRAW_UNIFORM_DIRTY_MATERIAL;
+	}
+}
 static BOOL sky_planet_active;
 
 /* (draw_inputs' material_kind: an environment shader drawn on a model,
@@ -5707,6 +5896,22 @@ void halo_sky_planet_draw(const float params[8])
 		sky_planet_active = FALSE;
 		memset(draw_material, 0, sizeof(draw_material));
 		draw_material_take();
+	}
+}
+
+void halo_decal_blood_draw(int sprite_seed)
+{
+	if (sprite_seed >= 0)
+	{
+		float params[8];
+
+		memset(params, 0, sizeof(params));
+		params[0] = (float)(0x8000u | ((unsigned int)sprite_seed & 63u));
+		halo_sky_planet_draw(params);
+	}
+	else
+	{
+		halo_sky_planet_draw(NULL);
 	}
 }
 /* state_hash.uniform_moved as the states' inputs were last read */
@@ -5843,9 +6048,20 @@ static void draw_uniforms_update(const float texture_scale[4][4])
 	}
 	if (!draw_uniforms_serial || (draw_uniform_own_dirty & DRAW_UNIFORM_DIRTY_MATERIAL))
 	{
-		if (!draw_uniforms_serial || !words_equal(draw_material, converted->material, sizeof(converted->material)))
+		float mat[8];
+
+		memcpy(mat, draw_material, sizeof(mat));
+		if (!sky_planet_active)
 		{
-			memcpy(converted->material, draw_material, sizeof(converted->material));
+			unsigned long object_key = draw_camo_object_key ? draw_camo_object_key :
+				(world_ao.active ? world_ao.object_key : 0UL);
+
+			mat[3] = (float)(object_key & 0xFFFFUL);
+			mat[7] = (float)((object_key >> 16) & 0xFFFFUL);
+		}
+		if (!draw_uniforms_serial || !words_equal(mat, converted->material, sizeof(converted->material)))
+		{
+			memcpy(converted->material, mat, sizeof(converted->material));
 			changed = TRUE;
 		}
 	}
@@ -5954,6 +6170,9 @@ static struct
 	BOOL model_unreached;
 	/* the cells' masks, and past them a slice of the clusters' (xgpu.h) */
 	unsigned int mask[XGPU_DYNAMIC_LIGHTS_GRID_Z + 1][XGPU_DYNAMIC_LIGHTS_GRID_Y][XGPU_DYNAMIC_LIGHTS_GRID_X][4];
+	/* whether slices 0..15 have been zeroed and slice-16 cluster_masks filled
+	with 0xFF for Pure PT (so per-frame updates only touch slice-16 metadata) */
+	BOOL mask_pt_clean;
 	/* the world (halo_dynamic_lights_world, malloc's), and whether the
 	backend has it */
 	unsigned int (*world)[4];
@@ -6672,6 +6891,20 @@ clusters each light reaches (each cluster's mask of them) */
 /* (port/linux/game/lt_lights.c: the ray-traced lighting on) */
 int lt_lights_pass_on(void);
 
+/* whether Pure PT (display.ray_traced_lighting unless HALO_PT=0) owns scene
+lighting and never reads the legacy 32x32x16 spatial voxel grid (slices 0..15)
+or cluster masks; only slice-16 metadata (attenuation, flashlights, cookie,
+panels) is read by xgpu_vulkan_lt2_lights.c */
+static BOOL dynamic_lights_pt_skip_grid(BOOL light_model)
+{
+	const char *pt;
+
+	if (!light_model || preparation.active || journal_recording)
+		return FALSE;
+	pt = getenv("HALO_PT");
+	return !pt || strcmp(pt, "0") != 0;
+}
+
 void halo_dynamic_lights_set(const struct halo_dynamic_light *lights, int count, const float camera[3],
 	const float right[3], const float up[3], const unsigned int (*cluster_masks)[4])
 {
@@ -6682,6 +6915,7 @@ void halo_dynamic_lights_set(const struct halo_dynamic_light *lights, int count,
 	/* the ray-traced lighting's light model (xgpu.h; port/linux/game/lt_lights.h),
 	else the classic one */
 	BOOL light_model = lt_lights_pass_on() != 0;
+	BOOL pt_skip_grid = dynamic_lights_pt_skip_grid(light_model);
 
 	inputs.lights_count = 0;
 	/* (the lights' reach, for the draws parted by it, lights_reach_parted:
@@ -6701,25 +6935,70 @@ void halo_dynamic_lights_set(const struct halo_dynamic_light *lights, int count,
 		dynamic_lights.failed = TRUE;
 		return;
 	}
-	dynamic_lights_scales(lights, count, camera, scales);
-	for (axis = 0; axis < 3; axis++)
+	if (!pt_skip_grid)
 	{
-		dynamic_lights_edges(scales[axis], sizes[axis], lower[axis], upper[axis]);
-		dynamic_lights.data.grid[0][axis] = camera[axis];
-		dynamic_lights.data.grid[1][axis] = scales[axis];
-		halos->camera_right[axis] = right[axis];
-		halos->camera_up[axis] = up[axis];
+		dynamic_lights_scales(lights, count, camera, scales);
+		for (axis = 0; axis < 3; axis++)
+		{
+			dynamic_lights_edges(scales[axis], sizes[axis], lower[axis], upper[axis]);
+			dynamic_lights.data.grid[0][axis] = camera[axis];
+			dynamic_lights.data.grid[1][axis] = scales[axis];
+			halos->camera_right[axis] = right[axis];
+			halos->camera_up[axis] = up[axis];
+		}
+	}
+	else
+	{
+		for (axis = 0; axis < 3; axis++)
+		{
+			dynamic_lights.data.grid[0][axis] = camera[axis];
+			dynamic_lights.data.grid[1][axis] = 1.0f;
+			halos->camera_right[axis] = right[axis];
+			halos->camera_up[axis] = up[axis];
+		}
 	}
 	dynamic_lights.data.grid[0][3] = (float)count;
 	dynamic_lights.data.grid[1][3] = 1.0f / XGPU_DYNAMIC_LIGHTS_CELL;
 	memcpy(dynamic_lights.data.grid[2], dynamic_lights.look[0], sizeof(dynamic_lights.look[0]));
-	memset(dynamic_lights.mask, 0, sizeof(dynamic_lights.mask));
-	if (cluster_masks)
-		memcpy(dynamic_lights.mask[XGPU_DYNAMIC_LIGHTS_GRID_Z], cluster_masks, XGPU_DYNAMIC_LIGHTS_CLUSTERS * 16);
-	dynamic_lights_shadowed_texels(count);
-	/* (the ray-traced lighting's light model alone: lt_lights.h) */
-	if (light_model)
+	if (pt_skip_grid)
+	{
+		unsigned int (*slice)[4] = (unsigned int (*)[4])dynamic_lights.mask[XGPU_DYNAMIC_LIGHTS_GRID_Z];
+
+		if (!dynamic_lights.mask_pt_clean)
+		{
+			/* Zero slices 0..15 (256 KB) once on transition into Pure PT and
+			fill slice-16 cluster_masks (8 KB) with 0xFF once so host
+			xgpu_dynamic_lights_world_walked() skips all cluster-box walks and
+			xgpu_stream_encode's diff sees zero changes across bytes 0..270335
+			on every subsequent PT frame. */
+			memset(dynamic_lights.mask, 0, XGPU_DYNAMIC_LIGHTS_GRID_Z * sizeof(dynamic_lights.mask[0]));
+			memset(slice, 0xFF, XGPU_DYNAMIC_LIGHTS_CLUSTERS * sizeof(slice[0]));
+			memset(slice + XGPU_DYNAMIC_LIGHTS_CLUSTERS, 0,
+				(XGPU_DYNAMIC_LIGHTS_GRID_X * XGPU_DYNAMIC_LIGHTS_GRID_Y - XGPU_DYNAMIC_LIGHTS_CLUSTERS) *
+				sizeof(slice[0]));
+			dynamic_lights.mask_pt_clean = TRUE;
+		}
+		else
+		{
+			/* Only clear slice-16 metadata texels touched per frame
+			(SHADOWED..PANELS = 6,864 B instead of 278,528 B). */
+			memset(slice + XGPU_DYNAMIC_LIGHTS_SHADOWED, 0,
+				(XGPU_DYNAMIC_LIGHTS_PANELS - XGPU_DYNAMIC_LIGHTS_SHADOWED + 1) * sizeof(slice[0]));
+		}
+		dynamic_lights.shadowed_count = 0;
 		dynamic_lights_flashlight_texels(count);
+	}
+	else
+	{
+		dynamic_lights.mask_pt_clean = FALSE;
+		memset(dynamic_lights.mask, 0, sizeof(dynamic_lights.mask));
+		if (cluster_masks)
+			memcpy(dynamic_lights.mask[XGPU_DYNAMIC_LIGHTS_GRID_Z], cluster_masks, XGPU_DYNAMIC_LIGHTS_CLUSTERS * 16);
+		dynamic_lights_shadowed_texels(count);
+		/* (the ray-traced lighting's light model alone: lt_lights.h) */
+		if (light_model)
+			dynamic_lights_flashlight_texels(count);
+	}
 	if (dynamic_lights.world && !dynamic_lights.world_sent)
 	{
 		xgpu_backend_dynamic_lights_world((const void *)dynamic_lights.world, dynamic_lights.world_count);
@@ -6728,7 +7007,6 @@ void halo_dynamic_lights_set(const struct halo_dynamic_light *lights, int count,
 	for (index = 0; index < count; index++)
 	{
 		const struct halo_dynamic_light *light = &lights[index];
-		float offset[3];
 		/* (the light model, xgpu.h: its colour the game's, gamma, as its
 		passes add it; the flashlight's by its gel's tint, as the gel
 		pass's; a panel's linear) */
@@ -6771,15 +7049,21 @@ void halo_dynamic_lights_set(const struct halo_dynamic_light *lights, int count,
 				powf(light->color[axis], 2.2f) * dynamic_lights.look[0][0] : panel ? powf(light->color[axis], 2.2f) :
 				light->color[axis] * (flashlight ? dynamic_lights.gel_tint[axis] : 1.0f);
 			dynamic_lights.data.cone[index][axis] = light->axis[axis];
-			offset[axis] = light->position[axis] - camera[axis];
 		}
 		dynamic_lights.data.color[index][3] = light->cone_offset;
 		dynamic_lights.data.cone[index][3] = light->cone_scale;
 		if (panel && light_model)
 			((unsigned int (*)[4])dynamic_lights.mask[XGPU_DYNAMIC_LIGHTS_GRID_Z])[XGPU_DYNAMIC_LIGHTS_PANELS][index >> 5] |=
 				1u << (index & 31);
-		dynamic_lights_mark(dynamic_lights.mask, offset, light->radius, scales,
-			(const float (*)[XGPU_DYNAMIC_LIGHTS_GRID_X])lower, (const float (*)[XGPU_DYNAMIC_LIGHTS_GRID_X])upper, index);
+		if (!pt_skip_grid)
+		{
+			float offset[3];
+
+			for (axis = 0; axis < 3; axis++)
+				offset[axis] = light->position[axis] - camera[axis];
+			dynamic_lights_mark(dynamic_lights.mask, offset, light->radius, scales,
+				(const float (*)[XGPU_DYNAMIC_LIGHTS_GRID_X])lower, (const float (*)[XGPU_DYNAMIC_LIGHTS_GRID_X])upper, index);
+		}
 		if ((light->flags & HALO_DYNAMIC_LIGHT_HALO) && halos->count < XGPU_DYNAMIC_LIGHTS_MAXIMUM)
 		{
 			float *halo = halos->halos[halos->count * 2];
@@ -6813,21 +7097,28 @@ void halo_dynamic_lights_set(const struct halo_dynamic_light *lights, int count,
 	inputs.lights_count = count;
 }
 
+/* latch the 3D window's world projection & viewport for dynamic-light halos
+and ray-traced/contact shadows (called at _rasterizer_window_begin /
+rasterizer_view_end so halos never read a stale projection when LT2/PT skips
+the classic BSP lightmap pass, and idempotently in halo_dynamic_lights_environment) */
+void halo_dynamic_lights_world_projection(void)
+{
+	struct xgpu_dynamic_lights_halos *halos = &dynamic_lights.halos;
+
+	memcpy(halos->projection[0], device.constants[0], 4 * sizeof(halos->projection[0]));
+	memcpy(halos->projection[4], device.constants[XGPU_VERTEX_CONSTANT_BIAS - 38], sizeof(halos->projection[0]));
+	memcpy(halos->projection[5], device.constants[XGPU_VERTEX_CONSTANT_BIAS - 37], sizeof(halos->projection[0]));
+	memcpy(halos->viewport_scale, device.viewport_scale, sizeof(halos->viewport_scale));
+	memcpy(halos->viewport_offset, device.viewport_offset, sizeof(halos->viewport_offset));
+}
+
 /* the game draws the structure's lightmap pass (rasterizer_xbox_environment.c);
 as it begins, the world's projection is the 3D view's (the glows' then) */
 void halo_dynamic_lights_environment(int drawing)
 {
-	struct xgpu_dynamic_lights_halos *halos = &dynamic_lights.halos;
-
 	inputs.lights_environment = drawing != 0;
 	if (drawing)
-	{
-		memcpy(halos->projection[0], device.constants[0], 4 * sizeof(halos->projection[0]));
-		memcpy(halos->projection[4], device.constants[XGPU_VERTEX_CONSTANT_BIAS - 38], sizeof(halos->projection[0]));
-		memcpy(halos->projection[5], device.constants[XGPU_VERTEX_CONSTANT_BIAS - 37], sizeof(halos->projection[0]));
-		memcpy(halos->viewport_scale, device.viewport_scale, sizeof(halos->viewport_scale));
-		memcpy(halos->viewport_offset, device.viewport_offset, sizeof(halos->viewport_offset));
-	}
+		halo_dynamic_lights_world_projection();
 }
 
 /* (the register the game gives a model's own lights in is the one the
@@ -10107,6 +10398,171 @@ int halo_world_rt_pt_opaque_lit(void)
 		xgpu_backend_compose_leaves_out(color->target.number)) ? 1 : 0;
 }
 
+int halo_world_rt_pt_skip_d3d8_models(void)
+{
+#if !defined(HALO_VULKAN) || defined(HALO_VR)
+	return 0;
+#else
+	static int env_allowed = -1;
+	struct render_target_entry *color;
+
+	if (env_allowed < 0)
+	{
+		const char *skip_models = getenv("HALO_PT_SKIP_D3D8_MODELS");
+		const char *pt = getenv("HALO_PT");
+		const char *visbuf = getenv("HALO_PT_VISBUF");
+		const char *primary = getenv("HALO_PT_PRIMARY_RAYS");
+		const char *reference = getenv("HALO_PT_REFERENCE");
+		const char *bounces_env = getenv("HALO_PT_BOUNCES");
+		const char *spp_env = getenv("HALO_PT_SPP");
+		const char *masking = getenv("HALO_LT_MASKING_DRAWN");
+		const char *skip_motion = getenv("HALO_LT2_SKIP_MODEL_MOTION_REPLAY");
+		const char *no_replay = getenv("HALO_WORLD_AO_NO_REPLAY");
+		int bounces = 1;
+		int spp = 0;
+
+		if (bounces_env && *bounces_env)
+		{
+			char *end = NULL;
+			long v = strtol(bounces_env, &end, 10);
+
+			if (end && !*end)
+				bounces = v < 1 ? 1 : v > 8 ? 8 : (int)v;
+		}
+		if (spp_env && *spp_env && strcmp(spp_env, "auto") != 0)
+		{
+			char *end = NULL;
+			long v = strtol(spp_env, &end, 10);
+
+			if (end && !*end)
+				spp = v < 1 ? 1 : v > 16 ? 16 : (int)v;
+			else
+				spp = 1;
+		}
+		env_allowed = !(skip_models && *skip_models && atoi(skip_models) == 0) &&
+			!(pt && strcmp(pt, "0") == 0) &&
+			!(visbuf && strcmp(visbuf, "0") == 0) &&
+			!(primary && strcmp(primary, "1") == 0 && !(visbuf && strcmp(visbuf, "1") == 0)) &&
+			!(reference && strcmp(reference, "1") == 0) &&
+			bounces == 1 && spp <= 3 &&
+			!(masking && *masking && atoi(masking) != 0) &&
+			!(skip_motion && *skip_motion && atoi(skip_motion) == 0) &&
+			no_replay == NULL;
+	}
+	if (!env_allowed || !pt_fast_path_on() || !device.gl_ready || preparation.active || journal_recording ||
+		journal_playing || xgpu_manifest_recording() || device.immediate_active || sky_planet_active ||
+		(photo_mode_pt_native() || theater_cinema_pt_native()) || !world_rt_material_pass_on() || !compose_lights() ||
+		!halo_world_ao_prepass_found())
+		return 0;
+	color = render_target_get(device.render_target);
+	if (!color)
+		return 0;
+	return (world_ao.prepass ?
+		xgpu_backend_compose_walk_leaves_out(color->target.number) :
+		xgpu_backend_compose_leaves_out(color->target.number)) ? 1 : 0;
+#endif
+}
+
+int halo_world_rt_pt_skip_d3d8_bsp(void)
+{
+#if !defined(HALO_VULKAN) || defined(HALO_VR)
+	return 0;
+#else
+	static int env_allowed = -1;
+	struct render_target_entry *color;
+
+	if (env_allowed < 0)
+	{
+		const char *collapse = getenv("HALO_PT_COLLAPSE_D3D8");
+		const char *pt = getenv("HALO_PT");
+		const char *visbuf = getenv("HALO_PT_VISBUF");
+		const char *primary = getenv("HALO_PT_PRIMARY_RAYS");
+		const char *reference = getenv("HALO_PT_REFERENCE");
+		const char *wavefront = getenv("HALO_PT_WAVEFRONT");
+		const char *unified_di = getenv("HALO_PT_UNIFIED_DI");
+		const char *prep_all = getenv("HALO_PT_PREP_ALL_PIPELINES");
+		const char *mat_check = getenv("HALO_LT_MATERIAL_CHECK");
+		const char *bounces_env = getenv("HALO_PT_BOUNCES");
+		const char *spp_env = getenv("HALO_PT_SPP");
+		const char *no_replay = getenv("HALO_WORLD_AO_NO_REPLAY");
+		int bounces = 1;
+		int spp = 0;
+
+		if (bounces_env && *bounces_env)
+		{
+			char *end = NULL;
+			long v = strtol(bounces_env, &end, 10);
+
+			if (end && !*end)
+				bounces = v < 1 ? 1 : v > 8 ? 8 : (int)v;
+		}
+		if (spp_env && *spp_env && strcmp(spp_env, "auto") != 0)
+		{
+			char *end = NULL;
+			long v = strtol(spp_env, &end, 10);
+
+			if (end && !*end)
+				spp = v < 1 ? 1 : v > 16 ? 16 : (int)v;
+			else
+				spp = 1;
+		}
+		env_allowed = !(collapse && *collapse && atoi(collapse) == 0) &&
+			!(pt && strcmp(pt, "0") == 0) &&
+			!(visbuf && strcmp(visbuf, "0") == 0) &&
+			!(primary && strcmp(primary, "1") == 0 && !(visbuf && strcmp(visbuf, "1") == 0)) &&
+			!(reference && strcmp(reference, "1") == 0) &&
+			!(wavefront && *wavefront && atoi(wavefront) == 0) &&
+			!(unified_di && *unified_di && atoi(unified_di) == 0) &&
+			!(prep_all && *prep_all && atoi(prep_all) != 0) &&
+			!(mat_check && *mat_check && atoi(mat_check) > 0) &&
+			bounces == 1 && spp <= 3 &&
+			no_replay == NULL;
+	}
+	if (!env_allowed || !pt_fast_path_on() || !device.gl_ready || preparation.active || journal_recording ||
+		journal_playing || xgpu_manifest_recording() || device.immediate_active || sky_planet_active ||
+		(photo_mode_pt_native() || theater_cinema_pt_native()) || !world_rt_material_pass_on() || !compose_lights() ||
+		!halo_world_ao_prepass_found())
+		return 0;
+	color = render_target_get(device.render_target);
+	if (!color || color->target.samples > 1 || color->target.layers > 1)
+		return 0;
+	return (world_ao.prepass ?
+		xgpu_backend_compose_walk_leaves_out(color->target.number) :
+		xgpu_backend_compose_leaves_out(color->target.number)) ? 1 : 0;
+#endif
+}
+
+int halo_world_rt_pt_skip_d3d8_water(void)
+{
+#if !defined(HALO_VULKAN) || defined(HALO_VR)
+	return 0;
+#else
+	static int env_allowed = -1;
+	struct render_target_entry *color;
+
+	if (env_allowed < 0)
+	{
+		const char *skip_water = getenv("HALO_PT_SKIP_D3D8_WATER");
+		const char *pt = getenv("HALO_PT");
+		const char *reference = getenv("HALO_PT_REFERENCE");
+		const char *caustics = getenv("HALO_PT_WATER_CAUSTICS");
+
+		env_allowed = !(skip_water && *skip_water && atoi(skip_water) == 0) &&
+			!(pt && strcmp(pt, "0") == 0) &&
+			!(reference && *reference && atoi(reference) != 0) &&
+			!(caustics && caustics[0] == '0');
+	}
+	if (!env_allowed || !pt_fast_path_on() || !device.gl_ready || preparation.active || journal_recording ||
+		journal_playing || xgpu_manifest_recording() || device.immediate_active || sky_planet_active ||
+		(photo_mode_pt_native() || theater_cinema_pt_native()) || !world_rt_material_pass_on() || !compose_lights() || !lt_lights_pass_on())
+		return 0;
+	color = render_target_get(device.render_target);
+	if (!color || color->target.samples > 1 || color->target.layers > 1)
+		return 0;
+	return 1;
+#endif
+}
+
 int halo_world_rt_prepass_lightmap_skips(void const *shader, short permutation)
 {
 	struct render_target_entry *color;
@@ -10121,6 +10577,21 @@ int halo_world_rt_prepass_lightmap_skips(void const *shader, short permutation)
 		return 0;
 	shader_index = world_rt_material_shader(shader);
 	return world_rt_material_named(shader_index, permutation, 0) != 0 ? 1 : 0;
+}
+
+static int world_rt_pt_prepass_draw_state_needed(const struct render_target_entry *target)
+{
+#if !defined(HALO_VULKAN) || defined(HALO_VR)
+	(void)target;
+	return 0;
+#else
+	if (!target || target->target.samples > 1 || target->target.layers > 1 ||
+		!pt_fast_path_on() || !device.gl_ready || preparation.active || journal_recording ||
+		journal_playing || xgpu_manifest_recording() || device.immediate_active || sky_planet_active ||
+		!world_rt_material_pass_on() || !compose_lights() || !halo_world_ao_prepass_found())
+		return 0;
+	return 1;
+#endif
 }
 
 int halo_world_ao_prepass_begin(void)
@@ -10142,10 +10613,37 @@ int halo_world_ao_prepass_begin(void)
 			replay = getenv("HALO_WORLD_AO_NO_REPLAY") == NULL;
 		world_ao.walk = replay;
 	}
-	if (world_ao.walk)
-		(void)xgpu_backend_world_ao_walk(XGPU_WORLD_AO_PREPASS_BEGIN, target->target.number, NULL);
-	else
-		xgpu_backend_world_ao_prepass(XGPU_WORLD_AO_PREPASS_BEGIN, target->target.number, NULL);
+	{
+		struct xgpu_world_ao_pass begin_pass;
+		const struct xgpu_world_ao_pass *pass_ptr = NULL;
+
+		if (world_ao_prepass_begin_camera_get(begin_pass.camera))
+		{
+			memset(&begin_pass.corners, 0, sizeof(begin_pass) - sizeof(begin_pass.camera));
+			pass_ptr = &begin_pass;
+		}
+		if (world_ao.walk && world_rt_pt_prepass_draw_state_needed(target))
+		{
+			struct xgpu_pipeline_key scratch;
+			struct xgpu_dynamic_state dynamic;
+
+			/* Sync target_scale from the 3D back buffer before computing dynamic.viewport:
+			 * bind_targets() may not have run since the previous frame's display-scale pass,
+			 * and halo_world_rt_pt_skip_d3d8_bsp() cannot be queried here because
+			 * xgpu_backend_world_ao_walk(PREPASS_BEGIN) has not set compose.walking yet. */
+			target_scale[0] = target->target.scale[0];
+			target_scale[1] = target->target.scale[1];
+			memset(&scratch, 0, sizeof(scratch));
+			memset(&dynamic, 0, sizeof(dynamic));
+			pipeline_state_describe(TRUE, &scratch, &dynamic);
+			draw_uniforms_update((const float (*)[4])draw_uniforms.texture_scale);
+			xgpu_backend_draw_state(&dynamic, &draw_uniforms, draw_uniforms_serial);
+		}
+		if (world_ao.walk)
+			(void)xgpu_backend_world_ao_walk(XGPU_WORLD_AO_PREPASS_BEGIN, target->target.number, pass_ptr);
+		else
+			xgpu_backend_world_ao_prepass(XGPU_WORLD_AO_PREPASS_BEGIN, target->target.number, pass_ptr);
+	}
 	return TRUE;
 }
 
@@ -10224,8 +10722,8 @@ static void temporal_scale_render(void)
 		return;
 	temporal.display[0] = screen_scale[0];
 	temporal.display[1] = screen_scale[1];
-	screen_scale[0] *= temporal.factor;
-	screen_scale[1] *= temporal.factor;
+	screen_scale[0] *= temporal.factor_xy[0];
+	screen_scale[1] *= temporal.factor_xy[1];
 	temporal.rendering = TRUE;
 }
 
@@ -10258,6 +10756,31 @@ it) stretched over the window into the screen's back buffer at the
 display's scale (xgpu_stream.h's MOTION _UPSCALE, technique 0: the backend
 scales it as its presentation scales a smaller frame, on Vulkan sharply),
 where the HUD and menus are drawn after it */
+/* Keep the guest's draw-state delta cache synchronized after XGPU_MOTION_UPSCALE:
+ * the Vulkan host updates vkstream_s->dynamic.viewport/scissor to destination's
+ * rectangle. Without syncing guest state here, a frame with no post-upscale draws
+ * (e.g. HUD hidden / debug camera / FSR) would leave guest stream.dynamic at the
+ * render-scale viewport, causing the next frame's xgpu_backend_draw_state() delta
+ * check to skip resending it before PREPASS_BEGIN. */
+static void temporal_sync_dynamic_viewport(const struct render_target_entry *destination, const int32_t rect[4])
+{
+	struct xgpu_pipeline_key scratch;
+	struct xgpu_dynamic_state dynamic;
+
+	if (!destination || !draw_uniforms_serial || rect[2] <= rect[0] || rect[3] <= rect[1])
+		return;
+	target_scale[0] = destination->target.scale[0];
+	target_scale[1] = destination->target.scale[1];
+	memset(&scratch, 0, sizeof(scratch));
+	memset(&dynamic, 0, sizeof(dynamic));
+	pipeline_state_describe(TRUE, &scratch, &dynamic);
+	dynamic.viewport[0] = dynamic.scissor[0] = (long)rect[0];
+	dynamic.viewport[1] = dynamic.scissor[1] = (long)rect[1];
+	dynamic.viewport[2] = dynamic.scissor[2] = (long)(rect[2] - rect[0]);
+	dynamic.viewport[3] = dynamic.scissor[3] = (long)(rect[3] - rect[1]);
+	xgpu_backend_draw_state(&dynamic, &draw_uniforms, draw_uniforms_serial);
+}
+
 void halo_screen_view_end(int drawn, short x0, short y0, short x1, short y1)
 {
 	struct render_target_entry *source, *destination;
@@ -10286,6 +10809,7 @@ void halo_screen_view_end(int drawn, short x0, short y0, short x1, short y1)
 	if (source->target.samples)
 		render_target_resolve(&source->target);
 	xgpu_backend_temporal(source->target.number, destination->target.number, &pass);
+	temporal_sync_dynamic_viewport(destination, pass.destination);
 	destination->target.written = ++render_target_write_serial;
 	destination->last_rendered = device.frame + 1;
 }
@@ -10318,6 +10842,12 @@ int halo_motion_window(int on, float jitter_x, float jitter_y)
 	{
 		motion.previous_only = TRUE;
 		xgpu_backend_motion(XGPU_MOTION_NONE, target->target.number, NULL);
+		if (jitter_x != 0.0f || jitter_y != 0.0f)
+		{
+			motion.jitter[0] = jitter_x / target->target.scale[0];
+			motion.jitter[1] = jitter_y / target->target.scale[1];
+			draw_uniform_own_dirty |= DRAW_UNIFORM_DIRTY_VIEWPORT;
+		}
 		return TRUE;
 	}
 	motion.lod_bias = temporal_lod_bias();
@@ -10333,7 +10863,7 @@ int halo_motion_window(int on, float jitter_x, float jitter_y)
 
 int halo_motion_ray_reconstructed(void)
 {
-	if (photo_mode_pt_native())
+	if (photo_mode_pt_native() || theater_cinema_pt_native())
 		return 0;
 	return xgpu_backend_capabilities.ray_reconstruction && lt_lights_pass_on();
 }
@@ -10343,7 +10873,7 @@ int halo_motion_post_opaque_upscale(void)
 	static int enabled = -1;
 	const char *env, *pt, *rr, *ref;
 
-	if (photo_mode_pt_native())
+	if (photo_mode_pt_native() || theater_cinema_pt_native())
 		return 0;
 
 	if (enabled < 0)
@@ -10366,7 +10896,7 @@ int halo_motion_jitter_phases(void)
 	float fraction = temporal.factor < 1.0f ? temporal.factor : 1.0f;
 	int phases;
 
-	/* (AMD's ffxFsr3GetJitterPhaseCount: 8 times the display's pixels per
+	/* (AMD FidelityFX's jitter phase count: 8 times the display's pixels per
 	the render's, squared; NVIDIA's and Apple's guides ask as many) */
 	if (!temporal_upscaling() || !(fraction > 0.0f))
 		return 8;
@@ -10471,6 +11001,8 @@ static void temporal_upscale(struct render_target_entry *source, short x0, short
 	pass.sharpness = (float)config_real("display.temporal_aa_sharpness");
 	pass.sharpness = pass.sharpness > 0.0f ? (pass.sharpness < 1.0f ? pass.sharpness : 1.0f) : 0.0f;
 	xgpu_backend_temporal(source->target.number, destination->target.number, &pass);
+	if (destination != source)
+		temporal_sync_dynamic_viewport(destination, pass.destination);
 	destination->target.written = ++render_target_write_serial;
 	destination->last_rendered = device.frame + 1;
 	if (destination_depth && destination_depth != depth)
@@ -10488,7 +11020,7 @@ void halo_motion_resolve(short x0, short y0, short x1, short y1, float const rep
 	struct xgpu_motion_pass pass;
 	long corners[4];
 	float width = (float)(x1 - x0), height = (float)(y1 - y0);
-	int index;
+	int index, slot;
 
 	halo_motion_objects(FALSE);
 	if (!motion.on || motion.previous_only || !(target = render_target_get(&device.back_buffer)) || !(width > 0.0f) ||
@@ -10496,9 +11028,23 @@ void halo_motion_resolve(short x0, short y0, short x1, short y1, float const rep
 		return;
 	memset(&pass, 0, sizeof(pass));
 	view_corners(target, x0, y0, x1, y1, corners);
+	slot = window < 0 ? 0 : window > 3 ? 3 : window;
+	if ((temporal.reset_mask & (1u << slot)) != 0u || !temporal.history[slot].valid ||
+		temporal.history[slot].factor != temporal.factor ||
+		temporal.history[slot].target_number != target->target.number ||
+		memcmp(temporal.history[slot].corners, corners, sizeof(corners)) != 0)
+	{
+		history = 0;
+	}
+	temporal.reset_mask &= ~(1u << slot);
+	temporal.history[slot].valid = TRUE;
+	temporal.history[slot].factor = temporal.factor;
+	temporal.history[slot].target_number = target->target.number;
+	memcpy(temporal.history[slot].corners, corners, sizeof(corners));
 	for (index = 0; index < 4; index++)
 		pass.corners[index] = (int32_t)corners[index];
-	memcpy(pass.reproject, reproject, sizeof(pass.reproject));
+	if (history)
+		memcpy(pass.reproject, reproject, sizeof(pass.reproject));
 	/* (the drawn pixels' offset from their clip positions, as normalized
 	coordinates: the screen conversion's half pixel and the jitter, x right,
 	y up) */
@@ -11684,7 +12230,7 @@ buffers are not there while another structure is loaded: its draws, in a
 record's later structure's segment, read their few vertices elsewhere
 (halo_gpu_journal_elsewhere). */
 
-#define GEOMETRY_NAMES 256
+#define GEOMETRY_NAMES 1024
 
 static struct
 {

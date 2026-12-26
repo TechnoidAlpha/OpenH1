@@ -73,6 +73,7 @@ symbols in this file:
 #include "render_enumerate.h" /* port: port/linux/game/render_enumerate.c */
 #include "rasterizer.h"
 #include "rasterizer/rasterizer_lights.h"
+#include "rasterizer/rasterizer_console_vars.h"
 #include "profile.h"
 #include "progress_bar.h"
 #include "ui_widget.h"
@@ -102,6 +103,8 @@ symbols in this file:
 #include "galaxy_sky.h" /* port: port/linux/game/galaxy_sky.c */
 #include "lt_lights.h" /* port: port/linux/game/lt_lights.c, the ray-traced lighting on */
 #include "photo_mode.h" /* port: photo mode */
+#include "theater.h" /* port: theater */
+#include "theater_cinema.h" /* port: theater cinematography & offline export */
 #include "profile_sections.h" /* port: port/linux/include/profile_sections.h */
 
 #ifdef HALO_VR
@@ -160,6 +163,9 @@ static void render_frame_player_viewed( /* port */
 
 void render_sky(
 	void);
+void render_sky_ex( /* port: Early-Z deferred sky draw in LT/PT mode */
+	boolean queue_lights,
+	boolean draw_model);
 
 /* ---------- globals */
 
@@ -505,6 +511,7 @@ static void render_window(
 	short rendered_cluster_index;
 	boolean world_ao_prepassed; /* port: (below) */
 	boolean world_ao_walked; /* port: (below) */
+	boolean defer_sky; /* port: Early-Z sky draw after opaque prepass depth */
 	float world_ao_camera[4][4]; /* port: (below) */
 
 	profile_render_window_start(TRUE);
@@ -558,7 +565,23 @@ static void render_window(
 	if (!bink_playback_in_progress())
 	{
 		build_sprite_prepare_for_window();
-		profile_scope(render_window_render_sky_section, render_sky();)
+		/* port: Wave 15A — defer visible sky rasterization until after opaque prepass writes
+		the window depth buffer so Hardware Early-Z rejects 50-85% of occluded sky/planet pixels;
+		advance animations & queue lens flares here before lights_preprocess_scene(). */
+		defer_sky = lt_lights_pass_on() &&
+			!render_preparing_frame &&
+			render.visible_sky_model != NULL &&
+			rasterizer_target == _render_target_primary &&
+			!rasterizer_camera->mirrored &&
+			!render_link_pass &&
+#ifdef HALO_VR
+			!render_vr_eye_pass && !render_vr_scope_pass &&
+#endif
+			parameters.frustum.projection_valid;
+		if (defer_sky)
+			profile_scope(render_window_render_sky_section, render_sky_ex(TRUE, FALSE);)
+		else
+			profile_scope(render_window_render_sky_section, render_sky();)
 #ifdef HALO_VR
 		if (render_vr_eye_pass)
 		{
@@ -640,6 +663,14 @@ static void render_window(
 				pass_camera[2 + axis][2] = step.k - middle.k;
 				pass_camera[2 + axis][3] = 0.0f;
 			}
+			/* port: extract current-frame 360-degree particles/systems/contrails before
+			WORLD_AO_PREPASS_BEGIN so LT2/PT reflections see this frame's & behind-camera effects */
+			if (lt_lights_pass_on())
+				world_rt_source_effects_extract(
+					&parameters.camera.position.x,
+					&parameters.camera.forward.i,
+					&parameters.camera.up.i);
+			world_ao_prepass_camera((float const (*)[4])pass_camera);
 			world_ao_prepassed = world_ao_prepass_begin();
 			world_ao_walked = world_ao_prepassed && world_ao_prepass_walked();
 			if (world_ao_prepassed && !world_ao_walked)
@@ -660,6 +691,11 @@ static void render_window(
 					(float const (*)[4])pass_camera);
 			}
 		}
+		if (defer_sky && !world_ao_walked)
+		{
+			profile_scope(render_window_render_sky_section, render_sky_ex(FALSE, TRUE);)
+			defer_sky = FALSE;
+		}
 		profile_scope(render_window_render_objects_section, render_objects();)
 		/* port: and through every model's parts */
 		profile_scope(render_window_render_enumerate_models_section, render_enumerate_models();)
@@ -667,12 +703,34 @@ static void render_window(
 		{
 			profile_scope(render_window_structure_render_preprocess_section, structure_render_preprocess();)
 		}
-		profile_scope(render_window_structure_render_lightmaps_section, structure_render_lightmaps();)
+		/* port: during the single-walk pre-pass when the material pass replaces
+		BSP lightmaps, skip the redundant structure_render_lightmaps() BSP walk
+		(never skipped in classic, check mode, debug drawing modes, render
+		marks, or render_world_ao_again replay below) */
+		if (!world_ao_walked || render_world_ao_again || render_marks_on ||
+			rasterizer_debug_options.drawing_mode != 0 /* _rasterizer_drawing_mode_normal */ ||
+			!world_rt_skip_prepass_lightmaps())
+		{
+			profile_scope(render_window_structure_render_lightmaps_section, structure_render_lightmaps();)
+		}
 		/* port: the material pass (structure_render.h) where the walk is
 		the pre-pass's too (the backend draws its draws in the pre-pass
-		alone, never as the surfaces') */
-		if (world_ao_walked)
+		alone, never as the surfaces'); Wave 21C: skip redundant D3D8 BSP
+		material submission when Mode 2 VisBuf PT owns world primary visibility */
+		if (world_ao_walked &&
+			(render_world_ao_again || render_marks_on || render_enumerating ||
+			rasterizer_debug_options.drawing_mode != 0 /* _rasterizer_drawing_mode_normal */ ||
+			rasterizer_debug_options.statistics_mode == 2 /* _rasterizer_statistics_mode_enabled */ ||
+			!world_ao_rt_scene_ready() || !world_rt_skip_prepass_lightmaps() ||
+			!halo_world_rt_pt_skip_d3d8_bsp()))
 			profile_scope(render_window_structure_render_materials_section, structure_render_materials();)
+		/* port: Wave 15A — draw deferred visible sky now against the populated opaque depth
+		buffer (Early-Z at depth == 1.0) before world_ao_prepass_end() runs LT2/PT compose */
+		if (defer_sky && world_ao_walked)
+		{
+			profile_scope(render_window_render_sky_section, render_sky_ex(FALSE, TRUE);)
+			defer_sky = FALSE;
+		}
 		/* port: (the walk drawn as the pre-pass's, then again as the
 		surfaces': above) */
 		if (world_ao_walked)
@@ -928,7 +986,7 @@ static void render_window(
 				rasterizer_camera->viewport_bounds.x1,
 				rasterizer_camera->viewport_bounds.y1);
 		}
-		if (!photo_mode_active()) /* port: photo mode */
+		if (!photo_mode_active() && !theater_suppress_game_hud()) /* port: photo mode / theater */
 		{
 		profile_scope(render_window_interface_draw_screen_section, interface_draw_screen();)
 		/* port: the HUD's Spartan link: the teammates' feeds in its top line
@@ -1059,20 +1117,22 @@ static void render_player_frame(
 	if (!render_vr_eye_pass && !render_vr_scope_pass)
 #endif
 	{
-		/* port: and the player's own body drawn in the first person, nearer
-		still, so that it cuts nothing of the body (port/linux/game/first_
-		person_legs.c) */
+		/* port: and the player's own body drawn in the first person, or a first-person
+		vehicle seat whose bulkhead sits inches from the eye in 16:9, nearer still */
 		extern real first_person_legs_near_reach(short local_player_index);
+		extern real render_seated_first_person_near_reach(short local_player_index);
 		real body = first_person_legs_near_reach(window->local_player_index);
+		real seat = render_seated_first_person_near_reach(window->local_player_index);
+		real reach = body > 0.0f && seat > 0.0f ? MIN(body, seat) : (body > 0.0f ? body : seat);
 
 		camera->z_near = render_near_clip_distance(camera, &frustum_bounds);
 		window->rasterizer_camera.z_near =
 			render_near_clip_distance(&window->rasterizer_camera, &frustum_bounds);
-		if (body > 0.0f)
+		if (reach > 0.0f)
 		{
-			camera->z_near = render_near_clip_distance_reaching(camera, &frustum_bounds, body);
+			camera->z_near = render_near_clip_distance_reaching(camera, &frustum_bounds, reach);
 			window->rasterizer_camera.z_near =
-				render_near_clip_distance_reaching(&window->rasterizer_camera, &frustum_bounds, body);
+				render_near_clip_distance_reaching(&window->rasterizer_camera, &frustum_bounds, reach);
 		}
 	}
 
@@ -1352,8 +1412,11 @@ void render_frame(
 	/* port: the ray-traced lighting decided once for the frame's drawing
 	(port/linux/game/lt_lights.c) */
 	lt_lights_pass_frame(TRUE);
-	/* port: photo mode (emits xgpu_backend_photo_mode once per frame) */
-	photo_mode_emit_stream();
+	/* port: photo mode / theater offline unbiased export (emits xgpu_backend_photo_mode once per frame) */
+	if (photo_mode_active())
+		photo_mode_emit_stream();
+	else
+		theater_cinema_emit_stream();
 	rasterizer_windows_begin();
 	/* port: debug.render_marks: the frame's map and tick
 	(port/linux/game/render_marks.c) */

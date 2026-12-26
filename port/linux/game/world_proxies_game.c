@@ -21,9 +21,11 @@ object's node matrices, read inside the frame's render_interpolation pose
 #include "objects/object_types.h"
 #include "physics/collision_bsp_definitions.h"
 #include "physics/collision_model_definitions.h"
+#include "rasterizer/rasterizer_console_vars.h"
 #include "render/render.h"
 #include "render/render_debug.h"
 #include "scenario/scenario.h"
+#include "shaders/shader_definitions.h"
 #include "tag_files/tag_groups.h"
 
 #include "object_mesh.h"
@@ -39,6 +41,9 @@ object's node matrices, read inside the frame's render_interpolation pose
 int config_boolean(char const *name);
 unsigned long config_changes(void);
 boolean render_interpolation_object_node_matrices_ro(long object_index, real_matrix4x3 const **out_matrices);
+boolean first_person_legs_wanted(long object_index);
+real_matrix4x3 const *first_person_legs_node_matrices(long object_index, real_matrix4x3 const *nodes);
+real_matrix4x3 const *first_person_legs_shadow_node_matrices(long object_index, real_matrix4x3 const *nodes);
 
 /* ---------- private code */
 
@@ -107,15 +112,125 @@ static long object_holder(long object_index)
 	return object->object.parent_object_index;
 }
 
-/* an object that occludes: drawn, not a projectile or a sound (a held
-weapon or equipment too: object_holder says which) */
+/* a shader's type (shaders.c's _shader_type_model) and model->shaders entry
+(models.c's struct model_shader_reference, 0x20 bytes) */
+enum { _world_proxies_shader_type_model = 4 };
+
+struct world_proxies_model_shader_reference
+{
+	struct tag_reference shader;
+	short permutation_index;
+	word pad;
+	long unused[3];
+};
+
+typedef char verify_world_proxies_model_shader_ref_size[
+	sizeof(struct world_proxies_model_shader_reference) == 0x20 ? 1 : -1];
+
+/* whether Halo's active-camouflage pass (rasterizer_xbox_models.c:1866) will
+actually draw any part of this object's model: only models with at least one
+_shader_type_model shader enter rasterizer_active_camouflage_draw(). */
+static int object_has_camo_model_shader(struct object_datum const *object)
+{
+	struct object_definition *definition;
+	struct model const *model;
+	long shader_index;
+
+	if (!object || object->definition_index == NONE)
+		return 0;
+	definition = object_definition_get(object->definition_index);
+	if (!definition || definition->object.model.index == NONE)
+		return 0;
+	model = model_definition_get(definition->object.model.index);
+	if (!model || !model->shaders.address || model->shaders.count <= 0)
+		return 0;
+	for (shader_index = 0; shader_index < model->shaders.count; shader_index++)
+	{
+		struct world_proxies_model_shader_reference const *ref = TAG_BLOCK_GET_ELEMENT(
+			&model->shaders,
+			shader_index,
+			struct world_proxies_model_shader_reference);
+		struct shader const *shader;
+
+		if (ref->shader.index == NONE)
+			continue;
+		shader = shader_definition_get(ref->shader.index);
+		if (shader && shader->base.type == _world_proxies_shader_type_model)
+			return 1;
+	}
+	return 0;
+}
+
+/* Unified opaque-vs-camo visibility contract matching render_objects.c:834-936,
+rasterizer_xbox_models.c:1866, and rasterizer_xbox_active_camouflage.c:550:
+  0 = not camouflaged by Halo's active-camo pass (normal opaque VisBuf + TLAS + AO)
+  1 = partially camouflaged (0 < amount < 1.0): stays in opaque VisBuf so
+      refined characters/vehicles keep their canonical refined mesh during fade/shimmer
+      while Halo's low-poly Pass 1 is suppressed on the host when refined camo is live
+  2 = fully camouflaged (amount >= 1.0): excluded from opaque VisBuf/TLAS/AO
+      (zero self-refraction, zero opaque shadows) and posed via WORLD_RT_CAMO
+      so active-camo refraction uses the exact same refined skinned mesh.
+Invariant: returns 2 (excluded from opaque VisBuf) IF AND ONLY IF Halo's
+active-camouflage renderer will actually render this object at full cloak. */
+static int object_camouflage_state(long object_index)
+{
+	struct object_datum *self = (struct object_datum *)object_try_and_get(object_index);
+	long current = object_index;
+	int depth;
+
+	if (!rasterizer_debug_options.active_camouflage_enabled || !self)
+		return 0;
+	if (!object_has_camo_model_shader(self))
+		return 0;
+	for (depth = 0; current != NONE && depth < 16; depth++)
+	{
+		struct object_datum *object = (struct object_datum *)object_try_and_get(current);
+		struct object_definition *definition;
+
+		if (!object)
+			break;
+		definition = object_definition_get(object->definition_index);
+		/* render_objects.c:844, 928-936: _object_transparency_self_occludes_bit
+		overwrites model_effect.type to _render_model_effect_type_modifier, which
+		is not active camo and is cleared to _none on all descendants. */
+		if (definition && TEST_FLAG(definition->object.flags, _object_transparency_self_occludes_bit))
+			return 0;
+		if (TEST_FLAG(_object_mask_unit, object->object.type))
+		{
+			real super_amount;
+			real amount = render_interpolation_unit_camouflage(current, &super_amount);
+
+			if (amount >= 1.0f)
+				return 2;
+			if (amount > 0.0f)
+				return 1;
+		}
+		current = object->object.parent_object_index;
+	}
+	return 0;
+}
+
+/* an object that may enter the ray-traced scene or occlude: drawn, not a
+sound scenery; projectiles only when they have a render model (grenades,
+rockets, needles — skipped by world_proxies.c's AO proxies via
+_world_proxies_source_none, drawn by world_rt.c in RT/VisBuf; a held weapon
+or equipment too: object_holder says which) */
 static boolean object_occludes(long object_index)
 {
 	struct object_datum *object = (struct object_datum *)object_try_and_get(object_index);
 
 	if (!object || TEST_FLAG(object->object.flags, _object_invisible_bit))
 		return FALSE;
-	return object->object.type != _object_type_projectile && object->object.type != _object_type_sound_scenery;
+	if (object->object.type == _object_type_sound_scenery)
+		return FALSE;
+	if (object->object.type == _object_type_projectile)
+	{
+		struct object_definition const *definition = object->definition_index != NONE ?
+			object_definition_get(object->definition_index) : NULL;
+
+		return definition && definition->object.model.index != NONE;
+	}
+	return TRUE;
 }
 
 /* a static scenery placement found among found's placements: scenery or
@@ -289,12 +404,14 @@ int world_proxies_source_definition(long definition, struct world_proxies_source
 	object_definition = object_definition_get(definition);
 	if (!object_definition || object_definition->object.model.index == NONE)
 		return FALSE;
+	source->shape_class = shape_class_of(object_definition->object.type);
+	if (source->shape_class == _world_proxies_source_none)
+		return FALSE;
 	model = model_definition_get(object_definition->object.model.index);
 	if (!model || !model->nodes.address || model->nodes.count <= 0)
 		return FALSE;
 	collision_model = object_definition->object.collision_model.index != NONE ?
 		collision_model_definition_get(object_definition->object.collision_model.index) : NULL;
-	source->shape_class = shape_class_of(object_definition->object.type);
 	source->bounding_radius = object_definition->object.bounding_radius;
 	source->bounding_center[0] = object_definition->object.bounding_offset.x;
 	source->bounding_center[1] = object_definition->object.bounding_offset.y;
@@ -414,6 +531,7 @@ long world_proxies_source_instances(struct world_proxies_source_instance *instan
 			scene[index].id);
 		instances[count].shadowless = object_shadowless(scene[index].id) ||
 			(instances[count].held && object_shadowless(instances[count].holder));
+		instances[count].camouflaged = object_camouflage_state(scene[index].id);
 		count++;
 	}
 	return count;
@@ -431,9 +549,37 @@ short world_proxies_source_nodes(long id, struct world_proxies_frame *frames, sh
 	count = (short)(object->object.node_matrices.size / (short)sizeof(real_matrix4x3));
 	if (!matrices || count <= 0)
 		return 0;
+	if (!render.camera.mirrored && object_first_person(id) && first_person_legs_wanted(id))
+	{
+		real_matrix4x3 const *shadow = first_person_legs_shadow_node_matrices(id, matrices);
+
+		if (shadow)
+			matrices = shadow;
+	}
 	count = MIN(count, maximum);
 	for (node_index = 0; node_index < count; node_index++)
 		frame_from_matrix(&matrices[node_index], &frames[node_index]);
+	return count;
+}
+
+short world_proxies_source_first_person_legs_nodes(long id, struct world_proxies_frame *frames, short maximum)
+{
+	struct object_datum *object = (struct object_datum *)object_try_and_get(id);
+	real_matrix4x3 const *matrices, *legs;
+	short count, node_index;
+
+	if (!object || render.camera.mirrored || !object_first_person(id) || !first_person_legs_wanted(id))
+		return 0;
+	matrices = object_get_node_matrices(id);
+	count = (short)(object->object.node_matrices.size / (short)sizeof(real_matrix4x3));
+	if (!matrices || count <= 0)
+		return 0;
+	legs = first_person_legs_node_matrices(id, matrices);
+	if (!legs)
+		return 0;
+	count = MIN(count, maximum);
+	for (node_index = 0; node_index < count; node_index++)
+		frame_from_matrix(&legs[node_index], &frames[node_index]);
 	return count;
 }
 

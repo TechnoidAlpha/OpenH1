@@ -80,7 +80,9 @@ float lt2_falloff(float x)
 
 #define LT2_PI 3.14159265358979
 // (xgpu_vulkan_lt2_lights_grid.h's LT2_LIGHT_GLOWING)
+#ifndef LT2_LIGHT_FLAG_GLOWING
 #define LT2_LIGHT_FLAG_GLOWING 512u
+#endif
 
 // the sphere's radius (0 a point)
 float lt2_light_sphere(Lt2Light l, Lt2LightMore m)
@@ -185,7 +187,7 @@ vec3 lt2_light_classic(Lt2Light l, Lt2LightMore m, float scale, vec3 p, vec3 n, 
 {
     vec3 to = m.gel_origin - p;
     float d2 = max(dot(to, to), 1.0e-8), range = l.position.w;
-    if (!(range > 0.0) || d2 >= range * range)
+    if (!(range > 0.0) || !(d2 < range * range))
         return vec3(0.0);
     float d = sqrt(d2), x = d / range, radius = lt2_light_sphere(l, m), s2 = radius * radius / d2;
     vec3 dir = to / d;

@@ -364,14 +364,15 @@ static const struct config_setting config_settings[] =
 		"display.supersampling." GRAPHICS_CHOOSES },
 	{ "display.temporal_aa", _config_string, TEMPORAL_AA_DEFAULT, "HALO_TEMPORAL_AA", _environment_value, _platform_all,
 		"A temporal technique over the 3D view, at any render scale (the native\n"
-		"one too): \"off\"; \"fsr\", AMD FSR 3.1's upscaler (Vulkan: Linux,\n"
-		"Windows, Android), which takes display.anti_aliasing's place and draws\n"
-		"the HUD at the display's resolution; \"dlss\", NVIDIA DLSS (DLAA at\n"
-		"render scale 1), the same way, on Vulkan with an NVIDIA GPU where the\n"
-		"game has its DLSS module (else off); \"metalfx\", Apple MetalFX's\n"
-		"temporal scaler, the same way, on Metal (macOS, iOS; else off). Not in\n"
-		"VR (docs/temporal-aa.md). Commented out: \"metalfx\" where the GPU has\n"
-		"MetalFX's temporal scaler (Apple silicon, an A14 or later), else \"off\"." },
+		"one too): \"off\"; \"fsr\", AMD FSR 4's upscaler (Vulkan: Linux,\n"
+		"Windows, on eligible AMD GPUs), which takes display.anti_aliasing's\n"
+		"place and draws the HUD at the display's resolution; \"dlss\", NVIDIA\n"
+		"DLSS (DLAA at render scale 1), the same way, on Vulkan with an NVIDIA\n"
+		"GPU where the game has its DLSS module (else off); \"metalfx\", Apple\n"
+		"MetalFX's temporal scaler, the same way, on Metal (macOS, iOS; else\n"
+		"off). Not in VR (docs/temporal-aa.md). Commented out: \"metalfx\" where\n"
+		"the GPU has MetalFX's temporal scaler (Apple silicon, an A14 or later),\n"
+		"else \"off\"." },
 	{ "display.frame_generation", _config_string, "\"off\"", "HALO_FRAME_GENERATION", _environment_value,
 		_platform_desktop,
 		"A frame generated between each two the game draws, shown between them,\n"
@@ -523,7 +524,7 @@ static const struct config_setting config_settings[] =
 		"kept in the data folder's hd_effects (port/linux/src/hd_effects.h).\n"
 		"A mod's bitmap of the same effect is drawn instead; a map's own or\n"
 		"modded effect is left as it is. false draws the maps' own bitmaps." },
-	{ "display.mcc_import", _config_boolean, "true", "HALO_MCC_IMPORT_ON", _environment_value, _platform_desktop,
+	{ "display.mcc_import", _config_boolean, "false", "HALO_MCC_IMPORT_ON", _environment_value, _platform_desktop,
 		"Draw and play what Import from MCC built from your own MCC install\n"
 		"(sharper weapon and vehicle textures, their material maps, MCC's\n"
 		"clearer English dialogue), kept in the data folder's mcc_import. A\n"
@@ -614,6 +615,11 @@ static const struct config_setting config_settings[] =
 		"SHaRC radiance cache, and DLSS Ray Reconstruction where available).\n"
 		"Requires a Vulkan GPU with hardware ray queries and\n"
 		"display.dynamic_lights \"enhanced\"; off elsewhere." },
+	{ "display.time_of_day", _config_string, "\"default\"", "HALO_TIME_OF_DAY", _environment_value, _platform_all,
+		"Path Tracing Time of Day: overrides outdoor sun elevation, warmth,\n"
+		"and physical sky atmosphere offline (or online when the host picks\n"
+		"\"players\"): \"default\", \"dawn\", \"morning\", \"noon\",\n"
+		"\"golden_hour\", \"sunset\", \"twilight\", or \"cycle\" (live sun sweep)." },
 	{ "display.setup_completed", _config_boolean, "false", "HALO_SETUP_COMPLETED", _environment_value,
 		_platform_all,
 		"Whether the first-run visual experience setup has been completed." },
@@ -666,9 +672,9 @@ static const struct config_setting config_settings[] =
 		"safe area." },
 	{ "display.menu_galaxy", _config_string, "\"auto\"", "HALO_MENU_GALAXY", _environment_value, _platform_all,
 		"The menus' galaxy sky (a screen's sky=\"galaxy\", docs/menu_screens.md),\n"
-		"Vulkan only: \"auto\" or \"stored\" draws it again over a second's frames\n"
-		"as the camera turns; \"live\" draws it whole each time; \"off\" keeps\n"
-		"ui.map's original bitmap. Other renderers keep it." GRAPHICS_CHOOSES },
+		"Vulkan only: \"auto\" (or \"live\"/\"stored\") draws the smooth live\n"
+		"particle sky; \"off\" keeps ui.map's original bitmap. Other renderers\n"
+		"keep it." GRAPHICS_CHOOSES },
 	{ "display.menu_stars_brightness", _config_real, "1.0", "HALO_MENU_STARS_BRIGHTNESS", _environment_value,
 		_platform_all,
 		"With display.menu_galaxy: the menu sky's baked stars and the galaxy's\n"
@@ -1520,6 +1526,12 @@ static const struct config_setting config_settings[] =
 		"display.overshield_effect); \"players\": not synced, each player sees\n"
 		"their own settings'. An online co-op game is always each player's own.\n"
 		"SHIELD EFFECTS in Server Setup > Player Options writes its choice here." },
+	{ "network.time_of_day", _config_string, "\"default\"", "HALO_NET_TIME_OF_DAY", _environment_value, _platform_all,
+		"Host: Path-Traced Time of Day for every player in the match:\n"
+		"\"default\" (map's own sun), \"dawn\", \"morning\", \"noon\",\n"
+		"\"golden_hour\", \"sunset\", \"twilight\", \"cycle\" (synced live sun\n"
+		"sweep), or \"players\" (each player's own display.time_of_day).\n"
+		"Locked to \"default\" in Pro 2v2 games. Changed live in Host Controls." },
 	{ "network.fire_origins", _config_boolean, "true", "HALO_NET_FIRE_ORIGINS", _environment_value, _platform_all,
 		"Host: whether a reported hit the shooter's camera had no line of sight\n"
 		"to may still count from where their machine says the shot left, when\n"
@@ -1817,6 +1829,10 @@ static const struct config_setting config_settings[] =
 	{ "controls.photo_mode", _config_string, "\"F4\"", "HALO_KEY_PHOTO_MODE", _environment_value, _platform_all,
 		"Path Tracing Photo Mode: freeze the world and fly a free camera with\n"
 		"progressive unbiased path tracing (campaign solo and demo playback only).", _scope_keyboard },
+	{ "controls.inspect", _config_string, "\"I\"", "HALO_KEY_INSPECT", _environment_value, _platform_all,
+		"Inspect weapon: play the weapon's first-person inspect (posing) animation;\n"
+		"press again to restart, or fire, melee, reload, zoom or switch weapons to\n"
+		"cancel immediately.", _scope_keyboard },
 
 	{ "game.console_log", _config_string, "\"important\"", "HALO_CONSOLE_LOG", _environment_value, _platform_all,
 		"What the game's console shows on screen of what it logs: \"important\"\n"
@@ -2051,12 +2067,7 @@ static const struct config_setting config_settings[] =
 		"(the stock game draws it on the body only): it shows as the shield\n"
 		"takes hits and fades after them; a full shield untouched shows none.\n"
 		"An overshield stays lit on the arms with display.overshield_effect.", _scope_player },
-#ifdef HALO_VR
-	/* (the VR build's on: in the headset, your body under you, port/linux/README.md "Your body") */
 	{ "display.first_person_legs", _config_boolean, "true", "HALO_FIRST_PERSON_LEGS", _environment_value, _platform_all,
-#else
-	{ "display.first_person_legs", _config_boolean, "false", "HALO_FIRST_PERSON_LEGS", _environment_value, _platform_all,
-#endif
 		"Your own legs in first person, seen looking down: your body as others\n"
 		"see it, drawn but its head and arms, moving as it moves, with its shadow.", _scope_player },
 	{ "display.overshield_effect", _config_boolean, "true", "HALO_OVERSHIELD_EFFECT", _environment_value, _platform_all,
@@ -2161,11 +2172,11 @@ static const struct config_setting config_settings[] =
 		"settings or other players' games (debug.txt names what they were\n"
 		"refused)." },
 
-	{ "demo.record", _config_boolean, "false", "HALO_DEMO_RECORD", _environment_value, _platform_all,
+	{ "demo.record", _config_boolean, "true", "HALO_DEMO_RECORD", _environment_value, _platform_all,
 		"true: record every game this computer plays or hosts (the campaign,\n"
 		"split screen, games with bots, network games it hosts) as a demo in\n"
-		"paths.data's demos/ folder: its ticks' input and what reached the game\n"
-		"from elsewhere, which plays back exactly (docs/demos.md). Off by default." },
+		"paths.data's demos/ folder for Theater playback: its ticks' input and\n"
+		"what reached the game from elsewhere, which plays back exactly (docs/demos.md)." },
 	{ "demo.keep_count", _config_integer, "20", "HALO_DEMO_KEEP_COUNT", _environment_value, _platform_all,
 		"The most demos kept: the oldest are deleted as a new one begins. Pinned\n"
 		"demos (demos/kept/) are never deleted, nor counted." },
@@ -5484,6 +5495,7 @@ static const struct
 	{ "display.rt_reflections", "true" },
 	{ "display.rt_bounce", "true" },
 	{ "display.model_detail", "\"highest\"" },
+	{ "display.soft_particles", "true" },
 };
 
 #define NUMBER_OF_CONFIG_RAY_TRACING (sizeof(config_ray_tracing) / sizeof(config_ray_tracing[0]))
@@ -5971,6 +5983,10 @@ static const struct
 	{ "network.coop_friendly_fire", { "off", "on", "shields_only", "explosives_only", NULL }, NULL },
 	{ "network.shield_effects", { "stock", "glow", "light_show", "overshield", "glow_overshield",
 		"light_show_overshield", "players", NULL }, NULL },
+	{ "network.time_of_day", { "default", "dawn", "morning", "noon", "golden_hour", "sunset",
+		"twilight", "cycle", "players", NULL }, NULL },
+	{ "display.time_of_day", { "default", "dawn", "morning", "noon", "golden_hour", "sunset",
+		"twilight", "cycle", NULL }, NULL },
 	{ "network.coop_enemies_mode", { "none", "per_player", "multiplier", NULL }, NULL },
 	{ "campaign.bigger_battles", { "off", "2x", "3x", NULL }, NULL },
 	{ "streamer.slurs", { "off", "severe", "strong", "mild", NULL }, NULL },

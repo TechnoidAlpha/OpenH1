@@ -7,14 +7,16 @@
 // - the records (five words a built instance, in built order: its given instance's index, custom index | mask << 24,
 //   offset | flags << 24, the address's low and high words), which the CPU writes
 //   only when an instance's state other than its transform changes (rt_instance_of's, the same words);
-// - the moved instances' transforms (thirteen words each: the given index, then the transform), which MOVE scatters
-//   into the transforms kept on the GPU (twelve words a given instance), before the build's own pass reads them.
+// - the moved instances' transforms (fourteen words each: the given index, the built index or 0xFFFFFFFFu when not
+//   patching the persistent instance buffer in place, then the twelve transform words), which MODE 1 scatters into
+//   the transforms kept on the GPU and, when patching moved instances only, directly into the persistent device-local
+//   instance buffer in the same single dispatch (skipping MODE 0 entirely).
 // Words are copied as words (never as floats), so the instances are bit for bit the CPU's: the same tree, the same
 // order, every hit's instance index, custom index and transform the same.
 
 layout(local_size_x = 64) in;
 
-// (0: the build's instances from the records and the kept transforms; 1: MOVE)
+// (0: the build's instances from the records and the kept transforms; 1: MOVE / in-place patch)
 layout(constant_id = 0) const uint MODE = 0u;
 
 // the upload (the scene's own, written by the CPU before the submission): four words (the moves' count, the built
@@ -23,12 +25,12 @@ layout(set = 0, binding = 0, std430) readonly buffer Upload
 {
     uint words[];
 } upload;
-// the given instances' transforms, twelve words each (the moves since the last build scattered in by MOVE)
+// the given instances' transforms, twelve words each (the moves since the last build scattered in by MODE 1)
 layout(set = 0, binding = 1, std430) buffer Transforms
 {
     uint words[];
 } transforms;
-// the scene's instances
+// the persistent device-local scene instance buffer (sixteen words a built instance)
 layout(set = 0, binding = 2, std430) writeonly buffer Scene
 {
     uint words[];
@@ -42,9 +44,25 @@ void main()
     {
         if (index >= upload.words[0])
             return;
-        uint at = upload.words[3] + index * 13u, given = upload.words[at];
-        for (uint word = 0u; word < 12u; word++)
-            transforms.words[given * 12u + word] = upload.words[at + 1u + word];
+        uint at = upload.words[3] + index * 14u;
+        uint given = upload.words[at];
+        uint built = upload.words[at + 1u];
+        uint given_at = given * 12u;
+        if (built != 0xFFFFFFFFu)
+        {
+            uint out_at = built * 16u;
+            for (uint word = 0u; word < 12u; word++)
+            {
+                uint v = upload.words[at + 2u + word];
+                transforms.words[given_at + word] = v;
+                scene.words[out_at + word] = v;
+            }
+        }
+        else
+        {
+            for (uint word = 0u; word < 12u; word++)
+                transforms.words[given_at + word] = upload.words[at + 2u + word];
+        }
         return;
     }
     if (index >= upload.words[1])

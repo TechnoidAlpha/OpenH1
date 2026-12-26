@@ -233,11 +233,15 @@ def test_depth_copies_drawn(tmp_path):
         start = text.index(signature)
         return text[start:text.index("\n}\n", start)]
 
-    for function in ("static struct xgpu_vulkan_image *target_depth_sampled(", "static uint32_t prepass_prime_begin(",
-                     "static void prepass_prime_end("):
+    for function, call in (
+        ("static struct xgpu_vulkan_image *target_depth_sampled(", "depth_copy_make("),
+        ("static uint32_t prepass_prime_begin(", "depth_copy_make_ex("),
+        ("static void prepass_prime_end(", "depth_copy_make_ex("),
+    ):
         assert "xgpu_vulkan_image_copy_depth" not in body(function)
-        assert "depth_copy_make(" in body(function)
-    make = body("static int depth_copy_make(")
+        assert call in body(function)
+    assert "depth_copy_make_ex(" in body("static int depth_copy_make(")
+    make = body("static int depth_copy_make_ex(")
     assert make.count("xgpu_vulkan_image_copy_depth") == 1
     assert "source->depth_or_layers <= 1" in make and "targets_bind();" in make
     pipeline = body("static int depth_copy_pipeline(")
@@ -281,9 +285,10 @@ def test_contact_shadows_skip_the_first_person_weapon(tmp_path):
     assert "draw.textures[2].kind = XGPU_VULKAN_IMAGE_2D_STENCIL;" in contact
     assert "xgpu_vulkan_image_copy_stencil(target->image, copy)" in \
         body(stream, "static struct xgpu_vulkan_image *target_stencil_sampled(")
-    core = (ROOT / "port/linux/vulkan/xgpu_vulkan.c").read_text()
-    assert "sampled == VIEW_STENCIL ? VK_IMAGE_ASPECT_STENCIL_BIT :" in core
-    assert "view_make(image, VK_IMAGE_VIEW_TYPE_2D, 0, 1, VIEW_STENCIL)" in body(core, "static int texture_images(")
+    resources = (ROOT / "port/linux/vulkan/xgpu_vulkan_resources.c").read_text()
+    passes = (ROOT / "port/linux/vulkan/xgpu_vulkan_passes.c").read_text()
+    assert "sampled == VIEW_STENCIL ? VK_IMAGE_ASPECT_STENCIL_BIT :" in resources
+    assert "view_make(image, VK_IMAGE_VIEW_TYPE_2D, 0, 1, VIEW_STENCIL)" in body(passes, "static int texture_images(")
 
 
 def _native_cc():
@@ -379,6 +384,8 @@ def test_only_the_texture_stages_that_changed_are_looked_up_again(tmp_path):
 typedef uint64_t VkSampler;
 #define VK_NULL_HANDLE 0
 #define TEXTURES_ALL ((1u << XGPU_STREAM_TEXTURE_STAGES) - 1)
+#define XGPU_SPIRV_BINDING_NORMAL_MAP 4
+#define XGPU_SPIRV_BINDING_ORM_MAP 5
 #define D3DFORMAT_FORMAT_MASK 0x0000ff00u
 #define D3DFORMAT_FORMAT_SHIFT 8
 enum { _source_none, _source_texture, _source_target };
@@ -409,7 +416,7 @@ static struct
 } stream;
 /* (M3: the composed view's state, which another window's targets end, and
 its colour's while another's draws come between its own) */
-static struct { int composed, owned; uint32_t away_color; int away, away_composed, away_owned; } material;
+static struct { int composed, owned, pt_deferred; uint32_t away_color; int away, away_composed, away_owned; } material;
 /* (the deferred decals' run, which a set of the same targets keeps open) */
 static struct { int run, drawing, making; struct xgpu_vulkan_image *depth; } decal;
 static struct xgpu_vulkan_image images[4];
@@ -444,6 +451,7 @@ static void depth_copy_prepare(void) { }
 #define UNIFORMS_DIRTY_SAMPLERS 1u
 static void coalesced_draw_flush(void) { }
 static void glass_batch_flush(void) { }
+static void pt_deferred_flush(void) { }
 static int xgpu_vulkan_clear_prepare(int parts) { (void)parts; return 1; }
 """ + set_textures + bind + set_targets + r"""
 static void set(struct host_render_texture_stage stages[XGPU_STREAM_TEXTURE_STAGES])

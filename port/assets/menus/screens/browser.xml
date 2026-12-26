@@ -48,6 +48,7 @@ rows of two lines, one search at the top and the footer's buttons. -->
 		<pair label="PLAYERS" value="{browser.panel.players}" when="pointer"/>
 		<pair label="PING" value="{browser.panel.ping}" when="pointer"/>
 		<text text="{browser.panel.status}" lines="3" touch-lines="4"/>
+		<button key="accept" label="PARTY &amp; MORE" if="browser.more" do="open host"/>
 		<button key="accept" label="JOIN GAME" if="browser.joinable" do="browser join"/>
 	</panel>
 	<buttons>

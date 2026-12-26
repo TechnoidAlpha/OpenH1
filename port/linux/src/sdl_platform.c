@@ -133,7 +133,11 @@ void halo_loading_begin(void)
 		halo_loading_scene();
 		loading_presentation_active = 1;
 		halo_load_trace("loading.request", "begin");
-		xgpu_backend_loading_mode(1);
+		/* Keep the iconic Halo loading sweep animating across the ring, "LOADING...",
+		and "PREPARING SHADERS" captions instead of parking the beam at low progress
+		(which left only the left-side planet dimly lit on a black screen during cold
+		shader compilation). Real progress still drives the monks' chant and completion. */
+		xgpu_backend_loading_mode(0);
 		xgpu_backend_loading_progress(0.0f);
 		xgpu_backend_loading(1);
 		/* (the monks' chant under it, swelling with the load's progress) */
@@ -626,6 +630,7 @@ static BOOL scoreboard_pointer_offered;
 static struct platform_ui_pointer scoreboard_pointer;
 #endif
 static BOOL scoreboard_pointer_active;
+extern int theater_cursor_active(void);
 
 /* debug keyboard queue */
 #define KEYSTROKE_QUEUE_SIZE 64
@@ -3837,7 +3842,7 @@ static void scoreboard_pointer_stop(void)
 		return;
 	scoreboard_pointer_active = FALSE;
 	memset(&scoreboard_pointer, 0, sizeof(scoreboard_pointer));
-	platform_mouse_capture(!input_state.mouse_released && !input_state.ui_pointer);
+	platform_mouse_capture(!input_state.mouse_released && !input_state.ui_pointer && !theater_cursor_active());
 }
 
 BOOL platform_scoreboard_pointer(BOOL offered, struct platform_ui_pointer *pointer)
@@ -4621,7 +4626,7 @@ void platform_pump_events(void)
 			{
 				input_state.mouse_released = !input_state.mouse_released;
 				platform_mouse_capture(!input_state.mouse_released && !input_state.ui_pointer &&
-					!scoreboard_pointer_active);
+					!scoreboard_pointer_active && !theater_cursor_active());
 			}
 #ifndef HALO_ANDROID
 			/* F11 switches between fullscreen and the window (SDL keeps the
@@ -4633,6 +4638,9 @@ void platform_pump_events(void)
 #endif
 			break;
 		case SDL_EVENT_MOUSE_MOTION:
+			input_state.mouse_x = event.motion.x;
+			input_state.mouse_y = event.motion.y;
+			input_state.mouse_pos_valid = TRUE;
 #ifndef HALO_ANDROID
 #ifdef PLATFORM_MENU_CURSOR
 			/* (not the warp to the middle as a menu opens) */
@@ -4672,6 +4680,9 @@ void platform_pump_events(void)
 			break;
 		case SDL_EVENT_MOUSE_BUTTON_DOWN:
 		case SDL_EVENT_MOUSE_BUTTON_UP:
+			input_state.mouse_x = event.button.x;
+			input_state.mouse_y = event.button.y;
+			input_state.mouse_pos_valid = TRUE;
 #ifndef HALO_ANDROID
 			if (test_menu_mouse_ignored(event.button.which))
 				break;
@@ -4846,7 +4857,7 @@ void platform_pump_events(void)
 			look_at_clipboard = TRUE;
 			/* (Android drops the pointer capture when the app leaves the
 			foreground; take it back, as the desktop builds do) */
-			if (!input_state.mouse_released && !input_state.ui_pointer && !scoreboard_pointer_active)
+			if (!input_state.mouse_released && !input_state.ui_pointer && !scoreboard_pointer_active && !theater_cursor_active())
 				platform_mouse_capture(TRUE);
 			break;
 #if defined(HALO_ANDROID) || defined(HALO_IOS)
@@ -4929,7 +4940,7 @@ void platform_pump_events(void)
 	}
 #ifdef PLATFORM_MOUSE_WARP
 	if (mouse_warp_capture && mouse_needs_warp && !input_state.ui_pointer &&
-		!scoreboard_pointer_active && !input_state.mouse_released)
+		!scoreboard_pointer_active && !input_state.mouse_released && !theater_cursor_active())
 	{
 		int width = 0, height = 0;
 
@@ -5151,7 +5162,7 @@ void platform_ui_pointer_set_active(BOOL active)
 	memset(input_state.mouse_buttons, 0, sizeof(input_state.mouse_buttons));
 	memset(mouse_buttons_pressed, 0, sizeof(mouse_buttons_pressed));
 	pthread_mutex_unlock(&input_lock);
-	platform_mouse_capture(!active && !input_state.mouse_released);
+	platform_mouse_capture(!active && !input_state.mouse_released && !theater_cursor_active());
 #ifdef PLATFORM_MENU_CURSOR
 	menu_cursor_show(!active || !menu_cursor_controller);
 #endif
@@ -5254,7 +5265,7 @@ void platform_ui_pointer_set_active(BOOL active)
 	/* a physical mouse: captured for the aim while playing, freed for the
 	menus (its pointer shows there, as it does on the desktop) */
 	if (changed)
-		platform_mouse_capture(!active && !input_state.mouse_released);
+		platform_mouse_capture(!active && !input_state.mouse_released && !theater_cursor_active());
 }
 
 BOOL platform_ui_pointer_read(struct platform_ui_pointer *pointer)

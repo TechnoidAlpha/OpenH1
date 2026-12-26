@@ -1,0 +1,242 @@
+// LT2_SKY_ATMO_VIEW.COMP
+//
+// Hillaire (EGSR 2020) Sky-View LUT (256x128 RGBA16F -> LT2_IMAGE_SKY_VIEW).
+// 32-step exponential integration of Rayleigh + Cornette-Shanks Mie + isotropic
+// multi-scattering from camera altitude, softly harmonized with Halo's active
+// 'sky ' tag mood (ambient_tint, horizon_fog_color, night_factor).
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "lt2_common.glsl"
+#include "lt2_sky_atmo_common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+void main()
+{
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 sz = imageSize(lt2_float_out[LT2_IMAGE_SKY_VIEW]);
+    if (p.x >= sz.x || p.y >= sz.y)
+        return;
+
+    SkyAtmoParams atmo = sky_atmo_load();
+    vec2 uv = (vec2(p) + 0.5) / vec2(sz);
+    vec3 dir = sky_atmo_uv_to_view_dir(uv);
+
+    vec3 cam_pos = vec3(0.0, 0.0, SKY_ATMO_R_PLANET + SKY_ATMO_CAMERA_ALT);
+    // Clamp march elevation strictly above the curved-planet limb dip (-sqrt(2*h/R) ~ -0.005)
+    // so there is zero C0 discontinuity right at the horizon where finite ocean/terrain meshes meet the skybox.
+    vec3 march_dir = dir;
+    if (dir.z < 0.002)
+        march_dir = normalize(vec3(dir.x, dir.y, 0.002));
+
+    float t_ground = sky_atmo_ray_sphere_nearest(cam_pos, march_dir, SKY_ATMO_R_PLANET);
+    float t_top = sky_atmo_ray_sphere_nearest(cam_pos, march_dir, SKY_ATMO_R_TOP);
+    float t_max = (t_ground > 0.0) ? min(t_ground, t_top) : t_top;
+    t_max = max(t_max, 0.01);
+
+    vec3 sun_dir = atmo.sun_dir;
+    bool has_sun = (atmo.enabled_flags & SKY_ATMO_FLAG_HAS_SUN) != 0u;
+    float cos_theta = dot(march_dir, sun_dir);
+    float phase_r = sky_atmo_phase_rayleigh(cos_theta);
+    float phase_m = sky_atmo_phase_mie(cos_theta, atmo.mie_g);
+
+    uint biome = sky_atmo_biome(atmo);
+    vec3 mie_tint = sky_atmo_mie_tint(atmo);
+    vec3 ground_albedo = sky_atmo_ground_albedo(atmo);
+    // Physical delta over lt2_sky_atmo_multiscatter.comp's baseline ground albedo (0.22, 0.24, 0.21):
+    // snow (+0.54..+0.69) lifts arctic lower-sky bounce; arid sandstone (+0.26,+0.07,-0.02) adds warm
+    // desert canyon ground scatter; automatically vanishes at night as exposure -> 0.006.
+    vec3 delta_albedo = ground_albedo - vec3(0.22, 0.24, 0.21);
+    vec3 T_sun_ground = (has_sun && sun_dir.z > 0.0)
+        ? sky_atmo_sample_transmittance(SKY_ATMO_R_PLANET + 0.01, clamp(sun_dir.z, 0.0, 1.0))
+        : vec3(0.0);
+
+    const int STEPS = 32;
+    vec3 L_sun = vec3(0.0);
+    vec3 throughput = vec3(1.0);
+    float prev_t = 0.0;
+
+    for (int i = 0; i < STEPS; i++)
+    {
+        // Quadratic step distribution concentrates precision near the dense lower atmosphere
+        float u1 = float(i + 1) / float(STEPS);
+        float next_t = t_max * (u1 * u1);
+        float mid_t = 0.5 * (prev_t + next_t);
+        float dt = next_t - prev_t;
+        prev_t = next_t;
+
+        vec3 sp = cam_pos + march_dir * mid_t;
+        float sr = length(sp);
+        vec3 up = sp / max(sr, 1.0e-5);
+        float mu_sun = dot(up, sun_dir);
+
+        vec3 rayleigh_s, ext;
+        float mie_s;
+        float h_km = max(sr - SKY_ATMO_R_PLANET, 0.0);
+        sky_atmo_medium(h_km, atmo, rayleigh_s, mie_s, ext);
+        vec3 mie_s_rgb = vec3(mie_s) * mie_tint;
+
+        vec3 step_T = exp(-ext * dt);
+        vec3 s_int = (vec3(1.0) - step_T) / max(ext, vec3(1.0e-7));
+
+        vec3 in_scatter = vec3(0.0);
+        if (has_sun)
+        {
+            vec3 psi_ms = sky_atmo_sample_multiscatter(sr, mu_sun);
+            if (mu_sun > 0.0)
+            {
+                float h_atten = exp(-h_km * 0.16);
+                vec3 psi_ground_delta = delta_albedo * T_sun_ground *
+                    (mu_sun * (1.0 / (2.0 * SKY_ATMO_PI)) * h_atten);
+                psi_ms = max(psi_ms + psi_ground_delta, vec3(0.0));
+            }
+            in_scatter += (rayleigh_s + mie_s_rgb) * psi_ms;
+            if (!sky_atmo_hits_ground(sr, mu_sun))
+            {
+                vec3 T_sun = sky_atmo_sample_transmittance(sr, mu_sun);
+                in_scatter += (rayleigh_s * phase_r + mie_s_rgb * phase_m) * T_sun;
+            }
+        }
+        L_sun += throughput * in_scatter * s_int;
+        throughput *= step_T;
+    }
+
+    vec3 sun_col = sky_atmo_effective_sun_color(atmo);
+    float exposure = sky_atmo_sun_exposure(atmo);
+    vec3 sky_L = L_sun * sun_col * exposure;
+
+    // Physical twilight / starlit night airglow + Rayleigh night-horizon gradient
+    // Anchored to Halo's outdoor_ambient_radiosity so night levels (a50, b40, c40, d20)
+    // keep their exact iconic indigo/cyan/twilight mood without going pitch black.
+    float airmass = 1.0 / (max(dir.z, 0.0) + 0.16);
+    float horizon_glow = clamp((airmass - 0.85) / 5.4, 0.0, 1.0);
+    vec3 amb = max(atmo.ambient_tint, vec3(0.0));
+    float amb_lum = sky_atmo_luma(amb);
+    vec3 amb_chroma = amb_lum > 1.0e-4 ? (amb / amb_lum) : vec3(0.45, 0.65, 1.0);
+
+    if (atmo.night_factor > 0.01 || !has_sun)
+    {
+        float nf = has_sun ? atmo.night_factor : max(atmo.night_factor, 0.45);
+        // Deep starlit midnight dome (a50, b40, c40): dark indigo zenith (~0.005) with subtle
+        // moody horizon glow (~0.025) so night maps unmistakably read as nighttime with bright stars.
+        float deep_night = smoothstep(0.55, 0.88, nf);
+        float night_base = mix(clamp(atmo.ambient_power * 0.14, 0.010, 0.11),
+                               clamp(atmo.ambient_power * 0.055, 0.004, 0.028), deep_night);
+        vec3 zenith_night = amb_chroma * (night_base * 0.22);
+        vec3 horiz_night = mix(amb_chroma * night_base * 1.05, atmo.horizon_fog_color * mix(0.65, 0.35, deep_night), 0.40);
+        vec3 L_night = mix(zenith_night, horiz_night, pow(horizon_glow, 1.15));
+        // Subtle moonlight halo if a moon directional light is present at night (never blinding!)
+        if (has_sun && sun_dir.z > -0.05)
+        {
+            float moon_glow = pow(max(cos_theta, 0.0), 10.0) * 0.09 + pow(max(cos_theta, 0.0), 72.0) * 0.24;
+            L_night += sun_col * (night_base * moon_glow * smoothstep(-0.05, 0.15, sun_dir.z));
+        }
+        sky_L += L_night * nf;
+    }
+
+    // Preserve Halo's signature per-level mood palette + archetype horizon drama:
+    // - TROPICAL (b30/a30): rich cobalt-cerulean zenith + warm sunlit cream-gold low horizon.
+    // - DESERT (bloodgulch): crisp arid sky + warm terracotta-amber dust horizon.
+    // - TWILIGHT (a50): deep royal indigo zenith + moody violet-magenta twilight horizon.
+    // - ALPINE (b40/c40): freezing steel-blue/midnight indigo night.
+    // - SWAMP (c20): wet green-grey overcast mist.
+    uint arch = sky_atmo_archetype(atmo);
+    if (amb_lum > 1.0e-4)
+    {
+        float sky_lum = sky_atmo_luma(sky_L);
+        float c_max = max(amb_chroma.r, max(amb_chroma.g, amb_chroma.b));
+        float c_min = min(amb_chroma.r, min(amb_chroma.g, amb_chroma.b));
+        float amb_sat = (c_max > 1.0e-4) ? ((c_max - c_min) / c_max) : 0.0;
+        float harmony = 0.14;
+        harmony = max(harmony, smoothstep(0.18, 0.72, atmo.night_factor) * 0.68);
+        harmony = max(harmony, smoothstep(0.35, 0.75, amb_sat) * smoothstep(0.10, 0.55, atmo.night_factor) * 0.78);
+        if ((atmo.enabled_flags & SKY_ATMO_FLAG_OVERCAST) != 0u)
+            harmony = max(harmony, 0.52);
+        vec3 harmonized = mix(sky_L, amb_chroma * sky_lum, harmony);
+        sky_L = max(harmonized, vec3(0.0));
+    }
+
+    // Subtle dusk horizon glow on explicit twilight skies (a50 dusk; restrained on deep starlit nights).
+    // Daytime coastal/arid/arctic/woodland horizons now emerge directly from physical Rayleigh + Mie
+    // aerosol optics and biome ground-albedo multiple scattering above (zero fake color-grading bands!).
+    if (arch == SKY_ATMO_ARCH_TWILIGHT)
+    {
+        float low_band = (1.0 - smoothstep(0.01, 0.24, dir.z)) * smoothstep(-0.08, 0.02, dir.z);
+        float sl = sky_atmo_luma(sky_L);
+        vec3 dusk_h = vec3(1.25, 0.72, 1.22) * sl;
+        sky_L = mix(sky_L, dusk_h, low_band * mix(0.36, 0.18, smoothstep(0.55, 0.90, atmo.night_factor)));
+    }
+
+    // High-dynamic-range photographic shoulder preserves crisp zenith-to-horizon contrast &
+    // luminous solar aureole for both the visible skybox and HDR path-tracer reflections/GI bounce,
+    // softly compressing only extreme grazing sun-side Mie peaks (> 2.4).
+    float sl_all = sky_atmo_luma(sky_L);
+    if (sl_all > 2.40)
+    {
+        float comp_all = 2.40 + (sl_all - 2.40) / (1.0 + (sl_all - 2.40) * 0.45);
+        sky_L *= comp_all / sl_all;
+    }
+
+    // Seamless, physically-stratified horizon dissolve (zero abrupt grey razor-line cutoff!):
+    // Replaces the narrow 1.8-degree flat-fog strip with a smooth exponential angular mist profile
+    // scaled by biome aerosol thickness while keeping directional sun-side Mie scatter alive to dir.z = 0.
+    float fog_lum = sky_atmo_luma(atmo.horizon_fog_color);
+    float day_w = 1.0 - smoothstep(0.18, 0.72, atmo.night_factor);
+    bool heavy_mood = (atmo.enabled_flags & SKY_ATMO_FLAG_OVERCAST) != 0u ||
+        biome == SKY_ATMO_BIOME_SWAMP || biome == SKY_ATMO_BIOME_VOLCANIC ||
+        atmo.night_factor >= 0.55 || atmo.fog_density >= 0.68;
+
+    if (atmo.fog_density > 0.01 && fog_lum > 1.0e-4)
+    {
+        float h_el = max(dir.z, 0.0);
+        float h_scale = 0.055;
+        if (biome == SKY_ATMO_BIOME_COASTAL)
+            h_scale = 0.058;
+        else if (biome == SKY_ATMO_BIOME_ARID)
+            h_scale = 0.074;
+        else if (biome == SKY_ATMO_BIOME_ARCTIC)
+            h_scale = 0.042;
+        else if (biome == SKY_ATMO_BIOME_WOODLAND)
+            h_scale = 0.058;
+        if (heavy_mood)
+            h_scale = 0.080 + 0.065 * clamp(atmo.fog_density, 0.0, 1.0);
+
+        float h_exp = exp(-h_el / h_scale) * smoothstep(-0.14, 0.0, dir.z);
+        float sun_side = pow(max(cos_theta, 0.0), 3.0) * day_w;
+
+        // Keep sun-side directional luminance & marine/dust scatter alive all the way to the sea horizon:
+        // blend chromaticity smoothly toward Halo's authored horizon fog without collapsing into flat grey.
+        float max_anchor = heavy_mood
+            ? clamp(0.45 + 0.45 * atmo.fog_density, 0.45, 0.88)
+            : clamp(0.22 + 0.28 * atmo.fog_density, 0.22, 0.44);
+        float fog_w = h_exp * max_anchor * (1.0 - 0.30 * sun_side);
+
+        vec3 fog_col = atmo.horizon_fog_color;
+        if (!heavy_mood)
+        {
+            // Match physical horizon radiance smoothly so distant sunlit sea-mist / canyon dust glows
+            // with the sun rather than dropping into a dark grey stripe beneath the Rayleigh dome.
+            float phys_l = sky_atmo_luma(sky_L);
+            float target_l = mix(fog_lum, max(phys_l, fog_lum), 0.65 + 0.25 * sun_side);
+            fog_col = fog_col * (target_l / max(fog_lum, 1.0e-4));
+            fog_col = mix(fog_col, sky_L, 0.30 * sun_side);
+        }
+        sky_L = mix(sky_L, fog_col, clamp(fog_w, 0.0, 0.90));
+    }
+
+    // Physical biome lower-hemisphere bounce: begin smoothly below -0.055 so finite ocean edges (b30)
+    // dissolve continuously into sunlit marine sea-mist rather than hitting a stark brown bar at dir.z = 0.
+    if (dir.z < -0.055)
+    {
+        float down = smoothstep(-0.055, -0.45, dir.z);
+        vec3 lower_albedo = (biome == SKY_ATMO_BIOME_COASTAL) ? vec3(0.08, 0.19, 0.28) : ground_albedo;
+        vec3 sun_irrad = has_sun ? (sun_col * T_sun_ground * (max(sun_dir.z, 0.0) * exposure * 0.095)) : vec3(0.0);
+        vec3 amb_irrad = max(atmo.ambient_tint, vec3(0.0)) * clamp(atmo.ambient_power * 0.22, 0.02, 0.45);
+        vec3 phys_ground = lower_albedo * (sun_irrad + amb_irrad);
+        vec3 night_ground = fog_lum > 1.0e-4 ? (atmo.horizon_fog_color * 0.42) : (sky_L * 0.35);
+        vec3 ground_col = mix(night_ground, phys_ground, day_w * (heavy_mood ? 0.45 : 0.90));
+        sky_L = mix(sky_L, ground_col, down);
+    }
+
+    imageStore(lt2_float_out[LT2_IMAGE_SKY_VIEW], p, vec4(max(sky_L, vec3(0.0)), 1.0));
+}

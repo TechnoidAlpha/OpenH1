@@ -1,0 +1,234 @@
+// LT2_REFLECT_GLASS_SHADE_BSP.COMP
+//
+// Wave 17A Stage 2A: Indirect Wave32 shading for compacted BSP hits in 1x1 glass reflections.
+// Zero primary reflection ray, zero material_model/instance_colours, zero classic bake/probes,
+// zero shadow rays inside BSP shading, and workgroup-compacted 4-way coherent leader evaluation
+// for additive glow & effects along native 1x1 glass reflection rays.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_ballot : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+#define LT2_OWN ivec4 rectangle; ivec4 block; ivec4 viewport;
+#define MATERIAL_SECONDARY_FAST
+#define LT2_REFLECT_BSP_ONLY
+#define LT2_REFLECT_PT_ONLY
+#define LT2_REFLECT_GLASS_FAST
+#define LT2_EFFECTS_NO_PROBES
+#include "lt2_common.glsl"
+#include "lt2_reflect.glsl"
+#include "pt_display.glsl"
+#define RWF_GLASS
+#include "lt2_reflect_wf_common.glsl"
+#include "lt2_reflect_bsp_sharc.glsl"
+
+layout(local_size_x = 64, local_size_y = 1) in;
+
+shared uvec4 s_ldr_meta[16];
+shared uint s_ldr_slot[16];
+shared uint s_fx_count;
+shared vec4 s_fx_orig_t[64];
+shared vec4 s_fx_dir_cx[64];
+shared float s_fx_cy[64];
+shared vec3 s_fx_glow[64];
+shared vec4 s_fx_eff[64];
+
+void main()
+{
+    uint max_slots = uint(own.block.x);
+    uint total = min(lt2_buffers[RWF_BUF_COUNTS].words[RWF_HDR_BSP + 3u], max_slots);
+    uint lid = gl_LocalInvocationID.x;
+    uint task = (gl_WorkGroupID.y * 65535u + gl_WorkGroupID.x) * 64u + lid;
+    bool active_task = task < total;
+
+    bool integrated = (own.block.y & 4) != 0;
+    bool temporal_glass = (own.block.y & 8) != 0;
+    bool full_1x1 = (own.block.y & 1024) != 0;
+    bool want_glow = (pass.scene_at.w != 0u) && !integrated;
+    bool want_fx = (pass.lane[LT2_LANE_EFFECTS].x != 0u);
+    bool coalesce_fx = full_1x1 && (want_glow || want_fx);
+    bool coalesce_pair = !full_1x1 && (want_glow || want_fx);
+
+    if (!coalesce_fx && !coalesce_pair && !active_task)
+        return;
+
+    float px_ang = lt2_pixel_angle(float(own.viewport.z - own.viewport.x)) * (full_1x1 ? 1.0 : 2.0);
+
+    vec3 p = vec3(0.0);
+    float t_hit = 0.0;
+    vec3 l = vec3(0.0, 0.0, 1.0);
+    uint l_pack = 0u;
+    uint px_pack = 0u;
+    ivec2 pixel = ivec2(0);
+    vec3 through = vec3(1.0);
+    uint quad_mask = 0u;
+    float cut_alpha = 0.0;
+    vec3 origin = vec3(0.0);
+    vec2 refl_cone = vec2(0.0);
+    vec3 behind = vec3(0.0);
+
+    if (active_task)
+    {
+        uint rb = task * 8u;
+        uint hb = task * 6u;
+        p = vec3(
+            uintBitsToFloat(lt2_buffers[RWF_BUF_RAYS].words[rb + 0u]),
+            uintBitsToFloat(lt2_buffers[RWF_BUF_RAYS].words[rb + 1u]),
+            uintBitsToFloat(lt2_buffers[RWF_BUF_RAYS].words[rb + 2u]));
+        t_hit = uintBitsToFloat(lt2_buffers[RWF_BUF_RAYS].words[rb + 3u]);
+        l_pack = lt2_buffers[RWF_BUF_RAYS].words[rb + 4u];
+        l = lt2_unfold(unpackSnorm2x16(l_pack));
+        px_pack = lt2_buffers[RWF_BUF_RAYS].words[rb + 5u];
+        pixel = ivec2(int(px_pack & 0xFFFFu), int(px_pack >> 16u));
+        through = rwf_unpack_rgb9e5(lt2_buffers[RWF_BUF_RAYS].words[rb + 6u]);
+        uint raw_meta = lt2_buffers[RWF_BUF_RAYS].words[rb + 7u];
+        quad_mask = (raw_meta >> 24u) & 0xFu;
+        cut_alpha = float(raw_meta >> 28u) * (0.30 / 15.0);
+
+        uint sbt_geom = lt2_buffers[RWF_BUF_HITS].words[hb + 2u];
+        Committed c;
+        c.t = t_hit;
+        c.custom = 0;
+        c.geometry = int(sbt_geom >> 16u);
+        c.sbt = sbt_geom & 0xFFFFu;
+        c.primitive = lt2_buffers[RWF_BUF_HITS].words[hb + 0u];
+        c.instance = lt2_buffers[RWF_BUF_HITS].words[hb + 1u];
+        c.barycentrics = vec2(
+            uintBitsToFloat(lt2_buffers[RWF_BUF_HITS].words[hb + 3u]),
+            uintBitsToFloat(lt2_buffers[RWF_BUF_HITS].words[hb + 4u]));
+        c.to_world = mat4x3(1.0);
+
+        vec3 to_p = p - pass.camera[0].xyz;
+        float glass_dist = length(to_p);
+        float wide = px_ang * glass_dist;
+        vec3 v = glass_dist > 1.0e-6 ? (to_p / glass_dist) : vec3(0.0, 0.0, -1.0);
+        vec3 m = l - v;
+        vec3 n = dot(m, m) > 1.0e-8 ? normalize(m) : -v;
+        origin = p + n * lt2_ray_lift(wide);
+        float bump_alpha = clamp(cut_alpha * 0.65, 0.0, 0.18);
+        refl_cone = vec2(wide, px_ang + 2.0 * bump_alpha);
+
+        uint refl_flags = pass.lane[LT2_LANE_REFLECT].z;
+        if ((own.block.y & 2) != 0 && lt2_buffers[LT2_BUFFER_OWN_DIRECT].words[13] == 0u)
+            refl_flags &= ~LT2_REFLECT_SUN_AT_HIT;
+        if (integrated)
+            refl_flags = (refl_flags | LT2_REFLECT_INTEGRATED) & ~LT2_REFLECT_LIGHT_SHADOWS;
+        if (temporal_glass)
+            refl_flags |= LT2_REFLECT_GLASS_TEMPORAL;
+
+        lt2_reflect_alpha = bump_alpha;
+        material_secondary_diffuse = true;
+        behind = reflect_bsp_shade(origin, l, refl_cone, refl_flags, bump_alpha, c, through, REFLECT_BSP_CFG_GLASS);
+    }
+
+    vec3 glow = vec3(0.0);
+    vec4 effects = vec4(0.0, 0.0, 0.0, 1.0);
+    if (coalesce_fx)
+    {
+        // Workgroup-compacted 4-way coherent leader evaluation for native 1x1 glow & effects:
+        // lt2_reflect_glass_trace compacts 8x8 tiles in row-major order, so 4 consecutive tasks
+        // typically form a coherent 4x1 glass span. Compacting leaders into lanes 0..fx_n-1
+        // (~16 lanes) lets Warp 1 bypass both TLAS walks and lt2_vol_effects_along completely,
+        // while depth/angle discontinuities automatically keep exact 1x1 rays.
+        uint grp = lid >> 2u;
+        bool is_ldr = (lid & 3u) == 0u;
+        if (lid == 0u)
+            s_fx_count = 0u;
+        if (is_ldr)
+            s_ldr_meta[grp] = uvec4(px_pack, l_pack, floatBitsToUint(t_hit), active_task ? 1u : 0u);
+        barrier();
+
+        bool reuse_ldr = false;
+        if (active_task && !is_ldr)
+        {
+            uvec4 lm = s_ldr_meta[grp];
+            if (lm.w != 0u)
+            {
+                ivec2 lpx = ivec2(int(lm.x & 0xFFFFu), int(lm.x >> 16u));
+                vec3 ll = lt2_unfold(unpackSnorm2x16(lm.y));
+                float lt = uintBitsToFloat(lm.z);
+                if (abs(pixel.y - lpx.y) <= 1 && abs(pixel.x - lpx.x) <= 4 &&
+                    dot(l, ll) > 0.994 &&
+                    abs(t_hit - lt) <= max(0.35, 0.08 * max(t_hit, lt)))
+                    reuse_ldr = true;
+            }
+        }
+        bool need_fx_ray = active_task && !reuse_ldr;
+        uint my_slot = 0u;
+        if (need_fx_ray)
+        {
+            my_slot = atomicAdd(s_fx_count, 1u);
+            s_fx_orig_t[my_slot] = vec4(origin, t_hit);
+            s_fx_dir_cx[my_slot] = vec4(l, refl_cone.x);
+            s_fx_cy[my_slot] = refl_cone.y;
+            if (is_ldr)
+                s_ldr_slot[grp] = my_slot;
+        }
+        barrier();
+
+        uint fx_n = s_fx_count;
+        if (lid < fx_n)
+        {
+            vec4 ot = s_fx_orig_t[lid];
+            vec4 dc = s_fx_dir_cx[lid];
+            vec2 fc = vec2(dc.w, s_fx_cy[lid]);
+            s_fx_glow[lid] = want_glow ? lt2_reflect_glow(ot.xyz, dc.xyz, min(ot.w, 64.0), fc) : vec3(0.0);
+            s_fx_eff[lid] = (want_fx && (!integrated || ot.w < 8.0))
+                ? lt2_effects_along(ot.xyz, dc.xyz, ot.w) : vec4(0.0, 0.0, 0.0, 1.0);
+        }
+        barrier();
+
+        if (!active_task)
+            return;
+        uint src = reuse_ldr ? s_ldr_slot[grp] : my_slot;
+        glow = s_fx_glow[src];
+        effects = s_fx_eff[src];
+    }
+    else if (coalesce_pair)
+    {
+        // Zero-LDS, zero-barrier 2-way subgroup-shuffle pair coalescing for 2x2 / 2x1 temporal
+        // glass (Strix Halo / RDNA Wave32): odd task reuses adjacent even task's glow + effects
+        // when screen proximity, reflection ray angle, and hit depth closely agree.
+        bool is_odd = (gl_SubgroupInvocationID & 1u) != 0u;
+        bool even_active = subgroupShuffleXor(active_task, 1u);
+        uint even_px = subgroupShuffleXor(px_pack, 1u);
+        uint even_l = subgroupShuffleXor(l_pack, 1u);
+        float even_t = subgroupShuffleXor(t_hit, 1u);
+        bool reuse_even = false;
+        if (active_task && is_odd && even_active)
+        {
+            ivec2 epx = ivec2(int(even_px & 0xFFFFu), int(even_px >> 16u));
+            vec3 el = lt2_unfold(unpackSnorm2x16(even_l));
+            if (abs(pixel.y - epx.y) <= 2 && abs(pixel.x - epx.x) <= 4 &&
+                dot(l, el) > 0.996 &&
+                abs(t_hit - even_t) <= max(0.35, 0.08 * max(t_hit, even_t)))
+                reuse_even = true;
+        }
+        if (active_task && !reuse_even)
+        {
+            if (want_glow)
+                glow = lt2_reflect_glow(origin, l, min(t_hit, 64.0), refl_cone);
+            if (want_fx && (!integrated || t_hit < 8.0))
+                effects = lt2_effects_along(origin, l, t_hit);
+        }
+        vec3 pair_glow = subgroupShuffleXor(glow, 1u);
+        vec4 pair_eff = subgroupShuffleXor(effects, 1u);
+        if (!active_task)
+            return;
+        if (reuse_even)
+        {
+            glow = pair_glow;
+            effects = pair_eff;
+        }
+    }
+
+    vec3 seen = effects.rgb + effects.a * (behind + glow);
+    vec3 rad = any(isnan(seen)) || any(isinf(seen)) ? behind : seen;
+    bool allow_direct_lights = ((own.block.y & 256) == 0) && (pass.lane[LT2_LANE_LIGHTS].y != 0u);
+    if (temporal_glass)
+        imageStore(lt2_float_out[LT2_REFLECT_GLASS_CURR], pixel >> 1,
+            vec4(rwf_glass_clamp_rad(rad), clamp(t_hit, 0.01, 64.0)));
+    else
+        rwf_glass_composite_quad_alpha(pixel, quad_mask, p, l, rad, cut_alpha, own.viewport, own.block.w,
+            allow_direct_lights);
+}

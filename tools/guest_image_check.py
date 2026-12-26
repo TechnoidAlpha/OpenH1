@@ -52,7 +52,7 @@ from guest_arch import GUEST_ARCHES, GuestArch  # noqa: E402
 # port/android/include/halo_android_abi.h: tools/test_guest_layout.py), and
 # an instrumented build's (configure.py --pgo=generate: HALO_PGO_GENERATE),
 # whose profile counters and records do not fit beside the game
-IMAGE_RESERVE = 0x06000000
+IMAGE_RESERVE = 0x08000000
 PGO_GENERATE_IMAGE_RESERVE = 0x0C000000
 PT_LOAD, PT_DYNAMIC, PT_INTERP, PT_TLS = 1, 2, 3, 7
 PF_X = 1
@@ -182,6 +182,27 @@ def instruction_problems(image: Path, arch: GuestArch, objdump: str) -> List[str
     return problems
 
 
+def highest_load_end(data: bytes) -> int:
+    """the highest end address (vaddr + memsz) among non-empty PT_LOAD segments, or 0"""
+    wide = data[4] == 2
+    if wide:
+        phoff, = struct.unpack_from("<Q", data, 32)
+        phentsize, phnum = struct.unpack_from("<HH", data, 54)
+    else:
+        phoff, = struct.unpack_from("<I", data, 28)
+        phentsize, phnum = struct.unpack_from("<HH", data, 42)
+    highest = 0
+    for index in range(phnum):
+        offset = phoff + index * phentsize
+        if wide:
+            kind, _, _, address, _, _, memory_size = struct.unpack_from("<IIQQQQQ", data, offset)
+        else:
+            kind, _, address, _, _, memory_size, _ = struct.unpack_from("<IIIIIII", data, offset)
+        if kind == PT_LOAD and memory_size:
+            highest = max(highest, address + memory_size)
+    return highest
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--arch", required=True, choices=sorted(GUEST_ARCHES))
@@ -193,8 +214,9 @@ def main() -> int:
     parser.add_argument("stamp", type=Path)
     args = parser.parse_args()
     arch = GUEST_ARCHES[args.arch]
-    problems = elf_problems(args.image.read_bytes(), arch,
-                            PGO_GENERATE_IMAGE_RESERVE if args.pgo_generate else IMAGE_RESERVE)
+    reserve = PGO_GENERATE_IMAGE_RESERVE if args.pgo_generate else IMAGE_RESERVE
+    data = args.image.read_bytes()
+    problems = elf_problems(data, arch, reserve)
     if args.map:
         problems += map_problems(args.map.read_text(errors="replace"), arch)
     if not problems:
@@ -203,6 +225,14 @@ def main() -> int:
         print(f"{args.image}: {problem}", file=sys.stderr)
     if problems:
         return 1
+    highest = highest_load_end(data)
+    if highest > arch.image_base:
+        used = highest - arch.image_base
+        if used > (reserve * 9) // 10:
+            headroom_kib = (reserve - used) / 1024.0
+            print(f"{args.image}: warning: guest image uses {used / (1024 * 1024):.2f} MiB of "
+                  f"{reserve / (1024 * 1024):.0f} MiB reserved ({headroom_kib:.1f} KiB headroom)",
+                  file=sys.stderr)
     args.stamp.write_text("")
     return 0
 

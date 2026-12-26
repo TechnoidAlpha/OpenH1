@@ -1,0 +1,1349 @@
+#version 460
+
+// LT2_CLUTTER_SCATTER.COMP
+//
+// Wave 4C: GPU-driven deterministic world-locked 3D terrain micro-clutter scatterer & trail evaluator.
+// Eliminates CPU foliage scatter stalls during high-speed Warthog/Ghost driving (> 1.60 wu anchor shifts).
+//
+// Dispatched ONLY on anchor shifts / initial BSP load / stage0 base-texture arrival (0.00 ms CPU steady-state)
+// into HitTable's double-buffered clutter instance slice using fixed per-biome prototype capacities summing to
+// XGPU_TERRAIN_CLUTTER_MAX_INSTANCES (65536) so lt2_clutter_cull.comp & lt2_clutter_draw.vert work with zero
+// sorting, zero CPU readback, zero staging uploads, and ZERO RT TLAS bloat.
+//
+// Wave 57A View-Weighted 4-Tier Grass Blade Carpet (push_constant pc.phase):
+//   0: Clear all 65,536 instance slots (proto_flags = 0xFFu, pos = 1e9) and zero 16 atomic counters
+//   7: Ultra-Near Micro-Ring (d <= 4.25 wu, MICRO_STEP = 0.06 wu = 18.3 cm, protos 0, 1, tier 2)
+//   1: LOD0 Near Fine Blade Carpet (d <= 11.60 wu, STEP = 0.10 wu, view-weighted, protos 0, 1, 4, 5)
+//   2: Near Hero Stone/Cobble/Wrack Disk (d <= 9.50 wu, stone_step)
+//   6: LOD1 Mid Seamless Blade Carpet (3.20 <= d <= 24.90 wu, 2x2 checkerboard 0.283 wu, proto 2)
+//   4: Mid/Far Coarse Stone/Rock Ring (9.50 < d <= 17.50 wu, checkerboard)
+//   3: LOD2 Far Macro Turf Mats (13.00 <= d <= r_outer_scatter, 4x4 checkerboard 0.566 wu, proto 3)
+//   5: Persistent Grass Trails (evaluates up to 64 Warthog/Ghost/boot/blast stamps into HitTable trail slice)
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+const uint BIOME_BEACH    = 0u;
+const uint BIOME_DESERT   = 1u;
+const uint BIOME_FOREST   = 2u;
+const uint BIOME_SNOW     = 3u;
+const uint BIOME_VOLCANIC = 4u;
+
+const uint TIER_COARSE_GRASS     = 0u;
+const uint TIER_FINE_GRASS       = 1u;
+const uint TIER_ULTRA_NEAR_GRASS = 2u;
+const uint TIER_FINE_STONE       = 2u;
+const uint TIER_COARSE_SCREE     = 3u;
+
+const uint  MAX_CLUTTER_INSTS    = 65536u;
+const float MICRO_STEP           = 0.06;
+const float MICRO_SCATTER_MARGIN = 1.25;
+const float R_MICRO_SCATTER      = 4.25;
+const float GRASS_STEP           = 0.10;
+const float SCATTER_MARGIN       = 2.40;
+const float R_NEAR_HERO          = 11.60;
+const float R_LOD1_IN_SCATTER    =  3.20;
+const float R_MACRO_IN_SCATTER   = 13.00;
+const float R_OUTER_SCATTER      = 27.00;
+const float R_INNER_SCATTER      = 24.90;
+const float R_STONE_SCATTER      =  9.50;
+const float R_SCREE_SCATTER      = 13.50;
+const float R_HERO_STONE_SCATTER = 17.50;
+const float TWO_PI               = 6.28318530718;
+
+// Exact world-locked stochastic per-clump dropout radii (bit-identical across scatter, cull & draw.vert):
+//   - LOD0 Near Fine Carpet (protos 0, 1, 4, 5): 0..9.2 wu (0..28 m)
+//   - LOD1 Mid Seamless Carpet (proto 2):        5.6..8.4 wu emerge -> 16.5..22.5 wu retire (17..68.6 m)
+//   - LOD2 Far Macro Meadow Mats (proto 3):      16.0..21.5 wu emerge -> 30.0..48.0 wu retire (49..146 m)
+//   - Hero coarse stones (protos 6..11, tier 1): preserved reach.
+float clutter_near_grass_r_zero(uint tier, uint lod_q)
+{
+    float u = (float(lod_q) + 0.5) * (1.0 / 64.0);
+    if (tier == 2u)
+        return mix(2.20, 3.00, pow(u, 1.10));
+    if (tier == 0u)
+        return mix(6.60, 9.20, pow(u, 1.15));
+    return mix(5.20, 7.80, pow(u, 1.10));
+}
+
+float clutter_mid_grass_r_zero(uint lod_q, float r_mid_zero)
+{
+    float u = (float(lod_q) + 0.5) * (1.0 / 64.0);
+    float r_hi = max(r_mid_zero, 18.00);
+    float r_lo = max(r_hi - 6.00, 12.50);
+    return mix(r_lo, r_hi, pow(u, 1.20));
+}
+
+float clutter_macro_r_zero(uint lod_q, float r_outer_zero)
+{
+    float u = (float(lod_q) + 0.5) * (1.0 / 64.0);
+    float r_lo = (r_outer_zero > 43.0) ? 30.00 : min(26.00, max(19.00, r_outer_zero - 6.00));
+    return mix(r_lo, r_outer_zero, pow(u, 1.25));
+}
+
+float clutter_hero_stone_r_zero(uint lod_q, float r_outer_zero)
+{
+    float u = (float(lod_q) + 0.5) * (1.0 / 64.0);
+    float r1_lo = (r_outer_zero > 34.0) ? 8.00 : 7.50;
+    float r1_hi = (r_outer_zero > 34.0) ? 15.20 : 15.00;
+    return mix(r1_lo, r1_hi, pow(u, 1.15));
+}
+
+layout(push_constant) uniform ScatterPush
+{
+    uint phase;
+    int gx0;
+    int gy0;
+    uint dims; // low 16 = count_x, high 16 = count_y
+} pc;
+
+layout(set = 0, binding = 0, std140) uniform ClutterScatterUBO
+{
+    vec4 eye_step;            // xyz = anchor eye, w = stone_step
+    vec4 grid_origin;         // x = grid_min_x, y = grid_min_y, z = grid_inv_cell_sz, w = r_outer_scatter (0 = default)
+    uvec4 grid_dims;          // x = grid_w, y = grid_h, z = tri_ids_offset, w = ground_tri_count
+    uvec4 meta;               // x = biome, y = has_grass, z = has_outer_scree, w = base_tex_count
+    uvec4 target_words;       // x = inst_base_word, y = trail_base_word, z = near_rock_count, w = trail_count
+    vec4 trail_aabb;          // x = min_x, y = max_x, z = min_y, w = max_y
+    uvec4 proto_slice[12];    // x = proto_first, y = proto_cap, zw = 0
+    uvec4 base_tex_meta[16];  // x = pixel_offset, y = w | (h << 16), z = mat | (has_blend_a << 16), w = 0
+    vec4 near_rocks[256];     // xyz = (cx, cy, cz), w = radius
+    vec4 trail_pos[64];       // xyz = stamp center, w = radius
+    vec4 trail_dir[64];       // xy = wake dir, z = strength, w = radial flag
+} ubo;
+
+// Immutable per-BSP ground triangles: 5 x vec4 (80 bytes) per triangle
+//   [0]: (p0.x, p0.y, p0.z, dz1)
+//   [1]: (uv0.x, uv0.y, dz2, uintBitsToFloat(mat | (is_grass_name << 16) | (has_overhang << 17)))
+//   [2]: (du1, dv1, du2, dv2)
+//   [3]: (fn.x, fn.y, fn.z, e1x_inv)
+//   [4]: (e1y_inv, e2x_inv, e2y_inv, 0.0)
+layout(set = 0, binding = 1, std430) readonly buffer GroundTris
+{
+    vec4 data[];
+} ground_tris;
+
+// Immutable per-BSP 2D CSR spatial index: [0 .. gw*gh] offsets, [tri_ids_offset ..] triangle IDs
+layout(set = 0, binding = 2, std430) readonly buffer GridData
+{
+    uint words[];
+} grid_data;
+
+// Packed RGBA8 stage0 base textures for ground materials (concatenated uint32 pixels)
+layout(set = 0, binding = 3, std430) readonly buffer BaseTexPixels
+{
+    uint pixels[];
+} base_tex;
+
+// Atomic per-prototype slot cursors [0..11], beach_emitted cap [12], reserved [13..15]
+layout(set = 0, binding = 4, std430) buffer ScatterCounters
+{
+    uint counters[16];
+} sc;
+
+// Direct read/write access to RT HitTable (zero staging copy, zero CPU readback)
+layout(set = 0, binding = 5, std430) buffer HitTable
+{
+    uint words[];
+} hit_table;
+
+// ---------- Exact deterministic world-locked hashes & C2 quintic value noise (1:1 with xgpu_vulkan_terrain.c)
+
+uint terrain_hash_u32(uint x)
+{
+    x ^= x >> 16u;
+    x *= 0x7feb352du;
+    x ^= x >> 15u;
+    x *= 0x846ca68bu;
+    x ^= x >> 16u;
+    return x;
+}
+
+uint terrain_hash_2i(int ix, int iy, uint seed)
+{
+    uint h = (uint(ix) * 0x9e3779b1u) ^ (uint(iy) * 0x85ebca77u) ^ (seed * 0xc2b2ae3du);
+    return terrain_hash_u32(h);
+}
+
+float terrain_hash01(int ix, int iy, uint seed)
+{
+    return float(terrain_hash_2i(ix, iy, seed) & 0x00FFFFFFu) * (1.0 / 16777216.0);
+}
+
+float terrain_noise2(float x, float y, uint seed)
+{
+    int ix = int(floor(x));
+    int iy = int(floor(y));
+    float tx = x - float(ix);
+    float ty = y - float(iy);
+    float ux = tx * tx * tx * (tx * (tx * 6.0 - 15.0) + 10.0);
+    float uy = ty * ty * ty * (ty * (ty * 6.0 - 15.0) + 10.0);
+    float n00 = terrain_hash01(ix,     iy,     seed);
+    float n10 = terrain_hash01(ix + 1, iy,     seed);
+    float n01 = terrain_hash01(ix,     iy + 1, seed);
+    float n11 = terrain_hash01(ix + 1, iy + 1, seed);
+    float nx0 = n00 + (n10 - n00) * ux;
+    float nx1 = n01 + (n11 - n01) * ux;
+    return (nx0 + (nx1 - nx0) * uy) * 2.0 - 1.0;
+}
+
+vec3 terrain_ortho_tangent(vec3 n, vec3 t_in)
+{
+    vec3 t = t_in - n * dot(n, t_in);
+    float len2 = dot(t, t);
+    if (len2 < 1.0e-10)
+    {
+        vec3 ax = (abs(n.x) < 0.9) ? vec3(1.0, 0.0, 0.0) : vec3(0.0, 1.0, 0.0);
+        t = ax - n * dot(n, ax);
+        len2 = dot(t, t);
+    }
+    return (len2 > 1.0e-12) ? (t * inversesqrt(len2)) : vec3(1.0, 0.0, 0.0);
+}
+
+uint terrain_pack_tint_rgba8(float mr, float mg, float mb, float a)
+{
+    uint pk = packUnorm4x8(vec4(
+        clamp(mr * 0.5, 0.0, 1.0),
+        clamp(mg * 0.5, 0.0, 1.0),
+        clamp(mb * 0.5, 0.0, 1.0),
+        clamp(a, 0.0, 1.0)));
+    if (pk == 0u)
+        pk = 0x00808080u;
+    if (pk == 0xFFFFFFFFu)
+        pk = 0xFEFFFFFFu;
+    return pk;
+}
+
+// ---------- Ground spatial grid query
+
+struct GroundHit
+{
+    float z;
+    float u;
+    float v;
+    vec3 fn;
+    uint mat;
+    uint is_grass_name;
+    float shade_canopy;
+};
+
+bool query_ground(float px, float py, out GroundHit hit)
+{
+    uint gw = ubo.grid_dims.x;
+    uint gh = ubo.grid_dims.y;
+    uint tri_ids_off = ubo.grid_dims.z;
+    uint tri_count = ubo.grid_dims.w;
+    if (tri_count == 0u || gw == 0u || gh == 0u)
+        return false;
+
+    int cx = int(floor((px - ubo.grid_origin.x) * ubo.grid_origin.z));
+    int cy = int(floor((py - ubo.grid_origin.y) * ubo.grid_origin.z));
+    if (cx < 0 || cy < 0 || cx >= int(gw) || cy >= int(gh))
+        return false;
+
+    uint ci = uint(cy) * gw + uint(cx);
+    uint start = grid_data.words[ci];
+    uint end = grid_data.words[ci + 1u];
+
+    bool found = false;
+    float best_z = -3.4e38;
+    for (uint k = start; k < end; k++)
+    {
+        uint ti = grid_data.words[tri_ids_off + k];
+        uint base = ti * 5u;
+        vec4 v0 = ground_tris.data[base + 0u];
+        vec4 v3 = ground_tris.data[base + 3u];
+        vec4 v4 = ground_tris.data[base + 4u];
+
+        float rx = px - v0.x;
+        float ry = py - v0.y;
+        float bu = rx * v4.z - ry * v4.y;
+        if (bu < -2.0e-4 || bu > 1.0002)
+            continue;
+        float bv = v3.w * ry - v4.x * rx;
+        if (bv < -2.0e-4 || bu + bv > 1.0002)
+            continue;
+
+        vec4 v1 = ground_tris.data[base + 1u];
+        vec4 v2 = ground_tris.data[base + 2u];
+        uint mat_flags = floatBitsToUint(v1.w);
+        float z = v0.z + bu * v0.w + bv * v1.z;
+        float u = v1.x + bu * v2.x + bv * v2.z;
+        float v = v1.y + bu * v2.y + bv * v2.w;
+
+        if ((mat_flags & (1u << 17u)) == 0u)
+        {
+            hit.z = z;
+            hit.u = u;
+            hit.v = v;
+            hit.fn = v3.xyz;
+            hit.mat = mat_flags & 0xFFFFu;
+            hit.is_grass_name = (mat_flags >> 16u) & 1u;
+            hit.shade_canopy = float((mat_flags >> 24u) & 0xFFu) * (1.0 / 255.0);
+            return true;
+        }
+        if (!found || z > best_z)
+        {
+            found = true;
+            best_z = z;
+            hit.z = z;
+            hit.u = u;
+            hit.v = v;
+            hit.fn = v3.xyz;
+            hit.mat = mat_flags & 0xFFFFu;
+            hit.is_grass_name = (mat_flags >> 16u) & 1u;
+            hit.shade_canopy = float((mat_flags >> 24u) & 0xFFu) * (1.0 / 255.0);
+        }
+    }
+    return found;
+}
+
+// ---------- Rock footprint exclusion + scree wash halo + boulder collar
+
+bool check_rocks(float px, float py, float pz, float min_clear, out float rock_near, out float rock_collar)
+{
+    rock_near = 0.0;
+    rock_collar = 0.0;
+    uint count = min(ubo.target_words.z, 256u);
+    for (uint r = 0u; r < count; r++)
+    {
+        vec4 rk = ubo.near_rocks[r];
+        float rad = rk.w;
+        float dx = px - rk.x;
+        float dy = py - rk.y;
+        float collar_r = rad + 2.00;
+        if (abs(dx) > collar_r || abs(dy) > collar_r || abs(pz - rk.z) > rad + 2.5)
+            continue;
+        float exc = rad + min_clear;
+        float d2 = dx * dx + dy * dy;
+        if (d2 < exc * exc)
+            return true;
+        if (d2 < collar_r * collar_r)
+        {
+            float dist = sqrt(d2);
+            float halo = rad + 0.90;
+            if (dist < halo)
+            {
+                float nr = 1.0 - (dist - exc) / max(halo - exc, 0.01);
+                rock_near = max(rock_near, nr);
+            }
+            float cr = 1.0 - smoothstep(0.18, 2.00, dist - rad);
+            rock_collar = max(rock_collar, cr);
+        }
+    }
+    return false;
+}
+
+// ---------- Stage0 base-texture bilinear lookup (1:1 with terrain_grid_sample_base)
+
+int find_base_tex(uint mat)
+{
+    uint count = min(ubo.meta.w, 16u);
+    for (uint ti = 0u; ti < count; ti++)
+    {
+        if ((ubo.base_tex_meta[ti].z & 0xFFFFu) == mat)
+            return int(ti);
+    }
+    return -1;
+}
+
+// Blood Gulch's grass cover at patch scale: sample_base_tex's desert grass mask (Bungie's blend
+// alpha with its chroma gates) at eight point samples on two rings, 6 and 13 texels out. One
+// texel's mask follows the painted blades; the mean is 1 inside a lawn and falls through the
+// bands where the texture blends grass into dirt, which are the yellow-olive ones.
+float desert_grass_cover(int ti, float u, float v)
+{
+    if (ti < 0)
+        return 1.0;
+    uvec4 m = ubo.base_tex_meta[ti];
+    uint off = m.x;
+    int w = int(m.y & 0xFFFFu);
+    int h = int(m.y >> 16u);
+    bool has_blend_a = ((m.z >> 16u) & 1u) != 0u;
+    if (w <= 0 || h <= 0)
+        return 1.0;
+    int cx = int(floor(u * float(w)));
+    int cy = int(floor(v * float(h)));
+    const ivec2 ring[8] = ivec2[8](
+        ivec2(6, 1), ivec2(-1, 6), ivec2(-6, -1), ivec2(1, -6),
+        ivec2(9, 9), ivec2(-9, 9), ivec2(-9, -9), ivec2(9, -9));
+    float cover = 0.0;
+    for (int i = 0; i < 8; i++)
+    {
+        int x = ((cx + ring[i].x) % w + w) % w;
+        int y = ((cy + ring[i].y) % h + h) % h;
+        vec4 c = unpackUnorm4x8(base_tex.pixels[off + uint(y * w + x)]);
+        vec3 rgb = clamp(c.rgb, 0.0, 1.0);
+        vec3 lin = rgb * rgb * (0.82 + 0.18 * rgb);
+        float max_rb = max(lin.r, lin.b);
+        float g_ratio = lin.g / max(lin.r, 0.008);
+        float gdom = smoothstep(1.02, 1.18, lin.g / max(max_rb, 0.008)) * smoothstep(0.004, 0.025, lin.g - max_rb);
+        if (has_blend_a)
+        {
+            float blend_g = smoothstep(0.30, 0.66, 1.0 - c.a);
+            float chroma_ok = smoothstep(0.66, 0.78, g_ratio) *
+                smoothstep(0.002, 0.018, lin.g - lin.b * 1.15) *
+                (1.0 - smoothstep(0.22, 0.30, lin.r));
+            cover += clamp(max(blend_g * chroma_ok, gdom), 0.0, 1.0);
+        }
+        else
+        {
+            cover += gdom;
+        }
+    }
+    return cover * 0.125;
+}
+
+void sample_base_tex(int ti, uint is_grass_name, float u, float v, uint biome, float patch_noise,
+    out vec3 soil_lin, out float grass_mask)
+{
+    if (ti >= 0)
+    {
+        uvec4 m = ubo.base_tex_meta[ti];
+        uint off = m.x;
+        int w = int(m.y & 0xFFFFu);
+        int h = int(m.y >> 16u);
+        bool has_blend_a = ((m.z >> 16u) & 1u) != 0u;
+        if (w > 0 && h > 0)
+        {
+            float fx = u * float(w) - 0.5;
+            float fy = v * float(h) - 0.5;
+            int ix = int(floor(fx));
+            int iy = int(floor(fy));
+            float tx = fx - float(ix);
+            float ty = fy - float(iy);
+            int x0, x1, y0, y1;
+            if (((w & (w - 1)) | (h & (h - 1))) == 0)
+            {
+                int wm = w - 1;
+                int hm = h - 1;
+                x0 = ix & wm;
+                x1 = (x0 + 1) & wm;
+                y0 = iy & hm;
+                y1 = (y0 + 1) & hm;
+            }
+            else
+            {
+                x0 = ((ix % w) + w) % w;
+                x1 = (x0 + 1) % w;
+                y0 = ((iy % h) + h) % h;
+                y1 = (y0 + 1) % h;
+            }
+            vec4 c00 = unpackUnorm4x8(base_tex.pixels[off + uint(y0 * w + x0)]);
+            vec4 c10 = unpackUnorm4x8(base_tex.pixels[off + uint(y0 * w + x1)]);
+            vec4 c01 = unpackUnorm4x8(base_tex.pixels[off + uint(y1 * w + x0)]);
+            vec4 c11 = unpackUnorm4x8(base_tex.pixels[off + uint(y1 * w + x1)]);
+            vec4 c = mix(mix(c00, c10, tx), mix(c01, c11, tx), ty);
+            vec3 rgb = clamp(c.rgb, 0.0, 1.0);
+            soil_lin = rgb * rgb * (0.82 + 0.18 * rgb);
+            // Wave 58: Chrominance-gated worn-path preservation across ALL biomes (bit-identical with
+            // xgpu_vulkan_terrain.c & terrain_pbr.glsl). Never lets is_grass_name or inverted c10 alpha
+            // overgrow Bungie's painted brown/tan/ochre/mud Warthog roads & footpaths!
+            if (biome == BIOME_SNOW || biome == BIOME_VOLCANIC)
+            {
+                grass_mask = 0.0;
+            }
+            else if (biome == BIOME_DESERT)
+            {
+                float max_rb = max(soil_lin.r, soil_lin.b);
+                float g_ratio = soil_lin.g / max(soil_lin.r, 0.008);
+                float g_ratio_rb = soil_lin.g / max(max_rb, 0.008);
+                float gdom_desert = smoothstep(1.02, 1.18, g_ratio_rb) *
+                    smoothstep(0.004, 0.025, soil_lin.g - max_rb);
+                if (has_blend_a)
+                {
+                    // Allow sunlit yellow-olive grass-to-dirt transition slopes (g_ratio >= 0.58,
+                    // 1 - c.a >= 0.20, red up to 0.32..0.42) to feather short sparse 3D tufts across
+                    // Bungie's entire painted transition band while keeping pure red/tan dirt paths
+                    // (g_ratio ~0.42..0.54, 1 - c.a < 0.18) strictly at 0.0.
+                    float blend_g = smoothstep(0.20, 0.60, 1.0 - c.a);
+                    float chroma_ok = smoothstep(0.58, 0.74, g_ratio) *
+                        smoothstep(0.002, 0.016, soil_lin.g - soil_lin.b * 1.15) *
+                        (1.0 - smoothstep(0.32, 0.42, soil_lin.r));
+                    grass_mask = clamp(max(blend_g * chroma_ok, gdom_desert), 0.0, 1.0);
+                }
+                else
+                {
+                    grass_mask = gdom_desert;
+                }
+            }
+            else if (biome == BIOME_BEACH)
+            {
+                float max_rb = max(soil_lin.r, soil_lin.b);
+                float green_ex = soil_lin.g - max_rb;
+                float g_ratio = soil_lin.g / max(max_rb, 0.008);
+                float chroma_ok = smoothstep(1.01, 1.14, g_ratio) * smoothstep(0.002, 0.012, green_ex);
+                float gdom = smoothstep(1.04, 1.22, g_ratio) * smoothstep(0.004, 0.018, green_ex);
+                if (has_blend_a)
+                {
+                    float blend_g = smoothstep(0.22, 0.62, 1.0 - c.a);
+                    grass_mask = clamp(max(blend_g * chroma_ok, gdom), 0.0, 1.0);
+                }
+                else
+                {
+                    grass_mask = gdom;
+                }
+            }
+            else // BIOME_FOREST (a30, c10, beavercreek, timberland, infinity)
+            {
+                float max_rb = max(soil_lin.r, soil_lin.b);
+                float green_ex = soil_lin.g - max_rb;
+                float g_ratio = soil_lin.g / max(max_rb, 0.008);
+                float chroma_ok = smoothstep(1.00, 1.12, g_ratio) * smoothstep(0.001, 0.010, green_ex);
+                float gdom = smoothstep(1.03, 1.18, g_ratio) * smoothstep(0.003, 0.016, green_ex);
+                if (has_blend_a)
+                {
+                    float blend_g = smoothstep(0.20, 0.58, 1.0 - c.a);
+                    grass_mask = clamp(max(blend_g * chroma_ok, gdom), 0.0, 1.0);
+                }
+                else
+                {
+                    grass_mask = gdom;
+                }
+            }
+            return;
+        }
+    }
+
+    if (biome == BIOME_BEACH)
+    {
+        soil_lin = vec3(0.42, 0.37, 0.28);
+        grass_mask = (is_grass_name != 0u) ? 0.90 : smoothstep(0.22, 0.58, patch_noise);
+    }
+    else if (biome == BIOME_DESERT)
+    {
+        soil_lin = vec3(0.29, 0.19, 0.11);
+        grass_mask = (is_grass_name != 0u) ? 0.90 : smoothstep(0.20, 0.60, patch_noise) * 0.65;
+    }
+    else if (biome == BIOME_FOREST)
+    {
+        soil_lin = vec3(0.14, 0.21, 0.08);
+        grass_mask = (is_grass_name != 0u) ? 0.95 : smoothstep(-0.25, 0.30, patch_noise);
+    }
+    else if (biome == BIOME_SNOW)
+    {
+        soil_lin = vec3(0.52, 0.55, 0.60);
+        grass_mask = 0.0;
+    }
+    else
+    {
+        soil_lin = vec3(0.14, 0.13, 0.14);
+        grass_mask = 0.0;
+    }
+}
+
+uint compute_grass_tint(vec3 soil_lin, uint biome, uint proto_id, float straw_w, float r_pal, float r_luma)
+{
+    float hue_j = (r_pal - 0.5) * 0.14;
+    float luma_j = 0.88 + 0.24 * r_luma;
+    float mr, mg, mb;
+    if (proto_id == 3u)
+    {
+        float mluma = 0.90 + 0.18 * r_luma;
+        float sr = clamp(soil_lin.r / 0.14, 0.78, 1.14);
+        float sg = clamp(soil_lin.g / 0.18, 0.84, 1.18);
+        float sb = clamp(soil_lin.b / 0.07, 0.72, 1.08);
+        float shift_w = (biome == BIOME_FOREST) ? (straw_w * 0.14) : (biome == BIOME_DESERT ? (straw_w * 0.62) : (straw_w * 0.42));
+        mr = clamp((0.68 + 0.32 * sr + 0.16 * shift_w + 0.55 * hue_j) * mluma, 0.74, 1.20);
+        mg = clamp((0.72 + 0.28 * sg - 0.03 * shift_w + 0.06 * hue_j) * mluma, 0.80, 1.18);
+        mb = clamp((0.68 + 0.32 * sb - 0.06 * shift_w - 0.08 * hue_j) * mluma, 0.62, 1.04);
+    }
+    else
+    {
+        float sr = clamp(soil_lin.r / 0.14, 0.76, 1.20);
+        float sg = clamp(soil_lin.g / 0.18, 0.84, 1.24);
+        float sb = clamp(soil_lin.b / 0.07, 0.70, 1.12);
+        float shift_w = (biome == BIOME_FOREST) ? (straw_w * 0.16) : (biome == BIOME_DESERT ? (straw_w * 0.70) : (straw_w * 0.50));
+        mr = clamp((0.66 + 0.34 * sr + 0.22 * shift_w + hue_j) * luma_j, 0.74, 1.30);
+        mg = clamp((0.72 + 0.28 * sg - 0.04 * shift_w + 0.06 * hue_j) * luma_j, 0.80, 1.28);
+        mb = clamp((0.68 + 0.32 * sb - 0.06 * shift_w - 0.10 * hue_j) * luma_j, 0.62, 1.12);
+    }
+    return terrain_pack_tint_rgba8(mr, mg, mb, straw_w);
+}
+
+uint compute_stone_tint(vec3 soil_lin, uint biome, float wash, float r_luma)
+{
+    float mr, mg, mb, dust_a;
+    if (biome == BIOME_DESERT)
+    {
+        float luma_j = 0.92 + 0.22 * r_luma;
+        float sr = clamp(0.55 + 0.45 * (soil_lin.r / 0.30), 0.88, 1.28);
+        float sg = clamp(0.55 + 0.45 * (soil_lin.g / 0.22), 0.86, 1.24);
+        float sb = clamp(0.55 + 0.45 * (soil_lin.b / 0.15), 0.85, 1.22);
+        mr = clamp(sr * luma_j, 0.86, 1.32);
+        mg = clamp(sg * luma_j, 0.85, 1.28);
+        mb = clamp(sb * luma_j, 0.85, 1.26);
+        dust_a = 0.22 + 0.28 * wash;
+    }
+    else if (biome == BIOME_BEACH)
+    {
+        // Restrained per-instance coastal mineral variation so dark basalt & cream shells stay true
+        float luma_j = 0.88 + 0.24 * r_luma;
+        mr = clamp(luma_j * 1.01, 0.84, 1.15);
+        mg = clamp(luma_j * 1.00, 0.84, 1.14);
+        mb = clamp(luma_j * 0.99, 0.82, 1.12);
+        dust_a = 0.18 + 0.22 * wash;
+    }
+    else if (biome == BIOME_FOREST)
+    {
+        float luma_j = 0.88 + 0.24 * r_luma;
+        mr = 0.94 * luma_j;
+        mg = 1.00 * luma_j;
+        mb = 0.92 * luma_j;
+        dust_a = 0.14 + 0.20 * wash;
+    }
+    else
+    {
+        float luma_j = 0.88 + 0.26 * r_luma;
+        mr = luma_j;
+        mg = luma_j;
+        mb = luma_j * (biome == BIOME_SNOW ? 1.06 : 1.0);
+        dust_a = 0.08;
+    }
+    return terrain_pack_tint_rgba8(mr, mg, mb, dust_a);
+}
+
+uint pack_soil_meta(vec3 soil_lin, float ctx_w)
+{
+    vec3 s = sqrt(clamp(soil_lin, 0.0, 1.0));
+    uint pk = packUnorm4x8(vec4(s, clamp(ctx_w, 0.0, 1.0)));
+    return (pk != 0u) ? pk : 0x01010101u;
+}
+
+void emit_instance(vec3 pos, vec3 surf_n, float yaw, float scale, uint packed_tint,
+    uint proto_id, uint tier, uint lod_q, uint soil_packed)
+{
+    if (proto_id >= 12u)
+        return;
+    uint proto_first = ubo.proto_slice[proto_id].x;
+    uint proto_cap = ubo.proto_slice[proto_id].y;
+    if (proto_cap == 0u)
+        return;
+
+    uint local_slot = atomicAdd(sc.counters[proto_id], 1u);
+    if (local_slot >= proto_cap)
+        return;
+
+    uint inst_idx = proto_first + local_slot;
+    if (inst_idx >= MAX_CLUTTER_INSTS)
+        return;
+
+    uint at = ubo.target_words.x + inst_idx * 16u;
+    float len2 = dot(surf_n, surf_n);
+    vec3 bz = (len2 > 1.0e-16) ? (surf_n * inversesqrt(len2)) : vec3(0.0, 0.0, 1.0);
+    vec3 bx = terrain_ortho_tangent(bz, vec3(cos(yaw), sin(yaw), 0.0));
+    vec3 by = cross(bz, bx);
+
+    hit_table.words[at + 0u]  = floatBitsToUint(scale * bx.x);
+    hit_table.words[at + 1u]  = floatBitsToUint(scale * by.x);
+    hit_table.words[at + 2u]  = floatBitsToUint(scale * bz.x);
+    hit_table.words[at + 3u]  = floatBitsToUint(pos.x);
+
+    hit_table.words[at + 4u]  = floatBitsToUint(scale * bx.y);
+    hit_table.words[at + 5u]  = floatBitsToUint(scale * by.y);
+    hit_table.words[at + 6u]  = floatBitsToUint(scale * bz.y);
+    hit_table.words[at + 7u]  = floatBitsToUint(pos.y);
+
+    hit_table.words[at + 8u]  = floatBitsToUint(scale * bx.z);
+    hit_table.words[at + 9u]  = floatBitsToUint(scale * by.z);
+    hit_table.words[at + 10u] = floatBitsToUint(scale * bz.z);
+    hit_table.words[at + 11u] = floatBitsToUint(pos.z);
+
+    hit_table.words[at + 12u] = packed_tint;
+    hit_table.words[at + 13u] = proto_id | (tier << 8u) | ((lod_q & 63u) << 10u);
+    hit_table.words[at + 14u] = 0u;
+    hit_table.words[at + 15u] = soil_packed;
+}
+
+void eval_grass_cell(int gx, int gy, bool is_coarse, uint ring_mode)
+{
+    uint biome = ubo.meta.x;
+    bool is_micro = (ring_mode == 3u);
+    uint jh = terrain_hash_2i(gx, gy, is_micro ? 3109u : 3101u);
+    uint lod_q = (terrain_hash_u32(jh ^ 0x517cc1b7u) >> 26u) & 63u;
+    uint lod_q_mid = (terrain_hash_u32(jh ^ 0x7f4a7c15u) >> 26u) & 63u;
+    uint lod_q_macro = (terrain_hash_u32(jh ^ 0xa54ff53au) >> 26u) & 63u;
+    float jx = float(jh & 0xFFFFu) * (1.0 / 65535.0);
+    float jy = float(jh >> 16u) * (1.0 / 65535.0);
+    float cell_step = is_micro ? MICRO_STEP : GRASS_STEP;
+    float px = (float(gx) + 0.08 + 0.84 * jx) * cell_step;
+    float py = (float(gy) + 0.08 + 0.84 * jy) * cell_step;
+    float dx = px - ubo.eye_step.x;
+    float dy = py - ubo.eye_step.y;
+    float d2 = dx * dx + dy * dy;
+
+    bool has_cam_fwd = (ubo.proto_slice[3].z != 0u);
+    vec2 cam_fwd = vec2(uintBitsToFloat(ubo.proto_slice[1].z), uintBitsToFloat(ubo.proto_slice[1].w));
+    vec2 live_eye = has_cam_fwd
+        ? vec2(uintBitsToFloat(ubo.proto_slice[2].z), uintBitsToFloat(ubo.proto_slice[2].w))
+        : ubo.eye_step.xy;
+    vec2 to_live = vec2(px - live_eye.x, py - live_eye.y);
+    float d2_live = dot(to_live, to_live);
+
+    uint tier = is_micro ? TIER_ULTRA_NEAR_GRASS : (is_coarse ? TIER_COARSE_GRASS : TIER_FINE_GRASS);
+    float r_outer_scatter = (ubo.grid_origin.w > 1.0) ? ubo.grid_origin.w : R_OUTER_SCATTER;
+    float r_outer_zero = max(r_outer_scatter - SCATTER_MARGIN, 18.00);
+    float r_mid_zero = (r_outer_zero > 44.0) ? 22.50 : 19.50;
+
+    if (is_micro)
+    {
+        float r_micro_scatter = clutter_near_grass_r_zero(TIER_ULTRA_NEAR_GRASS, lod_q) + MICRO_SCATTER_MARGIN;
+        if (!has_cam_fwd)
+            r_micro_scatter = min(r_micro_scatter, 3.20);
+        if (d2_live > r_micro_scatter * r_micro_scatter || d2_live > R_MICRO_SCATTER * R_MICRO_SCATTER)
+            return;
+        // 360-deg safety inner halo (0..2.20 wu = 6.7m) + 203-deg forward+peripheral cone beyond 2.20 wu
+        if (has_cam_fwd && d2_live > 2.20 * 2.20)
+        {
+            if (dot(to_live, cam_fwd) < -0.20 * sqrt(d2_live))
+                return;
+        }
+    }
+    else if (ring_mode == 0u)
+    {
+        float r_near_scatter = clutter_near_grass_r_zero(tier, lod_q) + SCATTER_MARGIN;
+        if (d2 > r_near_scatter * r_near_scatter || d2 > R_NEAR_HERO * R_NEAR_HERO)
+            return;
+        // 360-deg safety inner halo (0..3.60 wu = 11.0m) + 221-deg forward+side cone beyond 3.60 wu
+        if (has_cam_fwd && d2_live > 3.60 * 3.60)
+        {
+            if (dot(to_live, cam_fwd) < -0.35 * sqrt(d2_live))
+                return;
+        }
+    }
+    else if (ring_mode == 1u)
+    {
+        float r_mid_scatter = clutter_mid_grass_r_zero(lod_q_mid, r_mid_zero) + SCATTER_MARGIN;
+        if (d2 < R_LOD1_IN_SCATTER * R_LOD1_IN_SCATTER || d2 > r_mid_scatter * r_mid_scatter)
+            return;
+        if (has_cam_fwd && d2_live > 3.60 * 3.60)
+        {
+            if (dot(to_live, cam_fwd) < -0.35 * sqrt(d2_live))
+                return;
+        }
+    }
+    else
+    {
+        float r_macro_scatter = clutter_macro_r_zero(lod_q_macro, r_outer_zero) + SCATTER_MARGIN;
+        if (d2 < R_MACRO_IN_SCATTER * R_MACRO_IN_SCATTER || d2 > r_macro_scatter * r_macro_scatter)
+            return;
+        if (has_cam_fwd && d2_live > 3.60 * 3.60)
+        {
+            if (dot(to_live, cam_fwd) < -0.35 * sqrt(d2_live))
+                return;
+        }
+    }
+
+    GroundHit gt;
+    if (!query_ground(px, py, gt))
+        return;
+
+    bool has_water_z = (ubo.proto_slice[0].z != 0u);
+    float water_z = uintBitsToFloat(ubo.proto_slice[0].w);
+    if (biome == BIOME_BEACH && has_water_z && gt.z < water_z + 0.25)
+        return;
+
+    float rock_near = 0.0;
+    float rock_collar = 0.0;
+    if (ubo.target_words.z > 0u && check_rocks(px, py, gt.z, 0.16, rock_near, rock_collar))
+        return;
+
+    int bt = find_base_tex(gt.mat);
+    float patch_n = (bt >= 0) ? 0.0 : terrain_noise2(px * 0.18, py * 0.18, 743u);
+    vec3 soil_lin;
+    float grass_mask;
+    sample_base_tex(bt, gt.is_grass_name, gt.u, gt.v, biome, patch_n, soil_lin, grass_mask);
+
+    float plx = px * 0.79 + py * 0.613;
+    float ply = -px * 0.613 + py * 0.79;
+    float macro_clump = clamp(
+        0.62 * (0.5 + 0.5 * terrain_noise2(plx * 0.16, ply * 0.16, 613u)) +
+        0.38 * (0.5 + 0.5 * terrain_noise2(plx * 0.52, ply * 0.52, 619u)), 0.0, 1.0);
+    float clump = clamp(0.54 + 0.46 * terrain_noise2(plx * 1.25, ply * 0.95, 251u), 0.15, 1.0);
+    // Rolling grassy hillside factor (ramps 0..1 across 28..55 deg slopes where XY grid stretches)
+    float slope_hill = 1.0 - smoothstep(0.58, 0.88, gt.fn.z);
+    float grass_p = 0.0;
+
+    // Wave 58: Continuous carpet coverage directly following Bungie's retail grass_mask with
+    // organic path verge density & height tapering (0% grass on worn dirt/sand/ochre/mud paths,
+    // short sparse trampled verge tufts along borders, 100% lush emerald carpet across meadows).
+    if (biome == BIOME_DESERT)
+    {
+        if (grass_mask <= 0.06)
+            return;
+        grass_p = mix(0.14, 1.0, smoothstep(0.06, 0.46, grass_mask));
+        if (slope_hill > 0.01)
+            grass_p = max(grass_p, smoothstep(0.08, 0.40, grass_mask) * 0.94);
+    }
+    else if (biome == BIOME_BEACH)
+    {
+        if (grass_mask <= 0.11)
+            return;
+        grass_p = mix(0.24, 1.0, smoothstep(0.11, 0.44, grass_mask));
+        if (slope_hill > 0.01)
+            grass_p = max(grass_p, smoothstep(0.13, 0.38, grass_mask) * 0.96);
+    }
+    else
+    {
+        if (grass_mask <= 0.10)
+            return;
+        grass_p = mix(0.22, 1.0, smoothstep(0.10, 0.42, grass_mask));
+        if (slope_hill > 0.01)
+            grass_p = max(grass_p, smoothstep(0.12, 0.36, grass_mask) * 0.96);
+    }
+
+    // Natural Path Verge Tapering (Carmack Polish): smooth trampled transition along trail borders
+    float verge_h = (biome == BIOME_DESERT)
+        ? mix(0.30, 1.0, smoothstep(0.08, 0.56, grass_mask))
+        : mix(0.38, 1.0, smoothstep(0.16, 0.58, grass_mask));
+
+    // Wave 63C: Blood Gulch (BIOME_DESERT ONLY) shorter yellow-olive grass in the bands where
+    // Bungie's painted ground texture blends grass into dirt (patch cover under 0.9); 0 inside
+    // the lawns, whose grass stays as tall and green as it was.
+    // Strictly 0.0 on BEACH, FOREST, SNOW, VOLCANIC!
+    float bg_yellow = (biome == BIOME_DESERT)
+        ? (1.0 - smoothstep(0.50, 0.90, desert_grass_cover(bt, gt.u, gt.v))) : 0.0;
+
+    uint soil_pk = pack_soil_meta(soil_lin, rock_collar);
+
+    // --- Ring 2 (Phase 3): Emit LOD2 Far Macro Meadow Mat (proto_id = 3) ---
+    if (ring_mode == 2u)
+    {
+        if (biome == BIOME_DESERT && grass_mask <= 0.10)
+            return;
+        uint mc_h = terrain_hash_u32(jh ^ 0x6a09e667u);
+        float mc_roll = float(mc_h & 0xFFFFu) * (1.0 / 65535.0);
+        if (mc_roll >= grass_p)
+            return;
+
+        uint mh2 = terrain_hash_u32(mc_h ^ 0xbb67ae85u);
+        uint mh3 = terrain_hash_u32(mh2 ^ 0x3c6ef372u);
+        float mr_sz   = float(mc_h >> 16u) * (1.0 / 65535.0);
+        float mr_pal  = float(mh2 & 0xFFFFu) * (1.0 / 65535.0);
+        float mr_luma = float(mh2 >> 16u) * (1.0 / 65535.0);
+        // Coherent valley wind-flow yaw with broad organic swirl + per-mat variation (breaks grid!)
+        float swirl = terrain_noise2(plx * 0.22, ply * 0.22, 701u) * 0.95;
+        float m_yaw = -0.608 + swirl + (float(mh3 >> 16u) * (1.0 / 65535.0) - 0.5) * 1.15;
+        float mb_dry = 1.0 - smoothstep(0.12, 0.42, grass_mask);
+        float m_straw;
+        if (biome == BIOME_DESERT)
+            m_straw = clamp(max(0.04 + 0.24 * mb_dry + 0.14 * rock_collar, bg_yellow * 0.44), 0.0, 0.54);
+        else if (biome == BIOME_BEACH)
+            m_straw = clamp(0.04 + 0.22 * mb_dry + 0.12 * rock_collar, 0.0, 0.32);
+        else
+            m_straw = clamp(0.02 + 0.08 * mb_dry, 0.0, 0.12);
+
+        float m_edge = mix(0.45, 1.0, smoothstep(0.18, 0.58, grass_mask));
+        float m_clump_h = 0.84 + 0.36 * macro_clump;
+        float m_slope_cov = 1.0 / clamp(gt.fn.z, 0.78, 1.0);
+        float m_desert_short = (biome == BIOME_DESERT) ? mix(1.0, 0.78, bg_yellow) : 1.0;
+        float m_base = (biome == BIOME_DESERT) ? (0.90 + 0.42 * mr_sz) : (0.96 + 0.44 * mr_sz);
+        float m_scale = m_base * m_edge * m_clump_h * m_slope_cov * m_desert_short;
+        uint m_tint = compute_grass_tint(soil_lin, biome, 3u, m_straw, mr_pal, mr_luma);
+        emit_instance(vec3(px, py, gt.z), gt.fn, m_yaw, m_scale, m_tint, 3u, TIER_COARSE_GRASS, lod_q_macro, soil_pk);
+        return;
+    }
+
+    // --- Ring 1 (Phase 6): Emit LOD1 Mid-Range Seamless Carpet (proto_id = 2) ---
+    if (ring_mode == 1u)
+    {
+        uint mid_h = terrain_hash_u32(jh ^ 0x3c6ef372u);
+        float mid_roll = float(mid_h & 0xFFFFu) * (1.0 / 65535.0);
+        if (mid_roll >= grass_p)
+            return;
+
+        uint mh2 = terrain_hash_u32(mid_h ^ 0x85ebca6bu);
+        uint mh3 = terrain_hash_u32(mh2 ^ 0xc2b2ae35u);
+        float r_sz   = float(mid_h >> 16u) * (1.0 / 65535.0);
+        float r_pal  = float(mh2 & 0xFFFFu) * (1.0 / 65535.0);
+        float r_luma = float(mh2 >> 16u) * (1.0 / 65535.0);
+        float yaw    = float(mh3 >> 16u) * (TWO_PI / 65535.0);
+        float border_dry = 1.0 - smoothstep(0.12, 0.40, grass_mask);
+        float mid_straw;
+        if (biome == BIOME_DESERT)
+            mid_straw = clamp(max(0.04 + 0.26 * border_dry + 0.16 * rock_collar, bg_yellow * 0.48), 0.0, 0.58);
+        else if (biome == BIOME_BEACH)
+            mid_straw = clamp(0.04 + 0.24 * border_dry + 0.14 * rock_collar, 0.0, 0.34);
+        else
+            mid_straw = clamp(0.02 + 0.08 * border_dry, 0.0, 0.12);
+
+        float edge_f = mix(0.42, 1.0, smoothstep(0.16, 0.58, grass_mask));
+        float clump_h = 0.82 + 0.38 * (0.60 * macro_clump + 0.40 * clump);
+        float slope_cov = 1.0 / clamp(gt.fn.z, 0.78, 1.0);
+        float mid_desert_short = (biome == BIOME_DESERT) ? mix(1.0, 0.70, bg_yellow) : 1.0;
+        float scale = (0.94 + 0.34 * r_sz) * edge_f * clump_h * slope_cov * mid_desert_short;
+        uint tint = compute_grass_tint(soil_lin, biome, 2u, mid_straw, r_pal, r_luma);
+        emit_instance(vec3(px, py, gt.z), gt.fn, yaw, scale, tint, 2u, TIER_COARSE_GRASS, lod_q_mid, soil_pk);
+        return;
+    }
+
+    // --- Ring 0 (Phase 1): Emit LOD0 Fine Near Blade Carpet (protos 0, 1, 4, 5) ---
+    uint cell_h = terrain_hash_u32(jh ^ 0x9e3779b9u);
+    float roll = float(cell_h & 0xFFFFu) * (1.0 / 65535.0);
+    if (roll >= grass_p)
+        return;
+
+    float patch_dry = 0.0;
+    if (biome != BIOME_FOREST)
+    {
+        float rqx = px * 0.8 + py * 0.6;
+        float rqy = py * 0.8 - px * 0.6;
+        patch_dry = 0.62 * (0.5 + 0.5 * terrain_noise2(rqx * 0.68, rqy * 0.68, 931u)) +
+                    0.38 * (0.5 + 0.5 * terrain_noise2(rqx * 2.45, rqy * 2.45, 937u));
+    }
+
+    uint h2 = terrain_hash_u32(cell_h ^ 0x85ebca6bu);
+    uint h3 = terrain_hash_u32(h2 ^ 0xc2b2ae35u);
+    float r_sz   = float(cell_h >> 16u) * (1.0 / 65535.0);
+    float r_pal  = float(h2 & 0xFFFFu) * (1.0 / 65535.0);
+    float r_luma = float(h2 >> 16u) * (1.0 / 65535.0);
+    float r_type = float(h3 & 0xFFFFu) * (1.0 / 65535.0);
+    float yaw    = float(h3 >> 16u) * (TWO_PI / 65535.0);
+
+    float vigor = clamp(0.56 + 0.44 * terrain_noise2(plx * 0.55, ply * 0.38, 223u), 0.0, 1.0);
+    float border_dry = 1.0 - smoothstep(0.08, 0.32, grass_mask);
+
+    float straw_w;
+    if (biome == BIOME_DESERT)
+    {
+        // Data-driven Blood Gulch sun-baked yellow-olive patches vs muted olive-green pockets
+        float edge_dry = border_dry * (0.24 + 0.22 * patch_dry);
+        float collar_dry = rock_collar * (0.28 + 0.16 * patch_dry);
+        float interior_dry = smoothstep(0.68, 0.96, (1.0 - vigor) * 0.45 + patch_dry * 0.45) * 0.14;
+        float yellow_dry = bg_yellow * (0.38 + 0.18 * patch_dry);
+        straw_w = clamp(max(max(edge_dry, collar_dry), max(interior_dry, yellow_dry)), 0.0, 0.62);
+    }
+    else if (biome == BIOME_BEACH)
+    {
+        straw_w = clamp(border_dry * (0.34 + 0.18 * patch_dry) + 0.18 * rock_collar +
+            0.06 * (1.0 - vigor), 0.0, 0.42);
+    }
+    else
+    {
+        straw_w = clamp(0.05 * (1.0 - vigor) + 0.08 * border_dry, 0.0, 0.14);
+    }
+
+    // Wave 58: Pure slender Halo 1 fine-blade grass carpet (protos 0, 1); ferns & tall seed stalks
+    // (protos 4, 5) retired. Bungie's authored bush/pine scenery tags own larger flora while our
+    // 3D carpet stays crisp fine blades with subtle organic height/shade variation and verge taper.
+    uint proto_id = cell_h & 1u;
+    float shade_boost = (biome == BIOME_FOREST) ? (1.0 + 0.10 * gt.shade_canopy) : 1.0;
+
+    float clump_h = (0.80 + 0.44 * (0.55 * macro_clump + 0.45 * clump)) * shade_boost;
+    float dry_scale = 1.0 - (biome == BIOME_DESERT ? 0.08 : 0.05) * straw_w;
+    float desert_short = (biome == BIOME_DESERT) ? mix(1.0, 0.60, bg_yellow) : 1.0;
+    float base_scale = is_micro ? (0.86 + 0.22 * r_sz) : (is_coarse ? (1.04 + 0.26 * r_sz) : (0.92 + 0.24 * r_sz));
+    float slope_cov = 1.0 / clamp(gt.fn.z, 0.78, 1.0);
+    float scale = base_scale * verge_h * clump_h * dry_scale * slope_cov * desert_short;
+    uint tint = compute_grass_tint(soil_lin, biome, proto_id, straw_w, r_pal, r_luma);
+
+    emit_instance(vec3(px, py, gt.z), gt.fn, yaw, scale, tint, proto_id, tier, lod_q, soil_pk);
+
+    // Steep grassy hillside slope-projection companion clump (Phase 1 LOD0 only; Phase 7 is already 0.06 wu dense)
+    float hill_min = (biome == BIOME_DESERT) ? 0.08 : 0.16;
+    if (!is_micro && grass_mask > hill_min && gt.fn.z < 0.80 && d2 < 5.50 * 5.50)
+    {
+        float gxy_len = length(gt.fn.xy);
+        if (gxy_len > 1.0e-4)
+        {
+            vec2 sdir = gt.fn.xy / gxy_len;
+            vec2 sperp = vec2(-sdir.y, sdir.x);
+            float sgn = (((uint(gx) ^ uint(gy)) & 1u) == 0u) ? 1.0 : -1.0;
+            float lat_j = (r_pal - 0.5) * 0.30 * GRASS_STEP;
+            float px2 = px + sdir.x * (sgn * 0.50 * GRASS_STEP) + sperp.x * lat_j;
+            float py2 = py + sdir.y * (sgn * 0.50 * GRASS_STEP) + sperp.y * lat_j;
+            GroundHit gt2;
+            if (query_ground(px2, py2, gt2) && gt2.fn.z >= 0.55)
+            {
+                bool water_ok = !(biome == BIOME_BEACH && has_water_z && gt2.z < water_z + 0.25);
+                float rn2 = 0.0, rc2 = 0.0;
+                bool rock_ok = (ubo.target_words.z == 0u) || !check_rocks(px2, py2, gt2.z, 0.16, rn2, rc2);
+                if (water_ok && rock_ok)
+                {
+                    int bt2 = find_base_tex(gt2.mat);
+                    float pn2 = (bt2 >= 0) ? 0.0 : terrain_noise2(px2 * 0.18, py2 * 0.18, 743u);
+                    vec3 soil2;
+                    float gm2;
+                    sample_base_tex(bt2, gt2.is_grass_name, gt2.u, gt2.v, biome, pn2, soil2, gm2);
+                    if (gm2 > hill_min)
+                    {
+                        uint p2 = (proto_id ^ 1u) & 1u;
+                        float yaw2 = fract(yaw * (1.0 / TWO_PI) + 0.37) * TWO_PI;
+                        float verge2 = (biome == BIOME_DESERT)
+                            ? mix(0.30, 1.0, smoothstep(0.08, 0.56, gm2))
+                            : mix(0.38, 1.0, smoothstep(0.16, 0.58, gm2));
+                        float bg_yel2 = (biome == BIOME_DESERT)
+                            ? (1.0 - smoothstep(0.50, 0.90, desert_grass_cover(bt2, gt2.u, gt2.v)))
+                            : 0.0;
+                        float dshort2 = (biome == BIOME_DESERT) ? mix(1.0, 0.60, bg_yel2) : 1.0;
+                        float scale2 = clamp(base_scale * verge2 * clump_h * dry_scale * slope_cov * dshort2 * 0.92, 0.32, 1.38);
+                        uint tint2 = compute_grass_tint(soil2, biome, p2, straw_w * 0.85, r_luma, r_sz);
+                        uint soil_pk2 = pack_soil_meta(soil2, rc2);
+                        emit_instance(vec3(px2, py2, gt2.z), gt2.fn, yaw2, scale2, tint2, p2, TIER_FINE_GRASS, lod_q, soil_pk2);
+                    }
+                }
+            }
+        }
+    }
+}
+
+void eval_stone_cell(int gx, int gy, bool is_outer)
+{
+    float stone_step = ubo.eye_step.w;
+    float jx = terrain_hash01(gx, gy, 4111u);
+    float jy = terrain_hash01(gx, gy, 4127u);
+    float px = (float(gx) + 0.10 + 0.80 * jx) * stone_step;
+    float py = (float(gy) + 0.10 + 0.80 * jy) * stone_step;
+    float dx = px - ubo.eye_step.x;
+    float dy = py - ubo.eye_step.y;
+    float d2 = dx * dx + dy * dy;
+
+    bool has_outer_scree = (ubo.meta.z != 0u);
+    bool is_hero_coarse = has_outer_scree && ((gx & 1) == 0) && ((gy & 1) == 0);
+    bool is_med_coarse = has_outer_scree && !is_hero_coarse && (((uint(gx) ^ uint(gy)) & 1u) == 0u);
+    uint cell_h = terrain_hash_2i(gx, gy, 4133u);
+    uint stone_lod_q = is_hero_coarse ? (28u + ((cell_h >> 8u) & 31u)) : 0u;
+
+    float r_outer_scatter = (ubo.grid_origin.w > 1.0) ? ubo.grid_origin.w : R_OUTER_SCATTER;
+    float r_outer_zero = max(r_outer_scatter - 2.40, 18.00);
+    float r_hero_scatter = is_hero_coarse
+        ? min(R_HERO_STONE_SCATTER, clutter_hero_stone_r_zero(stone_lod_q, r_outer_zero) + 2.00)
+        : R_SCREE_SCATTER;
+
+    if (is_outer)
+    {
+        float r_lim = is_hero_coarse ? r_hero_scatter : R_SCREE_SCATTER;
+        if (d2 <= R_STONE_SCATTER * R_STONE_SCATTER || d2 > r_lim * r_lim)
+            return;
+    }
+    else
+    {
+        if (d2 > R_STONE_SCATTER * R_STONE_SCATTER)
+            return;
+    }
+
+    GroundHit gt;
+    if (!query_ground(px, py, gt) || gt.fn.z < 0.62)
+        return;
+
+    float rock_near = 0.0;
+    float rock_collar = 0.0;
+    if (ubo.target_words.z > 0u && check_rocks(px, py, gt.z, 0.16, rock_near, rock_collar))
+        return;
+
+    uint biome = ubo.meta.x;
+    int bt = find_base_tex(gt.mat);
+    float patch_n = (biome == BIOME_BEACH || bt < 0) ? terrain_noise2(px * 0.18, py * 0.18, 743u) : 0.0;
+    vec3 soil_lin;
+    float grass_mask;
+    sample_base_tex(bt, gt.is_grass_name, gt.u, gt.v, biome, patch_n, soil_lin, grass_mask);
+
+    if (biome == BIOME_DESERT && grass_mask >= 0.46)
+        return;
+    if (biome == BIOME_BEACH && (grass_mask >= 0.10 || gt.fn.z < 0.70))
+        return;
+    if (biome == BIOME_FOREST && grass_mask > 0.72 && rock_collar < 0.16)
+        return;
+
+    float plx = px * 0.79 + py * 0.613;
+    float ply = -px * 0.613 + py * 0.79;
+    float macro_clump = clamp(
+        0.62 * (0.5 + 0.5 * terrain_noise2(plx * 0.16, ply * 0.16, 613u)) +
+        0.38 * (0.5 + 0.5 * terrain_noise2(plx * 0.52, ply * 0.52, 619u)), 0.0, 1.0);
+    float wash_n = 0.5 + 0.5 * terrain_noise2(plx * 1.15, ply * 1.15, 317u);
+    float slope_w = 1.0 - smoothstep(0.80, 0.965, gt.fn.z);
+    float steep_talus = 1.0 - smoothstep(0.72, 0.93, gt.fn.z);
+    float rock_talus = max(rock_near, rock_collar * 0.78);
+    float wash = clamp(0.32 + 0.44 * macro_clump +
+                       0.22 * (wash_n * 2.0 - 1.0) +
+                       0.55 * rock_talus + 0.40 * steep_talus, 0.05, 1.0);
+    float roll = terrain_hash01(gx, gy, 4129u);
+    float yaw = terrain_hash01(gx, gy, 4157u) * TWO_PI;
+    float r_sz = terrain_hash01(gx, gy, 4139u);
+
+    uint proto_id = 6u;
+    float scale = 1.0;
+    float ctx_w = 0.25;
+    bool is_coarse = is_hero_coarse || is_med_coarse;
+
+    if (biome == BIOME_DESERT)
+    {
+        // Retired flat untextured tan desert pebble blocks (terrain_pbr.glsl handles desert grit cleanly).
+        return;
+    }
+    else if (biome == BIOME_BEACH)
+    {
+        // Wave 63D: Organic Astra coastal pebble & scalloped shell scatter across boulder aprons,
+        // wet/damp waterline, and open dry beach sand (tapering off on high inland cliff roads).
+        bool has_water_z = (ubo.proto_slice[0].z != 0u);
+        float water_z = uintBitsToFloat(ubo.proto_slice[0].w);
+        float dz = has_water_z ? (gt.z - water_z) : gt.z;
+        float shore_band = 0.0;
+        float beach_keep = 1.0;
+        if (has_water_z)
+        {
+            if (dz < -0.015)
+                return;
+            shore_band = smoothstep(-0.015, 0.05, dz) * (1.0 - smoothstep(0.28, 0.85, dz));
+            beach_keep = 1.0 - smoothstep(2.60, 5.20, dz);
+        }
+        else
+        {
+            shore_band = smoothstep(0.45, 0.82, patch_n) * 0.65;
+        }
+        // Encode exact normalized height above water_z in [0..0.45 wu] cleanly into ctx_w
+        ctx_w = clamp(1.0 - dz * (1.0 / 0.45), 0.0, 1.0);
+
+        if (rock_talus > 0.14)
+        {
+            // Denser dark coastal cobble/gravel apron around TRELLIS.2 boulder footholds
+            float cob_p = clamp(0.34 + rock_talus * (0.56 + 0.34 * macro_clump), 0.0, 0.95);
+            if (roll >= cob_p)
+                return;
+            proto_id = ((cell_h & 3u) == 0u) ? (10u + ((cell_h >> 2u) & 1u)) : (6u + ((cell_h >> 2u) & 1u));
+            scale = is_coarse ? (0.94 + 0.34 * r_sz) : (0.78 + 0.34 * r_sz);
+        }
+        else if (shore_band > 0.06)
+        {
+            // Wet surf & capillary damp waterline: ribbed scallop shells + glossy dark pebbles
+            float wrack_p = shore_band * (0.24 + 0.56 * smoothstep(0.30, 0.75, macro_clump));
+            if (roll >= wrack_p)
+                return;
+            proto_id = ((cell_h & 7u) < 5u) ? (10u + ((cell_h >> 3u) & 1u)) : (6u + ((cell_h >> 3u) & 1u));
+            scale = is_coarse ? (0.90 + 0.34 * r_sz) : (0.76 + 0.32 * r_sz);
+        }
+        else if (beach_keep > 0.04)
+        {
+            // Open dry beach sand: tasteful understated scatter of dark pebbles & sparse shells
+            float rhythm = 0.55 * macro_clump + 0.45 * wash_n;
+            // Drifts of stones with bare sand between them, not an even sprinkle
+            float open_p = beach_keep * (0.04 + 0.70 * smoothstep(0.46, 0.74, rhythm));
+            if (roll >= open_p)
+                return;
+            proto_id = ((cell_h & 7u) < 3u) ? (10u + ((cell_h >> 3u) & 1u)) : (6u + ((cell_h >> 3u) & 1u));
+            scale = is_coarse ? (0.88 + 0.32 * r_sz) : (0.74 + 0.32 * r_sz);
+        }
+        else
+        {
+            return;
+        }
+    }
+    else if (biome == BIOME_FOREST)
+    {
+        float bog_w = 1.0 - smoothstep(0.05, 0.13, soil_lin.g);
+        float geo_w = max(rock_talus * 0.90, slope_w * 0.60);
+        // Keep flat worn Warthog road centers clear of random stones; cluster stones along
+        // boulder aprons, cliff skirts/banks, path margins, and dark mossy bog beds!
+        float flat_path_center = (1.0 - smoothstep(0.02, 0.14, grass_mask))
+                               * smoothstep(0.90, 0.96, gt.fn.z)
+                               * (1.0 - smoothstep(0.04, 0.20, rock_talus))
+                               * smoothstep(0.07, 0.12, soil_lin.r);
+        float floor_w = smoothstep(0.32, 0.82, macro_clump) * (0.26 + 0.18 * bog_w)
+                      * (1.0 - 0.92 * flat_path_center);
+        float stone_p = clamp(floor_w + geo_w * (0.48 + 0.52 * macro_clump), 0.0, 0.84);
+        if (roll >= stone_p)
+            return;
+        bool heavy_root = (geo_w > 0.28 || bog_w > 0.35) && ((cell_h & 3u) < 2u);
+        proto_id = heavy_root ? (10u + (cell_h & 1u)) : (6u + (cell_h & 3u));
+        scale = is_coarse ? (0.94 + 0.42 * r_sz) : (0.76 + 0.38 * r_sz);
+        ctx_w = clamp(0.42 + 0.45 * macro_clump + 0.25 * rock_collar, 0.0, 1.0);
+    }
+    else if (biome == BIOME_SNOW)
+    {
+        // ZERO origami snow-crust ridges & ZERO glacial ice shards on snow, dirt, or frozen lakes!
+        // Only subtle low rounded frost-slate cobbles nestled tightly at large boulder bases.
+        if (rock_talus > 0.42 && roll < (rock_talus - 0.35) * 0.55)
+        {
+            proto_id = 10u + (cell_h & 1u);
+            scale = 0.72 + 0.30 * r_sz;
+            ctx_w = clamp(0.55 + 0.45 * (1.0 - steep_talus), 0.30, 1.0);
+        }
+        else
+        {
+            return;
+        }
+    }
+    else
+    {
+        // VOLCANIC: jagged dark basalt & glassy obsidian shards concentrated on ridges, cliff skirts & rock bases
+        float geo_w = max(rock_talus * 0.92, steep_talus * 0.82);
+        float flat_open = smoothstep(0.93, 0.98, gt.fn.z) * (1.0 - smoothstep(0.05, 0.22, rock_talus));
+        float band_w = smoothstep(0.28, 0.78, macro_clump) * (0.32 + 0.20 * wash_n) * (1.0 - 0.55 * flat_open);
+        float stone_p = clamp(band_w + geo_w * (0.50 + 0.50 * macro_clump), 0.0, 0.90);
+        if (roll >= stone_p)
+            return;
+        bool heavy_shard = (geo_w > 0.32 && (cell_h & 3u) < 2u) || (is_hero_coarse && (cell_h & 3u) == 0u);
+        proto_id = heavy_shard ? (10u + (cell_h & 1u)) : (6u + (cell_h & 3u));
+        scale = is_hero_coarse ? (1.04 + 0.44 * r_sz) : (0.80 + 0.40 * r_sz);
+        ctx_w = clamp(0.30 + 0.70 * steep_talus, 0.0, 1.0);
+    }
+
+    float r_luma = terrain_hash01(gx, gy, 4153u);
+    uint tier = is_hero_coarse ? TIER_FINE_GRASS : (is_med_coarse ? TIER_COARSE_SCREE : TIER_FINE_STONE);
+    uint tint = compute_stone_tint(soil_lin, biome, wash, r_luma);
+    uint soil_pk = pack_soil_meta(soil_lin, ctx_w);
+
+    emit_instance(vec3(px, py, gt.z), gt.fn, yaw, scale, tint, proto_id, tier, stone_lod_q, soil_pk);
+}
+
+void eval_trail_slot(uint idx)
+{
+    uint inst_base = ubo.target_words.x;
+    uint trail_base = ubo.target_words.y;
+    uint trail_count = min(ubo.target_words.w, 64u);
+    if (idx >= MAX_CLUTTER_INSTS || inst_base == 0u || trail_base == 0u)
+        return;
+
+    uint inst_at = inst_base + idx * 16u;
+    uint proto_id = hit_table.words[inst_at + 13u] & 0xFFu;
+    if (proto_id >= 6u || trail_count == 0u)
+    {
+        hit_table.words[trail_base + idx] = 0u;
+        return;
+    }
+
+    float ix = uintBitsToFloat(hit_table.words[inst_at + 3u]);
+    float iy = uintBitsToFloat(hit_table.words[inst_at + 7u]);
+    if (ix < ubo.trail_aabb.x || ix > ubo.trail_aabb.y ||
+        iy < ubo.trail_aabb.z || iy > ubo.trail_aabb.w)
+    {
+        hit_table.words[trail_base + idx] = 0u;
+        return;
+    }
+
+    float iz = uintBitsToFloat(hit_table.words[inst_at + 11u]);
+    vec2 sim_bend = vec2(0.0);
+    float sim_flatten = 0.0;
+
+    for (uint ti = 0u; ti < trail_count; ti++)
+    {
+        vec4 tp = ubo.trail_pos[ti];
+        vec4 td = ubo.trail_dir[ti];
+        vec2 dv = vec2(ix - tp.x, iy - tp.y);
+        float r = tp.w;
+        float d2 = dot(dv, dv);
+        if (d2 < r * r && abs(iz - tp.z) < 1.35)
+        {
+            float d = sqrt(d2);
+            float inv_r = (r > 1.0e-4) ? (1.0 / r) : 1.0e4;
+            float w = 1.0 - d * inv_r;
+            w = w * w * (3.0 - 2.0 * w) * td.z;
+            if (w > 1.0e-4)
+            {
+                vec2 out_dir = (d > 1.0e-4) ? (dv / d) : vec2(1.0, 0.0);
+                sim_flatten = max(sim_flatten, w);
+                vec2 bdir;
+                if (td.w > 0.5)
+                {
+                    bdir = out_dir;
+                }
+                else
+                {
+                    vec2 tvec = td.xy + 0.35 * out_dir + vec2(1.0e-5, 0.0);
+                    float tlen = length(tvec);
+                    bdir = (tlen > 1.0e-6) ? (tvec / tlen) : out_dir;
+                }
+                sim_bend += bdir * w;
+            }
+        }
+    }
+
+    if (sim_flatten > 1.0e-3 || dot(sim_bend, sim_bend) > 1.0e-6)
+    {
+        sim_flatten = min(sim_flatten, 1.0);
+        float blen = length(sim_bend);
+        if (blen > 1.0)
+            sim_bend /= blen;
+        int qx = clamp(int(round(sim_bend.x * 127.0)), -127, 127);
+        int qy = clamp(int(round(sim_bend.y * 127.0)), -127, 127);
+        uint qf = uint(clamp(int(round(sim_flatten * 255.0)), 0, 255));
+        hit_table.words[trail_base + idx] = (uint(qx) & 0xFFu) | ((uint(qy) & 0xFFu) << 8u) | (qf << 16u);
+    }
+    else
+    {
+        hit_table.words[trail_base + idx] = 0u;
+    }
+}
+
+void main()
+{
+    if (pc.phase == 0u)
+    {
+        // Clear all 65,536 instance slots (sentinel proto_id = 0xFF + far pos = 1e9 so
+        // Mode 2 lt2_clutter_cull.comp skips unfilled slots in 1 L2 read!)
+        uint idx = gl_WorkGroupID.x * 64u + gl_LocalInvocationIndex;
+        if (idx < 16u)
+            sc.counters[idx] = 0u;
+        if (idx < MAX_CLUTTER_INSTS && ubo.target_words.x != 0u)
+        {
+            uint at = ubo.target_words.x + idx * 16u;
+            uint far_bits = floatBitsToUint(1.0e9);
+            hit_table.words[at + 3u]  = far_bits;
+            hit_table.words[at + 7u]  = far_bits;
+            hit_table.words[at + 11u] = far_bits;
+            hit_table.words[at + 13u] = 0xFFu;
+        }
+        return;
+    }
+
+    if (pc.phase == 5u)
+    {
+        uint idx = gl_WorkGroupID.x * 64u + gl_LocalInvocationIndex;
+        eval_trail_slot(idx);
+        return;
+    }
+
+    uint count_x = pc.dims & 0xFFFFu;
+    uint count_y = pc.dims >> 16u;
+    uint ix = gl_GlobalInvocationID.x;
+    uint iy = gl_GlobalInvocationID.y;
+    if (ix >= count_x || iy >= count_y)
+        return;
+
+    if (pc.phase == 7u)
+    {
+        // Phase 7: Wave 57A View-Weighted Ultra-Near Micro-Ring (MICRO_STEP = 0.06 wu = 18.3 cm, tier 2)
+        int gx = pc.gx0 + int(ix);
+        int gy = pc.gy0 + int(iy);
+        eval_grass_cell(gx, gy, false, 3u);
+    }
+    else if (pc.phase == 1u)
+    {
+        // Phase 1: LOD0 Near Fine Blade Carpet (d <= 11.60 wu, STEP = 0.10 wu, ALL cells)
+        int gx = pc.gx0 + int(ix);
+        int gy = pc.gy0 + int(iy);
+        bool is_coarse = (((uint(gx) ^ uint(gy)) & 1u) == 0u);
+        eval_grass_cell(gx, gy, is_coarse, 0u);
+    }
+    else if (pc.phase == 6u)
+    {
+        // Phase 6: LOD1 Mid Seamless Carpet (exact world-locked 2x2 checkerboard, 0.283 wu spacing)
+        int gy = pc.gy0 + int(iy) * 2;
+        int par = (gy >> 1) & 1;
+        int gx = pc.gx0 + int(ix) * 4 + par * 2;
+        eval_grass_cell(gx, gy, true, 1u);
+    }
+    else if (pc.phase == 2u)
+    {
+        // Phase 2: Near Hero Stone / Cobble / Wrack Disk (d <= 9.50 wu)
+        int gx = pc.gx0 + int(ix);
+        int gy = pc.gy0 + int(iy);
+        eval_stone_cell(gx, gy, false);
+    }
+    else if (pc.phase == 3u)
+    {
+        // Phase 3: LOD2 Far Macro Turf Mats (exact world-locked 4x4 checkerboard, 0.566 wu spacing)
+        int gy = pc.gy0 + int(iy) * 4;
+        int par = (gy >> 2) & 1;
+        int gx = pc.gx0 + int(ix) * 8 + par * 4;
+        eval_grass_cell(gx, gy, true, 2u);
+    }
+    else if (pc.phase == 4u)
+    {
+        // Phase 4: Mid/Far Coarse Stone/Rock Ring (checkerboard ((gx^gy)&1)==0 ONLY)
+        int gy = pc.gy0 + int(iy);
+        int gx = pc.gx0 + int(ix) * 2;
+        if (((uint(gx) ^ uint(gy)) & 1u) != 0u)
+            gx += 1;
+        eval_stone_cell(gx, gy, true);
+    }
+}

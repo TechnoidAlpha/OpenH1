@@ -43,11 +43,12 @@ touchscreen; the host's LOBBY TEXT CHAT has it on or off for everyone. -->
 		<column id="tag" width="72" grow="24" gap="2" align="right" touch="88 0 62 48 24"/>
 	</table>
 	<panel if="lobby.details">
-		<picture set="maps" frame="lobby.map.picture" height="132" touch-height="72"/>
-		<heading text="{lobby.gametype}"/>
-		<text text="{lobby.where}"/>
+		<picture set="maps" frame="lobby.map.picture" height="104" touch-height="72"/>
+		<picture set="missions" frame="lobby.mission.picture" height="104" touch-height="72"/>
+		<heading text="{lobby.gametype}" if="lobby.guest"/>
+		<text text="{lobby.where}" if="lobby.guest"/>
 		<text text="AUTHOR: {lobby.author}" if="lobby.author"/>
-		<text text="{lobby.description}" lines="2" touch-lines="1"/>
+		<text text="{lobby.description}" lines="2" touch-lines="1" if="lobby.guest"/>
 		<pills>
 			<pill text="{lobby.kind}" tone="lobby.kind.tone" width="64"/>
 			<pill text="{lobby.tick}" tone="2" width="64"/>
@@ -57,17 +58,17 @@ touchscreen; the host's LOBBY TEXT CHAT has it on or off for everyone. -->
 		<text text="{coop.listing}" lines="2" if="coop.listing"/>
 		<text text="{coop.link}" if="coop.link" when="pointer"/>
 		<text text="{coop.problem}" lines="2" if="coop.problem"/>
+		<choice label="MAP" value="{lobby.map}" left="lobby map left" right="lobby map right" do="lobby map pick" if="lobby.host.map"/>
+		<choice label="MODE" value="{lobby.gametype}" left="lobby gametype left" right="lobby gametype right" do="lobby gametype pick" if="lobby.host.mp"/>
+		<choice label="HOST" value="{lobby.access}" left="lobby access left" right="lobby access right" if="lobby.access.shown"/>
 		<choice label="BOTS" value="{lobby.bots}" left="lobby bots left" right="lobby bots right" if="lobby.bots.shown" dim="lobby.bots.count.locked"/>
 		<choice label="SKILL" value="{lobby.skill}" left="lobby skill left" right="lobby skill right" if="lobby.bots.some" dim="lobby.bots.locked"/>
 		<choice label="TEAMS" value="{lobby.teams}" left="lobby teams left" right="lobby teams right" if="lobby.bots.some" dim="lobby.bots.locked"/>
-		<choice label="HIJACK" value="{lobby.hijack}" left="lobby hijack left" right="lobby hijack right" if="lobby.hijack.shown"/>
-		<choice label="LINK" value="{lobby.spartan_link}" left="lobby spartan link left" right="lobby spartan link right" if="lobby.spartan_link.shown"/>
 		<choice label="BATTLE" value="{lobby.battle}" left="lobby battle left" right="lobby battle right" if="lobby.battle.shown"/>
 		<choice label="SCORE" value="{lobby.scoring}" left="lobby scoring left" right="lobby scoring right" if="lobby.scoring.shown"/>
-		<text text="{lobby.status}" lines="2"/>
+		<text text="{lobby.status}" lines="1"/>
 		<heading text="{lobby.waiting}" if="lobby.waiting"/>
 		<button key="accept" label="{coop.fix}" if="coop.fix" do="lobby fix"/>
-		<button key="accept" label="HOST CONTROLS" if="lobby.controls" do="lobby host" when="pointer"/>
 		<button key="accept" label="GAME SETTINGS" if="lobby.settings" do="lobby settings"/>
 		<button key="accept" label="{lobby.start}" if="lobby.host" do="lobby start"/>
 	</panel>
@@ -97,11 +98,11 @@ touchscreen; the host's LOBBY TEXT CHAT has it on or off for everyone. -->
 		<button key="back" label="BACK" if="lobby.panel.open" do="lobby close" touch-width="84"/>
 		<button key="back" label="LEAVE" if="lobby.details" touch-width="84"/>
 		<button key="dpad" label="CHANGE TEAM" side="right" if="lobby.team.change" do="lobby team toggle" touch-width="120"/>
-		<button key="y" label="COPY LINK" side="right" if="coop.link" do="lobby invite" when="pointer"/>
+		<button key="y" label="COPY LINK" side="right" if="lobby.invite" do="lobby invite" when="pointer"/>
 		<button key="rb" label="INVITE FRIENDS" side="right" if="lobby.invite" do="lobby friends" when="pointer"/>
 		<button key="rb" label="INVITE" side="right" if="lobby.invite" do="lobby friends" touch-width="80" when="touch"/>
 		<button key="x" label="ADD PLAYER" side="right" if="lobby.add" touch-width="106"/>
 		<button key="lb" label="CHAT" side="right" if="lobby.chat" do="lobby chat" when="pointer"/>
-		<button key="rt" label="HOST CONTROLS" side="right" if="lobby.controls" do="lobby host" touch-width="130" when="touch"/>
+		<button key="rt" label="HOST CONTROLS" side="right" if="lobby.controls" do="lobby host" touch-width="130"/>
 	</buttons>
 </screen>

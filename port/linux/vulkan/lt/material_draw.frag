@@ -10,8 +10,11 @@
 #version 460
 #extension GL_EXT_nonuniform_qualifier : require
 #extension GL_GOOGLE_include_directive : require
+#ifdef OPAQUE
+layout(early_fragment_tests) in;
+#endif
 
-#define HIT_TEXTURES 512u
+#define HIT_TEXTURES 1024u
 #define MATERIAL_NO_HITS
 #define MATERIAL_DRAW_STAGES
 
@@ -164,7 +167,9 @@ vec4 klass;
 #endif
 
 #define MATERIAL_FLAG_PT 64u
+#define MATERIAL_FLAG_NO_FOG 128u
 #define MATERIAL_PT ((uint(draw.material_view.w + 0.5) & MATERIAL_FLAG_PT) != 0u)
+#define MATERIAL_NO_FOG ((uint(draw.material_view.w + 0.5) & MATERIAL_FLAG_NO_FOG) != 0u)
 #include "material.glsl"
 
 // ---------- the inputs' and guides' words (xgpu_spirv.c's world_ao_inputs, lt_octahedral, lt_e1_guides,
@@ -178,6 +183,8 @@ vec4 klass;
 #define MATERIAL_FLAG_INPUTS 16u
 #define MATERIAL_FLAG_OCCLUDER 32u
 #define MATERIAL_ALPHA_SHIFT 8u
+// Track 4: GPU-synthesized physical PBR normal + ORM maps (true linear roughness, metallic, tint-safe albedo mod)
+#define MATERIAL_FLAG_SYNTH_PBR 4096u
 // (xgpu_vulkan_lt2_materials.h's XGPU_VULKAN_LT2_RELIEF_RUBBER_METAL_BIAS)
 #define MATERIAL_RELIEF_RUBBER_METAL_BIAS 2.0
 // (xgpu.h's XGPU_WORLD_AO_INPUT_*, xgpu_spirv.h's XGPU_SPIRV_GUIDES_*)
@@ -222,12 +229,17 @@ bool alpha_passes(uint function, float alpha, float reference)
 }
 
 // octahedral, packSnorm2x16, of n as it is (world_ao_inputs' folding)
-uint octahedral(vec3 n)
+vec2 octahedral_vec2(vec3 n)
 {
     vec3 a = abs(n);
     vec2 folded = n.xy / max(a.x + a.y + a.z, 1.0e-24);
     vec2 flipped = (vec2(1.0) - abs(folded.yx)) * mix(vec2(-1.0), vec2(1.0), greaterThanEqual(folded, vec2(0.0)));
-    return packSnorm2x16(n.z < 0.0 ? flipped : folded);
+    return n.z < 0.0 ? flipped : folded;
+}
+
+uint octahedral(vec3 n)
+{
+    return packSnorm2x16(octahedral_vec2(n));
 }
 
 // the interpolated normal by its inverse length (world_ao_inputs' n)
@@ -268,6 +280,32 @@ uint motion_word()
 uint share_byte(float x)
 {
     return uint(int(floor(clamp(x, 0.0, 1.0) * 255.0 + 0.5)));
+}
+
+// Hardware quad-derivative specular AA (Kaplanyan-Hill / Toksvig): computes screen-space normal
+// variance (0.25 * (|dFdxFine(n)|^2 + |dFdyFine(n)|^2)) in 1 cycle with zero memory traffic.
+// Adds directly to GGX alpha^2 = r^4, capped at 0.18 (max widened r ~= 0.65).
+float pt_toksvig_add_a2(vec3 shaded)
+{
+    vec3 dnx = dFdxFine(shaded);
+    vec3 dny = dFdyFine(shaded);
+    float dx2 = dot(dnx, dnx);
+    float dy2 = dot(dny, dny);
+    return (!isnan(dx2) && !isnan(dy2) && !isinf(dx2) && !isinf(dy2))
+        ? clamp(0.25 * (dx2 + dy2), 0.0, 0.24) : 0.0;
+}
+
+// Packs add_a2 (clamped to [0, 0.18], wire range [0, 0.36]) into inputs.y[16..23] (bit 31 marker).
+// Unused by non-PT World AO (which reads inputs.y[16..31] as AO half-float).
+uint pt_toksvig_pack(float add_a2)
+{
+    float clamped = (!isnan(add_a2) && !isinf(add_a2)) ? clamp(add_a2, 0.0, 0.24) : 0.0;
+    return 0x80000000u | (share_byte(clamped * (1.0 / 0.36)) << 16u);
+}
+
+uint pt_toksvig_word(vec3 shaded)
+{
+    return pt_toksvig_pack(pt_toksvig_add_a2(shaded));
 }
 
 // the guides (lt_e1_guides): shaded the shaded normal, or none (the interpolated one's), roughness < 0 none,
@@ -322,11 +360,54 @@ vec4 model_fog()
     return vec4(draw.fog_color.rgb, clamp(factor, 0.0, 1.0));
 }
 
+// Apply Track 4 GPU-synthesized physical PBR maps (R=AO/matrix, G=linear roughness, B=metallic,
+// A=player-tint-safe albedo modulation centered at 0.5 -> [0.25, 1.75]).
+#include "pt_thin_film.glsl"
+#include "cov_weapons.glsl"
+#include "fp_ar.glsl"
+#define WAVE7_UNIT
+#include "fp_hands.glsl"
+#include "magnum.glsl"
+#include "unsc_arsenal.glsl"
+#undef WAVE7_UNIT
+void material_pt_apply_synth_pbr(vec4 orm, inout Material m)
+{
+    float ao = clamp(orm.r, 0.08, 1.0);
+    float rough = clamp(orm.g, 0.06, 0.95);
+    float metal = clamp(orm.b, 0.0, 1.0);
+    float albedo_mod = mix(0.25, 1.75, clamp(orm.a, 0.0, 1.0));
+    vec3 base_col = max(m.diffuse, vec3(0.0)) * albedo_mod;
+    float spec_ao = mix(1.0, ao, 0.55);
+    float graz_ao = mix(1.0, ao, 0.45);
+    // Physical Schlick dielectric Fresnel: smooth dielectrics (glass, glossy enamel) reach F90 ~0.92;
+    // rough dielectrics (matte rubber, pebbled polymer) suppress grazing to F90 ~0.14..0.18.
+    float smooth_diel = 1.0 - smoothstep(0.16, 0.50, rough);
+    vec3 diel_f0 = mix(vec3(0.020, 0.022, 0.025), vec3(0.036, 0.040, 0.044), smooth_diel);
+    vec3 diel_f90 = mix(vec3(0.14, 0.15, 0.17), vec3(0.92, 0.94, 0.96), smooth_diel);
+    // Conductor F0: dark low-chroma military gunmetal stays neutral steel, while high-purity bright
+    // conductors (M6D chrome slide) and colored metals (Covenant metallic pearl, brass) tint F0 physically.
+    float base_max = max(base_col.r, max(base_col.g, base_col.b));
+    float base_min = min(base_col.r, min(base_col.g, base_col.b));
+    float chroma = base_max - base_min;
+    float f0_tint = clamp(0.32 + 0.50 * smoothstep(0.45, 0.90, metal) *
+        max(smoothstep(0.38, 0.72, base_max), smoothstep(0.06, 0.22, chroma)), 0.32, 0.86);
+    vec3 tinted_f0 = clamp(base_col * 1.25 + vec3(0.14), vec3(0.24), vec3(0.92));
+    vec3 metal_f0 = mix(vec3(0.36, 0.38, 0.42), tinted_f0, f0_tint);
+    vec3 metal_graz = mix(vec3(0.82, 0.85, 0.88), mix(vec3(0.94), tinted_f0, 0.30), smoothstep(0.55, 0.92, metal));
+    float metal_w = smoothstep(0.02, 0.22, metal);
+    m.specular = mix(diel_f0, metal_f0, metal * metal) * spec_ao;
+    m.grazing = mix(diel_f90, metal_graz, metal_w) * graz_ao;
+    m.diffuse = base_col * (1.0 - metal * 0.65) * ao;
+    // On backlit emissive synth surfaces (e.g. AR LCD glass), let baked phosphor matrix/aperture shape emission
+    if (any(greaterThan(m.emission, vec3(0.0))))
+        m.emission *= mix(0.45, 1.25, ao);
+}
+
 // a model's shaded normal from its normal map (xgpu_spirv.c's material_read): the map's tangent frame from the
 // position's and coordinates' derivatives
-vec3 model_mapped_normal(vec3 n, vec2 uv)
+vec3 model_mapped_normal(vec3 n, vec2 uv, vec3 tc, bool tiled)
 {
-    vec3 t = (texture(normal_map, uv).rgb * 255.0 - vec3(128.0)) / vec3(127.0);
+    vec3 t = ((tiled ? textureLod(normal_map,tc.xy,tc.z) : texture(normal_map,uv)).rgb * 255.0 - vec3(128.0)) / vec3(127.0);
     vec3 dp1 = dFdx(world_position), dp2 = dFdy(world_position);
     vec2 duv1 = dFdx(uv), duv2 = dFdy(uv);
     vec3 dp2perp = cross(dp2, n), dp1perp = cross(n, dp1);
@@ -411,20 +492,73 @@ void main()
     bool environment_on_model = index != 0u &&
         (table.words[HIT_EVALS + (index - 1u) * 32u + 1u] & (15u | EVAL_ENVIRONMENT_ON_MODEL)) ==
         (EVAL_CLASS_MODEL | EVAL_ENVIRONMENT_ON_MODEL);
+#ifndef OPAQUE
     float base_alpha = environment_on_model ? texture(stage2, projected(t2) * draw.texture_scale[2].xy).a :
         texture(stage0, uv).a;
     if (alpha_function != 0u && !alpha_passes(alpha_function, base_alpha, draw.alpha_reference))
         discard;
+#endif
     // (its inputs and guides as its twin's: an occluder's none, the first-person weapon's)
     bool has_orm = (flags & MATERIAL_FLAG_ORM_MAP) != 0u;
     bool has_normal = (flags & MATERIAL_FLAG_NORMAL_MAP) != 0u;
+    bool has_synth_pbr = (flags & MATERIAL_FLAG_SYNTH_PBR) != 0u;
+    uint w4code=(flags>>13u)&127u;
+    bool w4=MATERIAL_PT && has_synth_pbr && has_normal && has_orm && !environment_on_model &&
+        index!=0u && w4code>0u && w4code<=37u;
+    vec3 w4tc=vec3(0.);
+    vec2 w4at=vec2(0.);
+    vec3 wd=vec3(0.),wf=vec3(0.),wg=vec3(0.),we=vec3(0.);
+    float wr=.5;
+    if(w4code>=1u && w4code<=12u){
+        uint prof=w4code-1u;
+        w4tc=cw_coord(prof,uv,dFdx(uv),dFdy(uv),false);
+        w4at=cw_coord(prof,uv,vec2(0),vec2(0),true).xy;
+    }
+    if(w4code>=13u && w4code<=16u){
+        uint prof=w4code-13u;
+        w4tc=ma_coord(prof,uv,dFdx(uv),dFdy(uv),false);
+        w4at=ma_coord(prof,uv,vec2(0),vec2(0),true).xy;
+    }
+    if(w4code>=17u && w4code<=19u){
+        uint prof=w4code-17u;
+        uvec3 grid=fh7_layout(prof);
+        float side=float(grid.y);
+        vec2 dx=dFdx(uv),dy=dFdy(uv);
+        float lod=clamp(log2(max(1.,side*max(length(dx),length(dy)))),0.,log2(side));
+        float edge=.5*exp2(ceil(lod))/side;
+        vec2 offset=vec2(grid.x&1u,grid.x>>1u),dim=vec2(2.,float(grid.z));
+        w4tc=vec3((clamp(fract(uv),edge,1.-edge)+offset)/dim,lod);
+        w4at=(fract(uv)+offset)/dim;
+    }
+    if(w4code>=20u && w4code<=23u){
+        uint prof=w4code-20u;
+        uvec3 grid=mg7_layout(prof);
+        float side=float(grid.y);
+        vec2 dx=dFdx(uv),dy=dFdy(uv);
+        float lod=clamp(log2(max(1.,side*max(length(dx),length(dy)))),0.,log2(side));
+        float edge=.5*exp2(ceil(lod))/side;
+        vec2 offset=vec2(grid.x&1u,grid.x>>1u),dim=vec2(2.,float(grid.z));
+        w4tc=vec3((clamp(fract(uv),edge,1.-edge)+offset)/dim,lod);
+        w4at=(fract(uv)+offset)/dim;
+    }
+    if(w4code>=24u && w4code<=37u){
+        uint prof=w4code-24u;
+        uvec3 grid=ua7_layout(prof);
+        float side=float(grid.y);
+        vec2 dx=dFdx(uv),dy=dFdy(uv);
+        float lod=clamp(log2(max(1.,side*max(length(dx),length(dy)))),0.,log2(side));
+        float edge=.5*exp2(ceil(lod))/side;
+        vec2 offset=vec2(grid.x&1u,grid.x>>1u),dim=vec2(2.,float(grid.z));
+        w4tc=vec3((clamp(fract(uv),edge,1.-edge)+offset)/dim,lod);
+        w4at=(fract(uv)+offset)/dim;
+    }
     float pom_depth = draw.material_view.x;
     float relief_bump = draw.material_view.y;
     float raw_relief_ao = draw.material_view.z;
     bool rubber_metal = raw_relief_ao >= 1.5;
     float relief_ao = rubber_metal ? (raw_relief_ao - MATERIAL_RELIEF_RUBBER_METAL_BIAS) : raw_relief_ao;
     // Uniform draw-level branch: zero overhead on all non-relief models
-    bool has_relief = (pom_depth > 0.0 || relief_bump > 0.0 || rubber_metal) && index != 0u && !environment_on_model &&
+    bool has_relief = !w4 && (pom_depth > 0.0 || relief_bump > 0.0 || rubber_metal) && index != 0u && !environment_on_model &&
         (table.words[HIT_EVALS + (index - 1u) * 32u + 1u] & 15u) == EVAL_CLASS_MODEL;
 
     vec4 orm_tex = vec4(1.0, 0.0, 0.0, 0.0);
@@ -550,18 +684,13 @@ void main()
         }
         else if (relief_bump > 0.0 && fade > 0.001 && valid_jacobian)
         {
+            // 3-tap finite difference reusing h_hit (4 fetches instead of 16-fetch 8-tap Sobel)
             vec2 st = max(1.0 / max(vec2(textureSize(stage0, 0)), vec2(1.0)), 0.5 * (abs(dux0) + abs(duy0)));
             vec2 st2 = st * uv2_ratio;
-            float h_tl = relief_height(uv0_s + vec2(-st.x,  st.y), uv2_s + vec2(-st2.x,  st2.y), dux0, duy0, dux2, duy2, has_orm);
-            float h_t  = relief_height(uv0_s + vec2( 0.0,   st.y), uv2_s + vec2( 0.0,   st2.y), dux0, duy0, dux2, duy2, has_orm);
-            float h_tr = relief_height(uv0_s + vec2( st.x,  st.y), uv2_s + vec2( st2.x,  st2.y), dux0, duy0, dux2, duy2, has_orm);
-            float h_l  = relief_height(uv0_s + vec2(-st.x,  0.0 ), uv2_s + vec2(-st2.x,  0.0 ), dux0, duy0, dux2, duy2, has_orm);
-            float h_r  = relief_height(uv0_s + vec2( st.x,  0.0 ), uv2_s + vec2( st2.x,  0.0 ), dux0, duy0, dux2, duy2, has_orm);
-            float h_bl = relief_height(uv0_s + vec2(-st.x, -st.y), uv2_s + vec2(-st2.x, -st2.y), dux0, duy0, dux2, duy2, has_orm);
-            float h_b  = relief_height(uv0_s + vec2( 0.0,  -st.y), uv2_s + vec2( 0.0,  -st2.y), dux0, duy0, dux2, duy2, has_orm);
-            float h_br = relief_height(uv0_s + vec2( st.x, -st.y), uv2_s + vec2( st2.x, -st2.y), dux0, duy0, dux2, duy2, has_orm);
-            float gx = (h_tr + 2.0 * h_r + h_br) - (h_tl + 2.0 * h_l + h_bl);
-            float gy = (h_tl + 2.0 * h_t + h_tr) - (h_bl + 2.0 * h_b + h_br);
+            float h_r = relief_height(uv0_s + vec2(st.x, 0.0), uv2_s + vec2(st2.x, 0.0), dux0, duy0, dux2, duy2, has_orm);
+            float h_t = relief_height(uv0_s + vec2(0.0, st.y), uv2_s + vec2(0.0, st2.y), dux0, duy0, dux2, duy2, has_orm);
+            float gx = (h_r - h_hit) * 4.0;
+            float gy = (h_t - h_hit) * 4.0;
 
             // Subtle close-range micro-bump from the detail map (stage1)
             float micro_fade = fade * (1.0 - smoothstep(4.0, 10.0, dist));
@@ -575,7 +704,8 @@ void main()
                 d1_grad = vec2(d1_x, d1_y) * (0.35 * micro_fade);
             }
 
-            vec2 slope = (vec2(gx, gy) * 0.375 + d1_grad) * (relief_bump * fade);
+            float mirror_smooth = smoothstep(0.84, 0.96, b2.r);
+            vec2 slope = (vec2(gx, gy) * 0.375 + d1_grad * (1.0 - 0.85 * mirror_smooth)) * (relief_bump * fade);
             vec3 t = normalize(vec3(-slope.x, -slope.y, 1.0));
             t.z = max(t.z, 0.40);
             t = normalize(t);
@@ -592,11 +722,13 @@ void main()
         {
             // CRITICAL PT SAFETY: inputs (geometric normal, depth) and motion_word are untouched
             inputs = input_words(false);
+            if (MATERIAL_PT)
+                inputs.y = (inputs.y & 0xFFFFu) | pt_toksvig_word(shaded);
             float roughness;
             bool tire_split = rubber_metal || pom_depth >= 0.015;
             if (has_orm)
             {
-                roughness = orm_tex.g;
+                roughness = w4 ? wr : orm_tex.g;
                 if (tire_split && b2.r < 0.25)
                     roughness = max(roughness, MATERIAL_PT ? 0.48 : 0.74);
             }
@@ -619,8 +751,11 @@ void main()
                     float grit = clamp((0.5 - d_luma) * 0.24, -0.08, 0.08);
                     if (base_mr < 0.5)
                     {
-                        float metal_m = smoothstep(0.10, 0.85, b2.r);
-                        roughness = clamp(mix(0.64, 0.28, metal_m) + (1.0 - cavity) * 0.30 + grit, 0.14, 0.88);
+                        float metal_m = smoothstep(0.10, 0.78, b2.r);
+                        float mirror_m = smoothstep(0.84, 0.96, b2.r);
+                        float r_satin = mix(0.64, 0.28, metal_m) + (1.0 - cavity) * 0.30 + grit;
+                        float r_mirror = clamp(min(base_mr, 0.08), 0.04, 0.14);
+                        roughness = clamp(mix(r_satin, r_mirror, mirror_m), 0.04, 0.88);
                     }
                     else
                     {
@@ -640,7 +775,37 @@ void main()
     }
     else
     {
-        if (has_orm)
+        if(w4){
+            b0=texture(stage0,uv);
+            orm_tex=textureLod(orm_map,w4tc.xy,w4tc.z);
+            ivec2 size=textureSize(orm_map,0);
+            uint tag=uint(round(255.*texelFetch(orm_map,min(ivec2(w4at*size),size-1),0).a));
+            if(w4code>=1u && w4code<=12u)
+            {
+                cw_finish(w4code-1u,b0.rgb,orm_tex,tag,draw.ps_c0[1].rgb,draw.material_view.z,
+                    wd,wf,wg,we,wr);
+                if(w4code==1u || w4code>=10u){
+                    vec3 w4_v=normalize(world_block.grid0.xyz-world_position);
+                    float mu=clamp(abs(dot(interpolated_normal(),w4_v)),0.,1.);
+                    float modA=w4code>=10u?textureLod(normal_map,w4tc.xy,w4tc.z).a:.5;
+                    cw_shell(w4code-1u,tag,modA,mu,wd,wf,wg);
+                }
+            }
+            if(w4code>=13u && w4code<=16u)
+                ma_finish(w4code-13u,b0.rgb,orm_tex,tag,textureLod(normal_map,w4tc.xy,w4tc.z).a,
+                    draw.ps_c0[1].rgb,draw.material_view.z,wd,wf,wg,we,wr);
+            if(w4code>=17u && w4code<=19u){
+                fh7_finish(w4code-17u,b0.rgb,orm_tex,tag,draw.ps_c0[2].rgb,draw.ps_c0[1].rgb,
+                    draw.material_view.z,wd,wf,wg,we,wr);
+                wd*=.25+1.5*textureLod(normal_map,w4tc.xy,w4tc.z).a;
+            }
+            if(w4code>=20u && w4code<=23u)
+                mg7_finish(w4code-20u,b0.rgb,orm_tex,tag,draw.ps_c0[2].rgb,draw.ps_c0[1].rgb,
+                    draw.material_view.z,wd,wf,wg,we,wr);
+            if(w4code>=24u && w4code<=37u)
+                ua7_finish(w4code-24u,b0.rgb,orm_tex,tag,draw.ps_c0[2].rgb,draw.ps_c0[1].rgb,
+                    draw.material_view.z,wd,wf,wg,we,wr);
+        } else if (has_orm)
             orm_tex = texture(orm_map, uv);
         if ((flags & MATERIAL_FLAG_INPUTS) != 0u)
         {
@@ -651,9 +816,23 @@ void main()
             float roughness = index != 0u && (table.words[HIT_EVALS + (index - 1u) * 32u + 1u] & 15u) == EVAL_CLASS_MODEL ?
                 model_roughness(HIT_EVALS + (index - 1u) * 32u) : -1.0;
             if (has_normal)
-                shaded = model_mapped_normal(shaded, uv);
+            {
+                shaded = model_mapped_normal(shaded, uv,w4tc,w4);
+                if (has_synth_pbr)
+                {
+                    vec3 to_cam = world_block.grid0.xyz - world_position;
+                    vec3 V = to_cam * inversesqrt(max(dot(to_cam, to_cam), 1.0e-12));
+                    vec3 face_n = interpolated_normal();
+                    float ndv = dot(face_n, V);
+                    float sdv = dot(shaded, V);
+                    if (sdv < 0.08 && ndv > 0.0)
+                        shaded = normalize(shaded + V * (0.08 - sdv) + face_n * 0.05);
+                }
+            }
+            if (MATERIAL_PT)
+                inputs.y = (inputs.y & 0xFFFFu) | pt_toksvig_word(shaded);
             if (has_orm)
-                roughness = orm_tex.g;
+                roughness = w4 ? wr : orm_tex.g;
             guides = guide_words(shaded, (flags & MATERIAL_FLAG_PER_PIXEL) != 0u, roughness, -1.0);
             // (its material, the draw's own: the light pass's vis finds a moving object's instance as last drawn, and
             // the first-person weapon's not at all, so its reflection's material comes from here: lt2_reflect_pixel.glsl)
@@ -662,55 +841,81 @@ void main()
                 guides.z |= GUIDES_MATERIAL_MARK | index |
                     (has_orm ? GUIDES_MATERIAL_AUTHORED : 0u);
         }
-        if (index == 0u)
+        if (index == 0u || (table.words[HIT_EVALS + (index - 1u) * 32u + 1u] & 15u) != EVAL_CLASS_MODEL)
             return;
-        if ((table.words[HIT_EVALS + (index - 1u) * 32u + 1u] & 15u) != EVAL_CLASS_MODEL)
-            return;
-        b0 = texture(stage0, uv);
+        if (!w4) b0 = texture(stage0, uv);
         b1 = texture(stage1, projected(t1) * draw.texture_scale[1].xy);
         b2 = texture(stage2, projected(t2) * draw.texture_scale[2].xy);
     }
     uint bits = table.words[HIT_EVALS + (index - 1u) * 32u + 1u];
+#ifdef CHECK
     vec4 cube = texture(stage3, t3.xyz);
+#else
+    vec4 cube = vec4(0.0);
+#endif
     vec4 classic, fogged;
+    vec4 m_fog = (MATERIAL_NO_FOG
+#ifdef CHECK
+        && false
+#endif
+        ) ? vec4(0.0) : model_fog();
     Material m = material_model_at(HIT_EVALS + (index - 1u) * 32u, bits, b0, b1, b2, cube, clamp(d0, 0.0, 1.0),
         clamp(d1, 0.0, 1.0), draw.ps_c0[1].rgb, draw.ps_c0[2].rgb, draw.ps_c0[5].rgb, draw.ps_c1[5].rgb,
-        draw.ps_final_c0, model_fog(), classic, fogged);
-    if (MATERIAL_PT && has_orm)
+        draw.ps_final_c0, m_fog, classic, fogged);
+    if (!w4 && MATERIAL_PT && has_synth_pbr)
+        material_pt_apply_synth_pbr(orm_tex, m);
+    else if (!w4 && MATERIAL_PT && has_orm)
         material_pt_apply_orm(orm_tex, m);
     float spec_mask = m.mask;
     if (has_relief)
     {
-        m.diffuse *= cavity;
-        m.specular *= mix(1.0, cavity, 0.65);
-        m.grazing *= mix(1.0, cavity, 0.65);
+        float mirror_keep = smoothstep(0.84, 0.96, b2.r);
+        float cav = mix(cavity, 1.0, mirror_keep);
+        m.diffuse *= cav;
+        m.specular *= mix(1.0, cav, 0.65);
+        m.grazing *= mix(1.0, cav, 0.65);
         float d_luma = dot(max(b1.rgb, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722));
-        spec_mask *= mix(1.0, cavity, 0.70) * clamp(0.84 + 0.32 * d_luma, 0.72, 1.16);
+        float detail_mod = mix(clamp(0.84 + 0.32 * d_luma, 0.72, 1.16), 1.0, mirror_keep);
+        spec_mask *= mix(1.0, cav, 0.70) * detail_mod;
         if (pom_depth >= 0.015)
         {
             m.specular = max(m.specular, vec3(0.028 * cavity));
             m.grazing = max(m.grazing, vec3(0.35 * cavity));
         }
     }
-    if (MATERIAL_PT && has_orm)
+    if (!w4 && MATERIAL_PT && has_synth_pbr)
+        spec_mask = clamp(mix(0.20, 1.0, smoothstep(0.0, 0.35, orm_tex.b)) *
+            mix(1.0, clamp(orm_tex.r, 0.0, 1.0), 0.50), 0.0, 1.0);
+    else if (!w4 && MATERIAL_PT && has_orm)
         spec_mask = clamp(max(spec_mask, clamp(orm_tex.b * 2.0, 0.0, 1.0)) *
             mix(1.0, clamp(orm_tex.r, 0.0, 1.0), 0.50), 0.0, 1.0);
+    if(w4){
+        m.diffuse=wd;
+        m.specular=wf;
+        m.grazing=wg;
+        m.emission=we;
+        spec_mask=1.;
+    }
     // (the specular albedo the draw's own v1, classic's exactly: its vertex program's lerp(parallel, perpendicular,
     // N.V) of the shader's tints and brightnesses by the object's reflection tint (object_lights.c's
     // build_distant_lights: the ground's diffuse texel and the lightmap's under the object, averaged over its
     // samples and eased) and its distance fade (reflection_fraction), rasterizer_xbox_models.c's constants. The
     // reflection it multiplies is classic's cube term (the anchor, lt2_reflect_pixel.glsl), so the tint is classic's
     // stand-in for the light no more than classic's own is)
-    diffuse_albedo = vec4(m.diffuse, 1.0);
+    diffuse_albedo = vec4(m.diffuse, any(greaterThan(m.emission, vec3(0.0))) ? 1.0 : 0.75);
     specular_albedo = vec4(m.specular, clamp(spec_mask, 0.0, 1.0));
     emission = vec4(m.emission, 1.0);
     if ((flags & MATERIAL_FLAG_INPUTS) != 0u)
         pt_material_guide(index, m.specular, m.grazing);
-    fog = fogged;
-    // (with lt2, a model's still light as classic lights it, in the fog's place, which lt2 reads not as fog: the
-    // compose's, lt/compose.frag, with lt2_final's share the other objects leave)
-    if ((flags & MATERIAL_FLAG_INPUTS) != 0u && index < GUIDES_MATERIAL_AUTHORED)
-        fog = model_still_light();
+    if (!MATERIAL_NO_FOG)
+    {
+        fog = fogged;
+        // (with lt2, a model's still light as classic lights it, in the fog's place, which lt2 reads not as fog: the
+        // compose's, lt/compose.frag, with lt2_final's share the other objects leave)
+        if ((flags & MATERIAL_FLAG_INPUTS) != 0u && index < GUIDES_MATERIAL_AUTHORED)
+            fog = model_still_light();
+    }
+#ifdef CHECK
     check = classic;
     // (HALO_LT_MATERIAL_CHECK: the reflection's tint and strength a ray's hit derives from the record, material_model's
     // v1, lerp(parallel, perpendicular, f) with f = N.V by the eye's direction, against the draw's own v1 (its
@@ -725,6 +930,7 @@ void main()
         vec4 apart = abs(clamp(mix(parallel, perpendicular, f), 0.0, 1.0) - clamp(d1, 0.0, 1.0));
         klass.g = max(max(apart.r, apart.g), max(apart.b, apart.a));
     }
+#endif
 }
 #else
 // Precision-safe integer 3D hash for world-space micro-detail (no sin() drift at large canyon coordinates).
@@ -805,23 +1011,38 @@ void main()
     vec4 bump_texel;
     vec3 env_surface = normalize(world_normal.xyz);
     vec3 env_shaded = env_surface;
+    uint env_bits = table.words[at + 1u];
+    float env_bump_var = 0.0;
     inputs = input_words(true);
     klass = vec4(0.25, 0.0, 0.0, 0.0);
     {
         bump_texel = texture(bump_map, c.st[COORD_BUMP]);
         vec3 bump = 2.0 * bump_texel.rgb - vec3(1.0);
+#ifndef OPAQUE
         // (the lightmap pass's alpha test, as its twin's: the bump map's alpha, its final combiner's G, greater
         // than its reference 0x7F: rasterizer_xbox_environment.c)
-        if ((table.words[at + 1u] & EVAL_ALPHA_TESTED) != 0u && !alpha_passes(5u, bump_texel.a, 127.0))
+        if ((env_bits & EVAL_ALPHA_TESTED) != 0u && !alpha_passes(5u, bump_texel.a, 127.0))
             discard;
+#endif
         // (a filtered mean of length 0 has no direction: by symmetry the surface's own)
         vec3 mean = world_tangent * bump.x + world_binormal * bump.y + env_surface * bump.z;
         env_shaded = dot(mean, mean) > 0.0 ? normalize(mean) : env_surface;
-        if (MATERIAL_PT && ((table.words[at + 1u] & EVAL_BUMP_IS_SPECULAR_MASK) != 0u || dot(mean, mean) < 1.0e-8))
+        if (MATERIAL_PT && ((env_bits & EVAL_BUMP_IS_SPECULAR_MASK) != 0u || dot(mean, mean) < 1.0e-8))
             env_shaded = env_surface;
+        env_bump_var = (env_bits & (EVAL_DYNAMIC_MIRROR | EVAL_BUMP_IS_SPECULAR_MASK)) != 0u
+            ? 0.0 : bump_variance(bump_texel);
         // (its roughness from its shader's own data, the bump's spread in: lt/material.glsl's environment_roughness,
         // the value a ray's hit of it takes too)
-        guides = guide_words(env_shaded, true, environment_roughness(at, table.words[at + 1u], bump_texel), -1.0);
+        float env_r = environment_roughness(at, env_bits, bump_texel);
+        guides = guide_words(env_shaded, true, env_r, -1.0);
+        if (MATERIAL_PT)
+        {
+            float env_add_a2 = pt_toksvig_add_a2(env_shaded);
+            if ((env_bits & (EVAL_REFLECTION | EVAL_DYNAMIC_MIRROR | EVAL_BUMP_IS_SPECULAR_MASK)) == 0u &&
+                !(uintBitsToFloat(table.words[at + 24u]) > 0.0))
+                env_add_a2 += 2.0 * env_bump_var;
+            inputs.y = (inputs.y & 0xFFFFu) | pt_toksvig_pack(env_add_a2);
+        }
     }
     mat3 tbn = mat3(normalize(world_tangent), normalize(world_binormal), env_surface);
     // (the view's axis: the reflection pass's, the camera's forward)
@@ -862,7 +1083,7 @@ void main()
         {
             vec3 to_cam = world_block.grid0.xyz - world_position;
             float cam_dist = length(to_cam);
-            float dist_fade = 1.0 - smoothstep(14.0, 42.0, cam_dist);
+            float dist_fade = 1.0 - smoothstep(10.0, 28.0, cam_dist);
             if (dist_fade > 0.001)
             {
                 vec2 base_sz = vec2(textureSize(stage0, 0));
@@ -878,7 +1099,7 @@ void main()
                 if (rock_w > 0.001)
                 {
                     float aa1 = 1.0 - smoothstep(0.10, 0.28, wp_px * 3.0);
-                    float aa2 = 1.0 - smoothstep(0.10, 0.28, wp_px * 7.5);
+                    float aa2 = 1.0 - smoothstep(0.08, 0.20, wp_px * 7.5);
                     vec4 n1 = aa1 > 0.001 ? env_rock_noise3(world_position * vec3(2.2, 2.2, 3.6)) : vec4(0.0);
                     vec4 n2 = aa2 > 0.001 ? env_rock_noise3(world_position * 7.5) : vec4(0.0);
                     vec3 g_world = n1.yzw * (0.18 * aa1) + n2.yzw * (0.12 * aa2);
@@ -897,7 +1118,7 @@ void main()
             }
         }
     }
-    diffuse_albedo = vec4(m.diffuse, 1.0);
+    diffuse_albedo = vec4(m.diffuse, any(greaterThan(m.emission, vec3(0.0))) ? 1.0 : 0.75);
     specular_albedo = vec4(m.specular, m.mask);
     emission = vec4(m.emission, 1.0);
     pt_material_guide(index, m.specular, m.environment_mask);

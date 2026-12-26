@@ -29,13 +29,19 @@ order (but not the lights' block, which the draws' set names, and not the
 lights' cells' upload put aside before a draw that reads them).
 */
 
-#include "../xgpu_vulkan.c"
+#define XGPU_HDR_REFERENCE
 #include "../xgpu_vulkan_gpu.c"
 #include "../xgpu_vulkan_post.c"
 #include "../xgpu_vulkan_post_shaders.c"
 #include "../xgpu_vulkan_inspect_shader.c"
 #include "../xgpu_vulkan_world_ao.c"
-#include "../xgpu_vulkan_rt.c"
+#include "../xgpu_vulkan.c"
+#include "../xgpu_vulkan_submit.c"
+#include "../xgpu_vulkan_resources.c"
+#include "../xgpu_vulkan_pipeline.c"
+#include "../xgpu_vulkan_passes.c"
+#include "../xgpu_vulkan_swapchain.c"
+#include "../xgpu_vulkan_device.c"
 #include <assert.h>
 #include <stdarg.h>
 #include <unistd.h>
@@ -93,6 +99,8 @@ uint16_t xgpu_vulkan_kernel_label(const char *text) { (void)text; return 0; }
 const char *xgpu_vulkan_kernel_label_text(uint16_t label) { (void)label; return ""; }
 void xgpu_vulkan_kernel_measured(double milliseconds) { (void)milliseconds; }
 void xgpu_vulkan_lt2_kernels_stop(void) {}
+VkShaderModule xgpu_vulkan_lt2_kernel(const char *source) { (void)source; return VK_NULL_HANDLE; }
+void xgpu_vulkan_lt2_prepare_progress(uint32_t *done, uint32_t *total) { if (done) *done = 0; if (total) *total = 0; }
 void xgpu_vulkan_lt2_cache_forget(void) {}
 void xgpu_vulkan_lt2_image_destroyed(const struct xgpu_vulkan_image *image) { (void)image; }
 void xgpu_vulkan_lt2_lights_forget(void) {}
@@ -122,6 +130,37 @@ const char *xgpu_vulkan_lt_kernel_name(VkShaderModule module)
 	return NULL;
 }
 
+/* the ray-traced scene (xgpu_vulkan_rt*.c): not made over the fake device */
+int xgpu_vulkan_rt_create(const struct xgpu_vulkan_rt_device *device)
+{
+	(void)device;
+	return 0;
+}
+
+void xgpu_vulkan_rt_destroy(void)
+{
+}
+
+VkDescriptorSetLayout xgpu_vulkan_rt_hit_layout(void)
+{
+	return VK_NULL_HANDLE;
+}
+
+VkDescriptorSet xgpu_vulkan_rt_hit_set(void)
+{
+	return VK_NULL_HANDLE;
+}
+
+VkAccelerationStructureKHR xgpu_vulkan_rt_scene(void)
+{
+	return VK_NULL_HANDLE;
+}
+
+VkAccelerationStructureKHR xgpu_vulkan_rt_scene_candidates(void)
+{
+	return VK_NULL_HANDLE;
+}
+
 /* the ray-traced scene's skinning's shader (xgpu_vulkan_stream.c): none
 here, no skinned object traced */
 int xgpu_vulkan_rt_skin_shader(uint32_t **words, uint32_t *count)
@@ -148,6 +187,21 @@ wanted over the fake device, which is made as before */
 int xgpu_vulkan_fsr4_wanted(uint32_t vendor)
 {
 	(void)vendor;
+	return 0;
+}
+
+void xgpu_vulkan_fsr4_device(const struct xgpu_vulkan_fsr_device *device, VkPhysicalDevice physical,
+	int matrix_conversions, int has_dot, int integrated)
+{
+	(void)device;
+	(void)physical;
+	(void)matrix_conversions;
+	(void)has_dot;
+	(void)integrated;
+}
+
+int xgpu_vulkan_fsr4_available(void)
+{
 	return 0;
 }
 
@@ -213,6 +267,16 @@ int xgpu_vulkan_dlss_fg_generate(const struct xgpu_vulkan_framegen_inputs *input
 	(void)inputs;
 	(void)output;
 	return 0;
+}
+
+int xgpu_vulkan_dlss_rr_linear_pending(void)
+{
+	return 0;
+}
+
+void xgpu_vulkan_dlss_rr_flush_linear(struct xgpu_vulkan_image *target)
+{
+	(void)target;
 }
 
 void host_render_stream_variable_latency(int least)
@@ -1309,7 +1373,9 @@ static VkResult VKAPI_CALL post_pipeline(VkDevice device, VkPipelineCache cache,
 	assert(info->pRasterizationState->cullMode == VK_CULL_MODE_NONE);
 	assert(!info->pDepthStencilState->depthTestEnable && !info->pDepthStencilState->depthWriteEnable);
 	assert(!info->pColorBlendState->pAttachments[0].blendEnable);
-	assert(rendering->colorAttachmentCount == 1 && rendering->pColorAttachmentFormats[0] == VK_FORMAT_B8G8R8A8_UNORM);
+	assert(rendering->colorAttachmentCount == 1 && rendering->pColorAttachmentFormats[0] ==
+		(info->pStages[1].module == post.pixel[XGPU_VULKAN_POST_SMAA_EDGES] ?
+		 VK_FORMAT_R8G8_UNORM : VK_FORMAT_B8G8R8A8_UNORM));
 	assert(!rendering->viewMask);
 	assert(rendering->depthAttachmentFormat == VK_FORMAT_UNDEFINED);
 	assert(rendering->stencilAttachmentFormat ==
@@ -1436,7 +1502,7 @@ static void post_test(void)
 	vk.stencil_format = VK_FORMAT_S8_UINT;
 	post_image(&target, 1, XGPU_VULKAN_FORMAT_BGRA8, 64, 48);
 	post_image(&color, 2, XGPU_VULKAN_FORMAT_BGRA8, 64, 48);
-	post_image(&edges, 3, XGPU_VULKAN_FORMAT_BGRA8, 64, 48);
+	post_image(&edges, 3, XGPU_VULKAN_FORMAT_RG8, 64, 48);
 	post_image(&weights, 4, XGPU_VULKAN_FORMAT_BGRA8, 64, 48);
 	post_image(&area, 5, XGPU_VULKAN_FORMAT_RGBA8, 160, 560);
 	post_image(&search, 6, XGPU_VULKAN_FORMAT_RGBA8, 64, 16);
@@ -4967,6 +5033,46 @@ int main(void)
 		frame.active = 0;
 		assert(!xgpu_vulkan_loading_draw(&frame, 0, 0, 0) && !vk.loading_image);
 		vk.queries = NULL;
+	}
+	/* GPU tier classification: Turing (1st-gen RTX) skips Transformer DLSS-RR and uses lean PT
+	 * tier alongside RTX 3050, while RTX 3060+/40/50 and AMD GPUs are unaffected. */
+	{
+		VkPhysicalDeviceProperties props;
+
+		memset(&props, 0, sizeof(props));
+		props.vendorID = 0x10DEu;
+		props.deviceID = 0x1F06u;
+		snprintf(props.deviceName, sizeof(props.deviceName), "NVIDIA GeForce RTX 2060 SUPER");
+		assert(gpu_is_nvidia_turing(&props) && gpu_is_entry_rtx(&props));
+
+		props.deviceID = 0x1E07u;
+		snprintf(props.deviceName, sizeof(props.deviceName), "NVIDIA GeForce RTX 2080 Ti");
+		assert(gpu_is_nvidia_turing(&props) && gpu_is_entry_rtx(&props));
+
+		props.deviceID = 0x2507u;
+		snprintf(props.deviceName, sizeof(props.deviceName), "NVIDIA GeForce RTX 3050");
+		assert(!gpu_is_nvidia_turing(&props) && gpu_is_entry_rtx(&props));
+
+		props.deviceID = 0x2504u;
+		snprintf(props.deviceName, sizeof(props.deviceName), "NVIDIA GeForce RTX 3060");
+		assert(!gpu_is_nvidia_turing(&props) && !gpu_is_entry_rtx(&props));
+
+		props.deviceID = 0x2204u;
+		snprintf(props.deviceName, sizeof(props.deviceName), "NVIDIA GeForce RTX 3090");
+		assert(!gpu_is_nvidia_turing(&props) && !gpu_is_entry_rtx(&props));
+
+		props.deviceID = 0x2684u;
+		snprintf(props.deviceName, sizeof(props.deviceName), "NVIDIA GeForce RTX 4090");
+		assert(!gpu_is_nvidia_turing(&props) && !gpu_is_entry_rtx(&props));
+
+		props.deviceID = 0x2B85u;
+		snprintf(props.deviceName, sizeof(props.deviceName), "NVIDIA GeForce RTX 5090");
+		assert(!gpu_is_nvidia_turing(&props) && !gpu_is_entry_rtx(&props));
+
+		props.vendorID = 0x1002u;
+		props.deviceID = 0x7550u;
+		snprintf(props.deviceName, sizeof(props.deviceName), "AMD Radeon RX 9070 XT");
+		assert(!gpu_is_nvidia_turing(&props) && !gpu_is_entry_rtx(&props));
 	}
 	reset();
 	puts("Vulkan passes, image views, vertex bindings, synchronization, anti-aliasing, the window and display.hdr passed");

@@ -544,8 +544,85 @@ static boolean local_environment_fog_screen_flag = FALSE;
 static boolean local_do_not_change_z_stencil_states = FALSE;
 static boolean local_reported_too_many_transparent_geometry_groups = FALSE;
 static boolean local_pixel_shader_dirty_flag = TRUE;
+static boolean local_pt_skip_opaque = FALSE;
+static boolean local_pt_deferred_begin = FALSE;
 extern boolean rasterizer_model_cortana_hack;
 extern boolean rasterizer_active_camouflage_model_pass;
+
+void rasterizer_models_pt_skip_opaque_set(
+	int skip)
+{
+	local_pt_skip_opaque = skip ? TRUE : FALSE;
+}
+
+int rasterizer_model_modifier_shader_active(
+	void const *modifier_shader_ptr,
+	float const *function_values)
+{
+	struct shader const *modifier_shader = (struct shader const *)modifier_shader_ptr;
+
+	if (!modifier_shader)
+		return 0;
+	if (modifier_shader->base.type == _shader_type_transparent_plasma)
+	{
+		struct shader_transparent_plasma_definition const *plasma =
+			(struct shader_transparent_plasma_definition const *)
+			shader_get_and_verify_type(
+				(struct shader *)modifier_shader,
+				_shader_type_transparent_plasma);
+		short source = plasma->intensity_exponent_source;
+
+		if (source >= 1 &&
+			source <= NUMBER_OF_SHADER_ANIMATION_FUNCTIONS &&
+			function_values &&
+			function_values[source - 1] == 0.0f)
+		{
+			return 0;
+		}
+	}
+	return 1;
+}
+
+static void rasterizer_model_begin_commit_constants(
+	void)
+{
+	unsigned long skinning_work;
+	unsigned long lighting_work;
+	real_point3d drawn;
+
+	if (!local_pt_deferred_begin || !local_parameters)
+		return;
+	local_pt_deferred_begin = FALSE;
+	skinning_work = rasterizer_frame_statistics.vertex_shader_skinning_constant_bytes;
+	rasterizer_set_model_skinning(&local_parameters->skinning);
+	skinning_work =
+		rasterizer_frame_statistics.vertex_shader_skinning_constant_bytes - skinning_work;
+	lighting_work = rasterizer_frame_statistics.vertex_shader_lighting_constant_bytes;
+	drawn = local_parameters->centroid;
+	if (local_parameters->radius > 0.0f)
+	{
+		render_interpolation_model_centre(local_parameters->unique_identifier, &local_parameters->centroid, &drawn);
+	}
+	if (halo_model_bounds(
+			(const float *)&local_parameters->centroid,
+			(const float *)&drawn,
+			local_parameters->radius,
+			distance3d(&global_window_parameters.camera.position, &local_parameters->centroid),
+			TEST_FLAG(local_parameters->geometry_flags, _rasterizer_geometry_first_person_bit)))
+	{
+		struct render_lighting unreached = local_parameters->lighting;
+
+		unreached.point_light_count = 0;
+		rasterizer_set_model_lighting(&unreached);
+	}
+	else
+	{
+		rasterizer_set_model_lighting(&local_parameters->lighting);
+	}
+	rasterizer_frame_statistics.model_skinning_constant_bytes += skinning_work;
+	rasterizer_frame_statistics.model_lighting_constant_bytes +=
+		rasterizer_frame_statistics.vertex_shader_lighting_constant_bytes - lighting_work;
+}
 
 /* ---------- public code */
 
@@ -583,6 +660,7 @@ static real_argb_color const *rasterizer_model_reflection_tint(
 void _rasterizer_models_begin(
 	boolean sky)
 {
+	local_pt_deferred_begin = FALSE;
 	if (rasterizer_debug_options.draw_models)
 	{
 		local_pixel_shader_dirty_flag = TRUE;
@@ -603,6 +681,8 @@ void _rasterizer_models_begin(
 void _rasterizer_models_end(
 	void)
 {
+	local_pt_skip_opaque = FALSE;
+	local_pt_deferred_begin = FALSE;
 	if (rasterizer_debug_options.draw_models)
 	{
 		if (local_sky_flag)
@@ -640,7 +720,11 @@ void _rasterizer_model_end(
 			viewmodel_projection_end();	/* port: (view_fov.c) */
 			rasterizer_set_frustum_z(0.0f, 0.0f);
 		}
-		halo_model_bounds(NULL, NULL, 0.0f, 0.0f, FALSE); /* port: (the model is drawn) */
+		if (!local_pt_deferred_begin)
+		{
+			halo_model_bounds(NULL, NULL, 0.0f, 0.0f, FALSE); /* port: (the model is drawn) */
+		}
+		local_pt_deferred_begin = FALSE;
 		local_parameters = NULL;
 	}
 #ifdef HALO_VR
@@ -688,6 +772,7 @@ void _rasterizer_model_begin(
 		local_parameters_queued_flag = FALSE;
 		local_do_not_change_z_stencil_states =
 			do_not_change_z_stencil_states;
+		local_pt_deferred_begin = FALSE;
 
 		if (rasterizer_debug_options.active_camouflage_enabled &&
 			global_window_parameters.rasterizer_target == 0 &&
@@ -702,6 +787,20 @@ void _rasterizer_model_begin(
 		{
 			local_model_effect_type =
 				_render_model_effect_type_modifier;
+		}
+		else if (local_pt_skip_opaque &&
+			!local_sky_flag &&
+			!TEST_FLAG(parameters->geometry_flags, _rasterizer_geometry_first_person_bit) &&
+			!rasterizer_active_camouflage_model_pass &&
+			!rt_export_note_self_illumination &&
+			global_window_parameters.rasterizer_target == 0)
+		{
+			/* port: Wave 16A — Mode 2 VisBuf PT rasterizes opaque world models
+			directly from rt.meshes[]. Defer D3D8 skinning/lighting constant
+			uploads until a non-skipped part (e.g. alpha-blended decal) draws;
+			transparent parts & active shields copy from local_parameters. */
+			local_pt_deferred_begin = TRUE;
+			local_model_effect_type = _render_model_effect_type_none;
 		}
 		else
 		{
@@ -768,7 +867,7 @@ void _rasterizer_model_begin(
 		/* port: (not in display.ambient_occlusion "world"'s pre-pass: the fog
 		screen draws its models again at the window's end, queued by its
 		own draw: render_world_ao_prepass) */
-		if (!local_sky_flag && !render_world_ao_prepass &&
+		if (!local_sky_flag && !render_world_ao_prepass && !local_pt_deferred_begin &&
 			rasterizer_environment_fog_screen_model_begin(parameters))
 		{
 			local_environment_fog_screen_flag = TRUE;
@@ -1785,8 +1884,24 @@ void _rasterizer_model_draw(
 		}
 		else if (local_model_effect_type == _render_model_effect_type_none)
 		{
+			/* port: Wave 16A — evict redundant opaque D3D8 world model part
+			draws when Mode 2 VisBuf PT already rasterizes this model from
+			rt.meshes[], while keeping alpha-blended decals, sky, mirrors,
+			active-camo, modifier shields (submitted above), and FP weapons. */
+			boolean pt_skip_part = local_pt_skip_opaque &&
+				!local_sky_flag &&
+				!TEST_FLAG(local_parameters->geometry_flags, _rasterizer_geometry_first_person_bit) &&
+				!TEST_FLAG(local_parameters->geometry_flags, _rasterizer_geometry_no_zbuffer_bit) &&
+				!rasterizer_active_camouflage_model_pass &&
+				!rt_export_note_self_illumination &&
+				global_window_parameters.rasterizer_target == 0;
+
 			if (shader->base.type == _shader_type_environment)
 			{
+				if (pt_skip_part)
+					return;
+				if (local_pt_deferred_begin)
+					rasterizer_model_begin_commit_constants();
 				/* port: the material pass (~/dev/rt2-material-pass.md):
 				an environment shader drawn on a model, by its own one-pass
 				combiners (a model's, below), its draw its material's as a
@@ -1815,6 +1930,11 @@ void _rasterizer_model_draw(
 				alpha_blended_decal = (boolean)TEST_FLAG(
 					shader_model->model.flags,
 					_shader_model_alpha_blended_decal_bit);
+
+				if (pt_skip_part && !alpha_blended_decal)
+					return;
+				if (local_pt_deferred_begin)
+					rasterizer_model_begin_commit_constants();
 
 				match_assert(
 					"c:\\halo\\SOURCE\\rasterizer\\xbox\\rasterizer_xbox_models.c",

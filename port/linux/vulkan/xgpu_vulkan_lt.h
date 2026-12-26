@@ -50,6 +50,12 @@ none (no map, or one not whole: a draw of it not drawn) */
 struct xgpu_vulkan_image *xgpu_vulkan_lt_sky_image(void);
 /* 1024x1024 RGBA16F octahedral sky radiance map with hardware mip chain (LT2_IMAGE_SKY_MIP), NULL none */
 struct xgpu_vulkan_image *xgpu_vulkan_lt_sky_mip_image(void);
+/* Track 2 physical sky env integration: raw captured celestials+scenery octahedral map,
+capture counter, image allocation, and table/SH rebuild from physical sky level 0 */
+struct xgpu_vulkan_image *xgpu_vulkan_lt_sky_env_raw_image(void);
+uint64_t xgpu_vulkan_lt_sky_capture_generation(void);
+int xgpu_vulkan_lt_sky_ensure_images(void);
+void xgpu_vulkan_lt_sky_rebuild_tables(int light);
 /* the lighting's pipelines (lt2's, the sky map's, the scene's own kernels')
 asked for as the map's are made, so that the compilers make them while it
 loads, not at its first lit frame; nothing with the lighting off */
@@ -89,6 +95,11 @@ decal drew alone (its alpha past 0). FALSE not drawn */
 (no sky drawn into it this frame): their fog then the medium's at the far
 clip (lt/compose.frag's fog_undrawn) */
 void xgpu_vulkan_lt_compose_clear(int clear);
+void xgpu_vulkan_lt_compose_target(struct xgpu_vulkan_image *into, int clear);
+int xgpu_vulkan_lt_composed_inline(void);
+int xgpu_vulkan_lt_has_fog_screen(void);
+int xgpu_vulkan_lt2_pt_linear_hdr(void);
+int xgpu_vulkan_lt2_pt_spec_half_unwritten(void);
 int xgpu_vulkan_lt_compose(struct xgpu_vulkan_image *into, uint8_t format, const int32_t rectangle[4],
 	const struct xgpu_world_ao_pass *pass, struct xgpu_vulkan_image *inputs, struct xgpu_vulkan_image *decals,
 	int decals_alone);
@@ -116,6 +127,7 @@ struct xgpu_vulkan_lt_fog_screen
 	float layers, fans, pad[2];
 };
 void xgpu_vulkan_lt_fog_screen(const struct xgpu_vulkan_lt_fog_screen *screen);
+int xgpu_vulkan_lt_get_fog_screen(struct xgpu_vulkan_lt_fog_screen *out);
 /* the window's fog (xgpu_vulkan_lt_fog.c; lt/fog.glsl): its fog constants as
 the game set them (rasterizer_xbox.c's _rasterizer_window_fog: the vertex
 constants -88 to -85), given before each frame's light; and its atmospheric

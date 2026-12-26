@@ -140,6 +140,7 @@ static struct
 	that reach it */
 	boolean clusters_noted[MAXIMUM_LIGHTS_PER_WINDOW];
 	unsigned int cluster_masks[HALO_DYNAMIC_LIGHTS_CLUSTERS][4];
+	boolean cluster_masks_dirty;
 	/* the frame's copies of the game's lights on their other markers
 	(dynamic_lights_copy): whose copy (its rasterizer light), which of its
 	light's copies (its marker's number), where */
@@ -346,6 +347,20 @@ void dynamic_lights_copy(
 	dynamic_lights.copy_count++;
 }
 
+/* whether pure path tracing (default for display.ray_traced_lighting unless
+HALO_PT=0, matching world_ao.c's world_ao_pt_on) owns scene lighting: LT2/PT
+builds its GPU light grid from XGPU_STREAM_LT_LIGHTS + slice-16 metadata and
+never reads legacy cluster_masks or the 32x32x16 voxel grid */
+static boolean dynamic_lights_pt_on(void)
+{
+	char const *mode;
+
+	if (!lt_lights_pass_on())
+		return FALSE;
+	mode = getenv("HALO_PT");
+	return !mode || strcmp(mode, "0") != 0;
+}
+
 /* the frame's copies (dynamic_lights_copy) after the game's count of
 lights (the window's and those past it), in the room they leave; the
 count of all */
@@ -354,6 +369,7 @@ static long dynamic_lights_copies(
 {
 	long game_count = count;
 	long copy_index;
+	boolean pt_on = dynamic_lights_pt_on();
 
 	for (copy_index = 0; copy_index < dynamic_lights.copy_count && dynamic_lights_place(count); copy_index++)
 	{
@@ -383,9 +399,12 @@ static long dynamic_lights_copies(
 		out->axis[0] = dynamic_lights.copies[copy_index].axis.i;
 		out->axis[1] = dynamic_lights.copies[copy_index].axis.j;
 		out->axis[2] = dynamic_lights.copies[copy_index].axis.k;
-		cluster_count = door_portals_clusters_in_sphere(location.cluster_index, position, out->radius,
-			MAXIMUM_CLUSTERS_PER_STRUCTURE, clusters);
-		dynamic_lights_clusters(count, MIN(cluster_count, MAXIMUM_CLUSTERS_PER_STRUCTURE), clusters);
+		if (!pt_on && count < MAXIMUM_LIGHTS_PER_WINDOW)
+		{
+			cluster_count = door_portals_clusters_in_sphere(location.cluster_index, position, out->radius,
+				MAXIMUM_CLUSTERS_PER_STRUCTURE, clusters);
+			dynamic_lights_clusters(count, MIN(cluster_count, MAXIMUM_CLUSTERS_PER_STRUCTURE), clusters);
+		}
 		count++;
 	}
 	dynamic_lights.copy_count = 0;
@@ -402,9 +421,13 @@ void dynamic_lights_clusters(
 	unsigned int bit;
 	short index;
 
-	if (rasterizer_light_index < 0 || rasterizer_light_index >= MAXIMUM_LIGHTS_PER_WINDOW || count < 0)
+	if (rasterizer_light_index < 0 || rasterizer_light_index >= MAXIMUM_LIGHTS_PER_WINDOW || count < 0 ||
+		dynamic_lights_pt_on())
+	{
 		return;
+	}
 	dynamic_lights.clusters_noted[rasterizer_light_index] = TRUE;
+	dynamic_lights.cluster_masks_dirty = TRUE;
 	bit = 1u << (rasterizer_light_index & 31);
 	for (index = 0; index < count; index++)
 	{
@@ -527,6 +550,7 @@ static long dynamic_lights_sources(
 	static unsigned long long timed, timed_frames;
 	boolean logging = config_boolean("debug.dynamic_lights_log") != 0;
 	unsigned long long start = logging ? platform_shared_clock_microseconds() : 0;
+	boolean pt_on = dynamic_lights_pt_on();
 	struct light_source const *sources;
 	short source_count = light_sources_gather(&sources, (short)MAX(0, MIN(dynamic_lights_most() - count, SHRT_MAX)));
 	short source_index;
@@ -536,14 +560,15 @@ static long dynamic_lights_sources(
 		struct light_source const *source = &sources[source_index];
 		struct halo_dynamic_light *out = &dynamic_lights.lights[count];
 		short clusters[MAXIMUM_CLUSTERS_PER_STRUCTURE];
-		short cluster_count;
+		short cluster_count = 0;
 		struct location location;
 
 		scenario_location_from_point(&location, &source->position);
 		if (location.cluster_index == NONE)
 			continue;
-		cluster_count = door_portals_clusters_in_sphere(location.cluster_index, &source->position, source->radius,
-			MAXIMUM_CLUSTERS_PER_STRUCTURE, clusters);
+		if (!pt_on && count < MAXIMUM_LIGHTS_PER_WINDOW)
+			cluster_count = door_portals_clusters_in_sphere(location.cluster_index, &source->position, source->radius,
+				MAXIMUM_CLUSTERS_PER_STRUCTURE, clusters);
 		out->position[0] = source->position.x;
 		out->position[1] = source->position.y;
 		out->position[2] = source->position.z;
@@ -576,7 +601,8 @@ static long dynamic_lights_sources(
 		dynamic_lights.objects[count] = NONE;
 		dynamic_lights.keys[count] = source->key;
 		dynamic_lights.baked[count] = source->baked;
-		dynamic_lights_clusters(count, MIN(cluster_count, MAXIMUM_CLUSTERS_PER_STRUCTURE), clusters);
+		if (!pt_on && count < MAXIMUM_LIGHTS_PER_WINDOW)
+			dynamic_lights_clusters(count, MIN(cluster_count, MAXIMUM_CLUSTERS_PER_STRUCTURE), clusters);
 		if (!(dynamic_lights.frame % 72) && source_index < 4 && config_boolean("debug.dynamic_lights_log"))
 		{
 			platform_log("dynamic lights: frame %lu: own light %ld at %.2f %.2f %.2f radius %.2f color %.2f %.2f %.2f",
@@ -836,13 +862,16 @@ static long dynamic_lights_power_add(long count, real_point3d const *position, r
 	out->flags = 0;
 	if (dynamic_lights_survey.lights)
 		return count;
-	cluster_count = door_portals_clusters_in_sphere(location.cluster_index, (real_point3d *)position, reach,
-		MAXIMUM_CLUSTERS_PER_STRUCTURE, clusters);
 	dynamic_lights.owners[count] = 0;
 	dynamic_lights.objects[count] = object_index;
 	dynamic_lights.keys[count] = key;
 	dynamic_lights.baked[count] = FALSE;
-	dynamic_lights_clusters(count, MIN(cluster_count, MAXIMUM_CLUSTERS_PER_STRUCTURE), clusters);
+	if (!dynamic_lights_pt_on() && count < MAXIMUM_LIGHTS_PER_WINDOW)
+	{
+		cluster_count = door_portals_clusters_in_sphere(location.cluster_index, (real_point3d *)position, reach,
+			MAXIMUM_CLUSTERS_PER_STRUCTURE, clusters);
+		dynamic_lights_clusters(count, MIN(cluster_count, MAXIMUM_CLUSTERS_PER_STRUCTURE), clusters);
+	}
 	/* (the object it is on: its lamps, its lens's glow, are this light now;
 	one out of range keeps its lamps) */
 	if (object_index != NONE && dynamic_lights_baked_object_count == dynamic_lights_baked_object_room)
@@ -1153,6 +1182,8 @@ void dynamic_lights_submit(
 	float camera[3], right_axis[3], up_axis[3];
 	long logged = 0;
 	boolean unlit;
+	boolean lt_on = lt_lights_pass_on() != 0;
+	boolean pt_on = dynamic_lights_pt_on();
 
 	dynamic_lights.frame++;
 	if (!dynamic_lights_room(MAXIMUM_LIGHTS_PER_WINDOW))
@@ -1231,15 +1262,20 @@ void dynamic_lights_submit(
 	up_axis[0] = render.camera.up.i;
 	up_axis[1] = render.camera.up.j;
 	up_axis[2] = render.camera.up.k;
-	/* (a light whose clusters were not noted reaches every one) */
-	for (light_index = 0; light_index < count; light_index++)
+	/* (a light whose clusters were not noted reaches every one; skipped under
+	pure PT where the legacy cluster_masks & 3D voxel grid are unused) */
+	if (!pt_on)
 	{
-		long cluster;
+		for (light_index = 0; light_index < count; light_index++)
+		{
+			long cluster;
 
-		if (dynamic_lights.clusters_noted[light_index])
-			continue;
-		for (cluster = 0; cluster < HALO_DYNAMIC_LIGHTS_CLUSTERS; cluster++)
-			dynamic_lights.cluster_masks[cluster][light_index >> 5] |= 1u << (light_index & 31);
+			if (dynamic_lights.clusters_noted[light_index])
+				continue;
+			dynamic_lights.cluster_masks_dirty = TRUE;
+			for (cluster = 0; cluster < HALO_DYNAMIC_LIGHTS_CLUSTERS; cluster++)
+				dynamic_lights.cluster_masks[cluster][light_index >> 5] |= 1u << (light_index & 31);
+		}
 	}
 	dynamic_lights_world();
 	/* (a map's preparation's pass lit by none of the renderer's lights: none
@@ -1254,13 +1290,16 @@ void dynamic_lights_submit(
 	/* (classic's: the first of them, as many as its window holds; the
 	ray-traced lighting's list takes all) */
 	classic = MIN(total, MAXIMUM_LIGHTS_PER_WINDOW);
-	dynamic_lights_shadowed(classic);
-	if (lt_lights_pass_on())
+	/* (legacy RT shadow ranking is unused when LT2/PT owns scene lighting:
+	rt_shadows_on() is 0 and xgpu_vulkan_stream_pt skips light_shadows) */
+	if (!lt_on)
+		dynamic_lights_shadowed(classic);
+	if (lt_on)
 		dynamic_lights_flashlights(count);
 	/* (every light's falloff on the structure: the game's distance
 	attenuation, as its gel pass samples it, xgpu.h; read before the list,
 	whose lights' power is the light that falloff holds, lt_lights_build.c) */
-	if (lt_lights_pass_on())
+	if (lt_on)
 	{
 		void const *attenuation = NULL;
 
@@ -1272,12 +1311,16 @@ void dynamic_lights_submit(
 		dynamic_lights.baked, game_count, total);
 	memset(dynamic_lights.keys, 0, (size_t)total * sizeof(dynamic_lights.keys[0]));
 	memset(dynamic_lights.baked, 0, (size_t)total * sizeof(dynamic_lights.baked[0]));
-	if (!unlit)
+	if (!unlit && !lt_on)
 		classic = dynamic_lights_bounce(dynamic_lights.lights, classic); /* (dynamic_lights_bounce.c) */
 	halo_dynamic_lights_set(dynamic_lights.lights, (int)classic, camera, right_axis, up_axis,
-		(unsigned int const (*)[4])dynamic_lights.cluster_masks);
-	memset(dynamic_lights.cluster_masks, 0, sizeof(dynamic_lights.cluster_masks));
-	memset(dynamic_lights.clusters_noted, 0, sizeof(dynamic_lights.clusters_noted));
+		pt_on ? NULL : (unsigned int const (*)[4])dynamic_lights.cluster_masks);
+	if (!pt_on || dynamic_lights.cluster_masks_dirty)
+	{
+		memset(dynamic_lights.cluster_masks, 0, sizeof(dynamic_lights.cluster_masks));
+		memset(dynamic_lights.clusters_noted, 0, sizeof(dynamic_lights.clusters_noted));
+		dynamic_lights.cluster_masks_dirty = FALSE;
+	}
 	/* (each submit notes its own again; one not noted is omni) */
 	for (light_index = 0; light_index < game_count; light_index++)
 	{

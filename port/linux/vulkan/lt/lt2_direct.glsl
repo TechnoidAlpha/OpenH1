@@ -175,31 +175,27 @@ void lt2_cone_footprint(vec3 d, float wide, vec3 e1, vec3 e2, vec2 du1, vec2 du2
     dy = (dot(a1, k2) - s2 * p1) * du1 + (dot(a1, k1) - s1 * p1) * du2;
 }
 #else
-void lt2_cone_footprint(vec3 d, float wide, vec3 e1, vec3 e2, vec2 uv[3], out vec2 dx, out vec2 dy)
+void lt2_cone_footprint(vec3 d, float wide, vec3 e1, vec3 e2, vec2 du1, vec2 du2, out vec2 dx, out vec2 dy)
 {
     dx = dy = vec2(0.0);
     vec3 plane = cross(e1, e2);
     float area = dot(plane, plane), facing = dot(d, plane);
     if (area < 1.0e-24 || abs(facing) < 1.0e-20)
         return;
-    vec3 across[2];
-    lt2_across(d, across[0], across[1]);
-    vec2 duv[2];
-    for (int k = 0; k < 2; k++)
-    {
-        vec3 v = across[k] * wide;
-        v -= d * (dot(v, plane) / facing);
-        float wy = dot(cross(v, e2), plane) / area, wz = dot(cross(e1, v), plane) / area;
-        duv[k] = wy * (uv[1] - uv[0]) + wz * (uv[2] - uv[0]);
-    }
-    dx = duv[0];
-    dy = duv[1];
+    vec3 a0, a1;
+    lt2_across(d, a0, a1);
+    vec3 v0 = a0 * wide;
+    v0 -= d * (dot(v0, plane) / facing);
+    dx = (dot(cross(v0, e2), plane) / area) * du1 + (dot(cross(e1, v0), plane) / area) * du2;
+    vec3 v1 = a1 * wide;
+    v1 -= d * (dot(v1, plane) / facing);
+    dy = (dot(cross(v1, e2), plane) / area) * du1 + (dot(cross(e1, v1), plane) / area) * du2;
 }
 #endif
 
 uint lt2_candidate_material(rayQueryEXT q)
 {
-    uint mesh = uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, false)) & (HIT_MESHES - 1u);
+    uint mesh = LT2_SBT_MESH(uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, false)));
     uint record = mesh << 2;
     uint primitive = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, false)) + table.words[record + 3u];
     uint material_word = table.words[table.words[record + 2u] + (primitive >> 1)];
@@ -221,7 +217,7 @@ vec3 lt2_hit_vec3(uint at)
 #ifdef LT_RQ_PROCEED_FIRST
 vec4 lt2_candidate_texel(rayQueryEXT q, vec3 d, float wide, uint at)
 {
-    uint mesh = uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, false)) & (HIT_MESHES - 1u);
+    uint mesh = LT2_SBT_MESH(uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, false)));
     uint record = mesh << 2;
     uint primitive = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, false)) + table.words[record + 3u];
     uint corners = table.words[record] + primitive * 3u, attributes = table.words[record + 1u];
@@ -246,26 +242,23 @@ vec4 lt2_candidate_texel(rayQueryEXT q, vec3 d, float wide, uint at)
 #else
 vec4 lt2_candidate_texel(rayQueryEXT q, vec3 d, float wide, uint at)
 {
-    uint mesh = uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, false)) & (HIT_MESHES - 1u);
+    uint mesh = LT2_SBT_MESH(uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, false)));
     uint record = mesh << 2;
     uint primitive = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, false)) + table.words[record + 3u];
     uint corners = table.words[record] + primitive * 3u, attributes = table.words[record + 1u];
     uint positions = table.words[record + 2u] + ((attributes - table.words[record]) / 3u + 1u) / 2u;
-    mat4x3 to_world = rayQueryGetIntersectionObjectToWorldEXT(q, false);
-    vec2 uv[3];
-    vec3 position[3];
-    for (int corner = 0; corner < 3; corner++)
-    {
-        uint index = table.words[corners + uint(corner)], first = attributes + index * 6u, where = positions + index * 3u;
-        uv[corner] = vec2(uintBitsToFloat(table.words[first]), uintBitsToFloat(table.words[first + 1u]));
-        position[corner] = to_world * vec4(uintBitsToFloat(table.words[where]), uintBitsToFloat(table.words[where + 1u]),
-            uintBitsToFloat(table.words[where + 2u]), 1.0);
-    }
+    uint i0 = table.words[corners], i1 = table.words[corners + 1u], i2 = table.words[corners + 2u];
+    vec2 uv0 = lt2_hit_vec2(attributes + i0 * 6u);
+    vec2 du1 = lt2_hit_vec2(attributes + i1 * 6u) - uv0, du2 = lt2_hit_vec2(attributes + i2 * 6u) - uv0;
+    vec3 p0 = lt2_hit_vec3(positions + i0 * 3u);
+    mat3 to_world = mat3(rayQueryGetIntersectionObjectToWorldEXT(q, false));
+    vec3 e1 = to_world * (lt2_hit_vec3(positions + i1 * 3u) - p0);
+    vec3 e2 = to_world * (lt2_hit_vec3(positions + i2 * 3u) - p0);
     vec2 scale = vec2(uintBitsToFloat(table.words[at + 5u]), uintBitsToFloat(table.words[at + 6u]));
     vec2 b = rayQueryGetIntersectionBarycentricsEXT(q, false);
-    vec2 st = (uv[0] + (uv[1] - uv[0]) * b.x + (uv[2] - uv[0]) * b.y) * scale;
+    vec2 st = (uv0 + du1 * b.x + du2 * b.y) * scale;
     vec2 dx, dy;
-    lt2_cone_footprint(d, wide, position[1] - position[0], position[2] - position[0], uv, dx, dy);
+    lt2_cone_footprint(d, wide, e1, e2, du1, du2, dx, dy);
     uint slot = min(table.words[at + 4u], HIT_TEXTURES - 1u);
     return textureGrad(hit_textures[nonuniformEXT(slot)], st, dx * scale, dy * scale);
 }
@@ -637,13 +630,13 @@ void lt2_receiver_smooth(ivec2 texel, inout Lt2Receiver r)
     if (!lt2_vis_corners(v, index, attributes, positions, skinned))
         return;
     mat4x3 to_world = lt2_vis_to_world(v.instance);
-    vec3 c[3], vn[3];
-    for (int k = 0; k < 3; k++)
-    {
-        c[k] = to_world * vec4(lt2_vis_position(skinned, positions, index[k]), 1.0);
-        vn[k] = normalize(mat3(to_world) * hit_skinned_normal(skinned, attributes, index[k]));
-    }
-    vec3 e1 = c[1] - c[0], e2 = c[2] - c[0], w = r.p - c[0], face = cross(e1, e2);
+    vec3 c0 = to_world * vec4(lt2_vis_position(skinned, positions, index.x), 1.0);
+    vec3 c1 = to_world * vec4(lt2_vis_position(skinned, positions, index.y), 1.0);
+    vec3 c2 = to_world * vec4(lt2_vis_position(skinned, positions, index.z), 1.0);
+    vec3 vn0 = normalize(mat3(to_world) * hit_skinned_normal(skinned, attributes, index.x));
+    vec3 vn1 = normalize(mat3(to_world) * hit_skinned_normal(skinned, attributes, index.y));
+    vec3 vn2 = normalize(mat3(to_world) * hit_skinned_normal(skinned, attributes, index.z));
+    vec3 e1 = c1 - c0, e2 = c2 - c0, w = r.p - c0, face = cross(e1, e2);
     float area = dot(face, face);
     if (!(area > 1.0e-12))
         return;
@@ -662,13 +655,12 @@ void lt2_receiver_smooth(ivec2 texel, inout Lt2Receiver r)
     if (any(lessThan(b, vec3(-0.01))) || any(greaterThan(b, vec3(1.01))))
         return;
     b = clamp(b, 0.0, 1.0);
-    vec3 smooth_ = vec3(0.0);
-    for (int k = 0; k < 3; k++)
-    {
-        vec3 n = dot(vn[k], out_) < 0.0 ? -vn[k] : vn[k];
-        // (a corner's tangent plane: p projected onto it, at most p above it, never below: Hanika's min(0, ...))
-        smooth_ += b[k] * (r.p - min(dot(r.p - c[k], n), 0.0) * n);
-    }
+    vec3 n0 = dot(vn0, out_) < 0.0 ? -vn0 : vn0;
+    vec3 n1 = dot(vn1, out_) < 0.0 ? -vn1 : vn1;
+    vec3 n2 = dot(vn2, out_) < 0.0 ? -vn2 : vn2;
+    vec3 smooth_ = b.x * (r.p - min(dot(r.p - c0, n0), 0.0) * n0)
+        + b.y * (r.p - min(dot(r.p - c1, n1), 0.0) * n1)
+        + b.z * (r.p - min(dot(r.p - c2, n2), 0.0) * n2);
     // (only outward: the curved surface's point above the facet)
     if (dot(smooth_ - r.p, out_) > 0.0 && !any(isnan(smooth_)))
     {
@@ -684,8 +676,9 @@ void lt2_receiver_smooth(ivec2 texel, inout Lt2Receiver r)
 // 16 x LT2_SUN_FILL_RAYS, a Hammersley set over the square (stratified as a whole, the same every frame)
 vec2 lt2_sun_pattern(ivec2 pixel, int k)
 {
-    const uint bayer[16] = uint[16](0u, 8u, 2u, 10u, 12u, 4u, 14u, 6u, 3u, 11u, 1u, 9u, 15u, 7u, 13u, 5u);
-    uint i = bayer[(uint(pixel.y) & 3u) * 4u + (uint(pixel.x) & 3u)] * uint(LT2_SUN_FILL_RAYS) + uint(k);
+    uint bx = uint(pixel.x) & 3u, by = uint(pixel.y) & 3u, bxor = bx ^ by;
+    uint b = ((bxor & 1u) << 3u) | ((by & 1u) << 2u) | (bxor & 2u) | ((by & 2u) >> 1u);
+    uint i = b * uint(LT2_SUN_FILL_RAYS) + uint(k);
     float n = 16.0 * float(LT2_SUN_FILL_RAYS);
     return vec2((float(i) + 0.5) / n, float(bitfieldReverse(i)) * 2.3283064365386963e-10);
 }

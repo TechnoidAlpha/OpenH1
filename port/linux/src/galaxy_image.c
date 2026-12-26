@@ -24,11 +24,7 @@ leave the map bitmap alone.
 #define GALAXY_WIDTH 1024
 #define GALAXY_HEIGHT 256
 #define GALAXY_DRIFT 0.15f
-/* the most any visible particle of the 1x strip moves for a radian of the
-galaxy's turn, in pixels (609 measured from the rows, with room): the turn
-is applied in steps that move it half a pixel, so the image is drawn again
-only when a change would show */
-#define GALAXY_TURN_PIXELS 640.0f
+#define GALAXY_MIP_LEVELS 4u
 
 /* The p6 fit for the 1024 by 256 reference strip.  cx, cy, scale and the
 pixel sigmas are multiplied by the chosen strip scale below. */
@@ -223,7 +219,7 @@ void galaxy_image_register(long view_height)
 	galaxy.block.fit[1] *= scale;
 	galaxy.levels = 1;
 	for (largest = (long)galaxy.block.fit[0] > (long)galaxy.block.fit[1] ? (long)galaxy.block.fit[0] :
-		(long)galaxy.block.fit[1]; largest > 1; largest >>= 1)
+		(long)galaxy.block.fit[1]; largest > 1 && galaxy.levels < GALAXY_MIP_LEVELS; largest >>= 1)
 		galaxy.levels++;
 	galaxy.image = xgpu_image_create(&galaxy.block, (unsigned long)galaxy.block.fit[0],
 		(unsigned long)galaxy.block.fit[1], galaxy.levels, XGPU_IMAGE_GALAXY, FALSE);
@@ -264,10 +260,8 @@ void galaxy_image_frame(float yaw)
 		delta += 6.28318531f;
 	galaxy.turned += delta;
 	galaxy.yaw_last = yaw;
-	/* (the strip's scale: its pixels per unit over the 1x fit's) */
-	if (fabsf(GALAXY_DRIFT * galaxy.turned - galaxy.applied) * GALAXY_TURN_PIXELS *
-		(galaxy.block.cam0[2] / galaxy_cam0[2]) >= 0.5f)
-		galaxy.applied = GALAXY_DRIFT * galaxy.turned;
+	/* Apply the turn continuously each frame so stars pan smoothly with zero stair-stepping. */
+	galaxy.applied = GALAXY_DRIFT * galaxy.turned;
 	galaxy.block.cam1[2] = galaxy.applied;
 	galaxy.block.mode = galaxy_mode();
 	galaxy.block.frame++;

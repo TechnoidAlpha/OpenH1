@@ -12,14 +12,19 @@ are the port's. The box grows down from the Xbox's top as its rows need. -->
 <screen name="pause_campaign" back="close all">
 	<box x="64" y="162" width="218">
 		<list focus="resume">
-			<item id="resume" label="RESUME GAME" do="close all"/>
+			<item id="resume" label="RESUME GAME" if="theater.inactive" do="close all"/>
+			<item id="theater_resume" label="RESUME FILM" if="theater.active" do="close all"/>
+			<item id="theater_restart" label="RESTART FILM" if="theater.active" do="theater restart"/>
 			<item id="photo_mode" label="PHOTO MODE" if="photo.available" do="pause photo mode"/>
+			<item id="theater_hud" label="{theater.hud_label}" if="theater.active" do="theater hud"/>
 			<item id="settings" label="SETTINGS" do="open settings"/>
-			<item id="friendly_fire" label="{pause.friendly_fire}" do="pause friendly fire"/>
+			<item id="friendly_fire" label="{pause.friendly_fire}" if="theater.inactive" do="pause friendly fire"/>
 			<item id="host" label="HOST CONTROLS" if="pause.host_controls" do="open host controls"/>
-			<item id="revert" label="REVERT TO SAVED" do="pause revert"/>
-			<item id="restart" label="RESTART LEVEL" do="pause restart"/>
-			<item id="quit" label="SAVE AND QUIT" do="pause quit"/>
+			<item id="revert" label="REVERT TO SAVED" if="theater.inactive" do="pause revert"/>
+			<item id="restart" label="RESTART LEVEL" if="theater.inactive" do="pause restart"/>
+			<item id="quit" label="SAVE AND QUIT" if="theater.inactive" do="pause quit"/>
+			<item id="theater_exit" label="RETURN TO THEATER" if="theater.active" do="theater exit"/>
+			<item id="theater_main" label="MAIN MENU" if="theater.active" do="theater main menu"/>
 		</list>
 		<legend x="23"/>
 	</box>

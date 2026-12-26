@@ -68,7 +68,7 @@ void main()
 
     // Smoothly fade out as the sun moves behind the camera or far past the viewport edges.
     float edge_dist = max(abs(screen.x), abs(screen.y));
-    float on_screen = along > 0.05 ? smoothstep(2.1, 1.15, edge_dist) * smoothstep(0.05, 0.25, along) : 0.0;
+    float on_screen = along > 0.05 ? (1.0 - smoothstep(1.15, 2.1, edge_dist)) * smoothstep(0.05, 0.25, along) : 0.0;
 
     vec3 sample_vis = vec3(0.0);
     if (on_screen > 0.0)

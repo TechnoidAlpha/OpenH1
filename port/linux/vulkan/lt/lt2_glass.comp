@@ -47,7 +47,7 @@ void main()
         clamp(ivec2(floor((vec2(pixel) + 0.5) * vec2(inputs_size) / vec2(max(screen_size, ivec2(1))) + jitter_px)),
             ivec2(0), inputs_size - 1);
     uvec4 words = lt2_fetch_uint(LT2_IMAGE_FULL_INPUTS, at);
-    bool present = (words.y & LT2_INPUT_PRESENT) != 0u;
+    bool present = words.z != 0u;
     // (the weapon in hand is in front of every pane)
     if (present && lt2_first_person(words.w))
         return;
@@ -138,15 +138,36 @@ void main()
     if (!met_glass)
         return;
     vec4 screen = texelFetch(lt2_float[LT2_GLASS_SCREEN], pixel, 0);
-    vec3 behind = pow(max(screen.rgb, vec3(0.0)), vec3(2.2));
+    vec3 scr_rgb = vec3(
+        (isnan(screen.r) || isinf(screen.r)) ? 0.0 : max(screen.r, 0.0),
+        (isnan(screen.g) || isinf(screen.g)) ? 0.0 : max(screen.g, 0.0),
+        (isnan(screen.b) || isinf(screen.b)) ? 0.0 : max(screen.b, 0.0));
     int pt_mode = own.flags.x;
-    if (pt_mode == 2)
-        behind = pt_unshoulder(behind);
-    else if (pt_mode == 1)
-        behind = pt_unshoulder(min(behind, vec3(0.979)));
-    vec3 linear = max(behind * through + added, vec3(0.0));
-    if (pt_mode != 0)
-        linear = pt_shoulder(linear, pt_mode == 2);
-    vec3 seen = pow(max(linear, vec3(0.0)), vec3(1.0 / 2.2));
-    imageStore(lt2_float_out[LT2_GLASS_SCREEN], pixel, vec4(seen, screen.a));
+    vec3 behind;
+    if (pt_mode == 3)
+        behind = scr_rgb;
+    else
+    {
+        behind = pow(scr_rgb, vec3(2.2));
+        if (pt_mode == 2)
+            behind = pt_unshoulder(behind, true);
+        else if (pt_mode == 1)
+            behind = pt_unshoulder(min(behind, vec3(0.979)), false);
+    }
+    vec3 linear = behind * through + added;
+    linear = vec3(
+        (isnan(linear.r) || isinf(linear.r)) ? 0.0 : clamp(linear.r, 0.0, 512.0),
+        (isnan(linear.g) || isinf(linear.g)) ? 0.0 : clamp(linear.g, 0.0, 512.0),
+        (isnan(linear.b) || isinf(linear.b)) ? 0.0 : clamp(linear.b, 0.0, 512.0));
+    if (pt_mode == 3)
+    {
+        imageStore(lt2_float_out[LT2_GLASS_SCREEN], pixel, vec4(linear, screen.a));
+    }
+    else
+    {
+        if (pt_mode != 0)
+            linear = pt_shoulder(linear, pt_mode == 2);
+        vec3 seen = pow(max(linear, vec3(0.0)), vec3(1.0 / 2.2));
+        imageStore(lt2_float_out[LT2_GLASS_SCREEN], pixel, vec4(seen, screen.a));
+    }
 }

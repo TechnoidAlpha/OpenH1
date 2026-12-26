@@ -58,6 +58,8 @@ dispatch by kernel name in the game run (HALO_KERNEL_TIMES).
 #include <stdint.h>
 #include "xgpu_stream.h"
 #include "xgpu_vulkan.h"
+#include "lt/lt2_slots_shared.h"
+#include "pt/pt_slots.h"
 
 struct xgpu_dynamic_lights_block;
 
@@ -73,25 +75,8 @@ int xgpu_vulkan_pt_on(void);
 int xgpu_vulkan_pt_sources_only(void);
 int xgpu_vulkan_pt_wavefront(void);
 /* HALO_LT2_VIEW (read once): the final light shows one lane's output alone,
-for the checkpoints: LT2_VIEW_* (0 none). Each lane's output must be
-readable in its view */
-enum
-{
-	LT2_VIEW_NONE,
-	LT2_VIEW_VIS,      /* vis: the triangle's id hashed to a colour, black none */
-	LT2_VIEW_STILL,    /* still's rgb */
-	LT2_VIEW_DIRECT,   /* direct's rgb */
-	LT2_VIEW_MOVERS,   /* movers: the objects' rgb, the structure's a as grey */
-	LT2_VIEW_REFLECT,  /* reflect's rgb */
-	LT2_VIEW_LIGHTS,   /* the count of the tile's changing lights, as a heat map (lane F draws it into direct) */
-	LT2_VIEW_VOLUME,   /* the lit air: the fog's in-scattered light at the pixel, its coverage (1 - transmittance) added as grey */
-	LT2_VIEW_UPSAMPLE, /* the light as drawn, each output pixel tinted by how the readers' upsample found its light
-	                      (lt/lt2_light_read.glsl's LT2_READ_CLASS_*); not in cycle's turn */
-	LT2_VIEW_POSE      /* whether the traced objects are the drawn ones: at an object's pixel, the drawn point's
-	                      distance from the vis's triangle as the lanes read it (r) and from the traced scene's own
-	                      surface (g), and the normals' angle (b) or no vis triangle (b 2): lt/lt2_final.comp's
-	                      lt2_final_pose; not in cycle's turn */
-};
+for the checkpoints: LT2_VIEW_* (0 none, defined in lt/lt2_slots_shared.h). Each
+lane's output must be readable in its view */
 int xgpu_vulkan_lt2_view(void);
 /* whether the HALO_LT2_* settings may have changed since *seen: 1 at the
 first call and after each change of them (the light pass's settings
@@ -149,6 +134,9 @@ void xgpu_vulkan_lt2_cache_forget(void);
 void xgpu_vulkan_lt2_image_destroyed(const struct xgpu_vulkan_image *image);
 /* Path Tracing Photo Mode state from XGPU_STREAM_PHOTO_MODE */
 void xgpu_vulkan_lt2_photo_mode(uint32_t active, uint32_t sample_index, uint32_t bounces, uint32_t flags);
+int xgpu_vulkan_lt2_photo_mode_active(void);
+/* Nonzero when unbiased path tracing (HALO_PT_REFERENCE=1 or Photo Mode Unbiased) is active. */
+int xgpu_vulkan_lt2_pt_unbiased(void);
 
 /* THE LIGHTING SCALE. Source-lit PT lights the view at the raster render
 resolution by default. The hybrid lanes divide it by the smallest whole
@@ -238,101 +226,25 @@ thread an item (no lane waits on another lane's tracing threads). Ray queries
 in compute (the raygen pipelines and their reordering went with the old light
 pass). */
 
-/* the image slots (lt2_common.glsl's): shared ones, then 8 a lane for its own */
-enum
-{
-	LT2_IMAGE_INPUTS,           /* the pre-pass's inputs (uint) */
-	LT2_IMAGE_PREVIOUS_INPUTS,  /* the frame before's (uint; zero none) */
-	LT2_IMAGE_DIFFUSE_ALBEDO,   /* the material pass's targets (float) */
-	LT2_IMAGE_SPECULAR_ALBEDO,
-	LT2_IMAGE_EMISSION,
-	LT2_IMAGE_SKY,              /* the sky map (lt/sky.glsl's: the frame lane binds it) */
-	LT2_IMAGE_VIS,              /* lane B (uint) */
-	LT2_IMAGE_STILL,            /* lane C */
-	LT2_IMAGE_LIGHTS,           /* lane D */
-	LT2_IMAGE_DIRECT,           /* lane F */
-	LT2_IMAGE_MOVERS,           /* lane G */
-	LT2_IMAGE_REFLECT,          /* lane H */
-	LT2_IMAGE_FINAL,            /* the frame lane's: the light image the compose reads */
-	LT2_IMAGE_GUIDES,           /* the pre-pass's guides (uint: x the shaded normal; lt2_surface reads it) */
-	LT2_IMAGE_STILL_DIRECTION,  /* lane C: RGBA16F, xyz the still direct light's dominant direction at the
-	                               pixel (unit, toward the light), w the share of the still light from it (0 to 1);
-	                               lane G's shadows of the objects read it */
-	LT2_IMAGE_PROBES,           /* lane G: its probe grid, read through lt/lt2_movers.glsl's lt2_probe_at */
-	LT2_IMAGE_OWN_VIS = 16,     /* each lane's own: 8 from here */
-	/* PT uses 16–17 to collect emitter feedback, then 16–19 for its resolve.
-	RR packs its full-size guides in 20–23. */
-	LT2_IMAGE_PT_FEEDBACK_SAMPLES = 16,
-	LT2_IMAGE_PT_FEEDBACK_TILES = 17,
-	LT2_IMAGE_META = 18,
-	LT2_IMAGE_PT_RR_NORMAL = 20,
-	LT2_IMAGE_PT_RR_DIFFUSE,
-	LT2_IMAGE_PT_RR_SPECULAR,
-	LT2_IMAGE_PT_RR_DISTANCE,
-	LT2_IMAGE_OWN_STILL = 24,
-	LT2_IMAGE_OWN_LIGHTS = 32,
-	LT2_IMAGE_OWN_DIRECT = 40,
-	LT2_IMAGE_OWN_MOVERS = 48,
-	LT2_IMAGE_OWN_REFLECT = 56,
-	/* the frame lane's, at the output's resolution where the lighting's is
-	lower (the lighting scale, below): the pre-pass's inputs and guides, the
-	material pass's targets as drawn, and the light at the lighting's
-	resolution before its upsample. No lane but the frame reads them; a lane
-	that needs the output's resolution (a sun's shadow ray per output pixel)
-	asks the frame lane */
-	LT2_IMAGE_FULL_INPUTS = 64,
-	LT2_IMAGE_FULL_GUIDES,
-	LT2_IMAGE_FULL_DIFFUSE_ALBEDO,
-	LT2_IMAGE_FULL_SPECULAR_ALBEDO,
-	LT2_IMAGE_FULL_EMISSION,
-	LT2_IMAGE_LIGHT_LOW,
-	/* lane F: RGBA16F at the lighting's size, the changing lights' specular
-	highlight at the pixel (radiance toward the eye per unit of the material's
-	specular-pass albedo, the lights' E / pi times the shader's lobe, shadowed
-	as the diffuse); the frame lane scales it by the material's specular-pass
-	albedo and adds it to the light image's right half */
-	LT2_IMAGE_SHINE,
-	/* lane V (volume): reserved, unwritten. The lit air is the old pass's
-	light grid's fog layers instead (lane V's own slots), which the compose and
-	the transparents already read (xgpu_vulkan_lt2_volume_draw) */
-	LT2_IMAGE_VOLUME,
-	LT2_IMAGE_OWN_EFFECTS = 72,  /* lane I's own: 8 from here */
-	LT2_IMAGE_OWN_VOLUME = 80,   /* lane V's own: 8 from here */
-	LT2_IMAGE_WEATHER_ROOF = LT2_IMAGE_OWN_VOLUME + 3, /* 256x256 RGBA32F wind-aligned roof height map (slot 83) */
-	LT2_IMAGE_SKY_MIP = 88,      /* 1024x1024 RGBA16F octahedral sky radiance with hardware mip chain (11 levels) */
-	LT2_IMAGES = 89
-};
-/* the buffer slots: 0 the frame lane's, then each lane's own */
-enum
-{
-	LT2_BUFFER_FRAME,
-	LT2_BUFFER_OWN_VIS = 1,      /* 2 */
-	/* PT uses visibility's two spare buffer slots for secondary light proposals. */
-	LT2_BUFFER_PT_SECONDARY_READ = LT2_BUFFER_OWN_VIS,
-	LT2_BUFFER_PT_SECONDARY_WRITE = LT2_BUFFER_OWN_VIS + 1,
-	LT2_BUFFER_OWN_STILL = 3,    /* 3: the bake's texels among them */
-	LT2_BUFFER_OWN_LIGHTS = 6,   /* 3: +0 air/grid_meta, +1 glows (transient) then PT light ID LUT, +2 lists */
-	LT2_BUFFER_OWN_DIRECT = 9,   /* 3 */
-	LT2_BUFFER_OWN_MOVERS = 12,  /* 2 */
-	LT2_BUFFER_OWN_REFLECT = 14, /* 2 */
-	LT2_BUFFER_OWN_EFFECTS = 16, /* 4 */
-	LT2_BUFFER_EXPOSURE = 20,    /* the frame lane's, kept: the eye's exposure (lt/lt2_final.comp) */
-	LT2_BUFFERS = 21
-};
+/* Image slots (LT2_IMAGE_*, LT2_IMAGES), buffer slots (LT2_BUFFER_*, LT2_BUFFERS),
+and uniform lane rows (LT2_LANE_*, LT2_LANES) are defined once in the polyglot
+C/GLSL header lt/lt2_slots_shared.h; dedicated PT slots live in pt/pt_slots.h. */
+_Static_assert(PT_IMG_LIGHT_BEFORE > LT2_IMAGE_SKY_MIP && PT_IMG_ATROUS_SPEC_OUT < LT2_IMAGE_SKY_TRANSMITTANCE,
+	"PT_IMG_* range fits cleanly between LT2_IMAGE_SKY_MIP and LT2_IMAGE_SKY_TRANSMITTANCE");
+_Static_assert(LT2_IMAGE_WATER_SIM < LT2_IMAGES, "LT2_IMAGE_WATER_SIM within LT2_IMAGES");
+_Static_assert(PT_BUF_REGIR_CELL_PVS > LT2_BUFFER_EXPOSURE && PT_BUF_REGIR_VIS_CURR < LT2_BUFFER_VOL_EFFECTS,
+	"PT_BUF_* range fits cleanly between LT2_BUFFER_EXPOSURE and LT2_BUFFER_VOL_EFFECTS");
+_Static_assert(LT2_BUFFER_PBR_MATERIALS < LT2_BUFFERS, "LT2_BUFFER_PBR_MATERIALS within LT2_BUFFERS");
+_Static_assert(LT2_BUFFER_HOT_LAMPS < LT2_BUFFERS, "LT2_BUFFER_HOT_LAMPS within LT2_BUFFERS");
+_Static_assert(LT2_HOT_LAMP_STRIDE_WORDS * 4u == LT2_HOT_LAMP_STRIDE_BYTES,
+	"LT2_HOT_LAMP_STRIDE_BYTES matches LT2_HOT_LAMP_STRIDE_WORDS");
+_Static_assert(WF_IMG_DI_RES_PREV == LT2_IMAGE_OWN_DIRECT && WF_BUF_COUNTS == LT2_BUFFER_OWN_DIRECT,
+	"Wavefront PT slots stay anchored to LT2_IMAGE_OWN_DIRECT / LT2_BUFFER_OWN_DIRECT");
+
 /* a written slot in a dispatch's list: an image's slot, or a buffer's by
 LT2_WRITES_BUFFER(slot) */
 #define LT2_WRITES_BUFFER(slot) (256 + (slot))
 #define LT2_OWN_BYTES 128
-
-enum
-{
-	/* the lanes' slots in the uniforms' lane rows (each a uvec4 its lane
-	defines in its own GLSL header; the others read it only through that) */
-	LT2_LANE_VIS, LT2_LANE_STILL, LT2_LANE_LIGHTS, LT2_LANE_DIRECT, LT2_LANE_MOVERS, LT2_LANE_REFLECT,
-	LT2_LANE_EFFECTS,
-	LT2_LANE_VOLUME,
-	LT2_LANES
-};
 /* the frame's uniforms (lt/lt2_common.glsl's Lt2Uniforms, std140: every
 member a 16-byte row) */
 struct xgpu_vulkan_lt2_common
@@ -424,13 +336,25 @@ recorded; no kept set names it after) */
 void xgpu_vulkan_lt2_buffer_free(struct xgpu_vulkan_buffer *buffer);
 /* a lane's image let go of, as a buffer is */
 void xgpu_vulkan_lt2_image_free(struct xgpu_vulkan_image *image);
+/* Vulkan-spec-compliant aliasing acquire barrier(s) (UNDEFINED -> GENERAL) inside
+the active LT2 compute command section before a phase's first write to aliased
+transient image(s). No-op if no passed image is aliased. */
+void xgpu_vulkan_lt2_alias_acquire(struct xgpu_vulkan_lt2_frame *frame, struct xgpu_vulkan_image *image);
+void xgpu_vulkan_lt2_alias_acquire_batch(struct xgpu_vulkan_lt2_frame *frame,
+	struct xgpu_vulkan_image *const *images, uint32_t count);
 /* the buffer cleared (its words zero, or value) before the next dispatch */
 /* size bytes of one buffer copied into another at the frame's work (both
 from their starts): FALSE where it could not be */
 int xgpu_vulkan_lt2_copy(struct xgpu_vulkan_lt2_frame *frame, struct xgpu_vulkan_buffer *from,
 	struct xgpu_vulkan_buffer *to, uint32_t size);
+/* size bytes uploaded into buffer at offset inside the active lt2_section
+(narrow transfer barrier, never breaking lt2_section with ALL_COMMANDS) */
+int xgpu_vulkan_lt2_buffer_write(struct xgpu_vulkan_lt2_frame *frame, struct xgpu_vulkan_buffer *buffer,
+	uint32_t offset, const void *bytes, uint32_t size);
 void xgpu_vulkan_lt2_fill(struct xgpu_vulkan_lt2_frame *frame, int buffer_slot, uint32_t offset, uint32_t size,
 	uint32_t value);
+void xgpu_vulkan_lt2_lights_air_prebind(struct xgpu_vulkan_lt2_frame *frame);
+void xgpu_vulkan_lt2_volume_prebind(struct xgpu_vulkan_lt2_frame *frame);
 
 /* ---------- lane B: vis (xgpu_vulkan_lt2_vis.c, lt/lt2_vis.frag)
 
@@ -447,15 +371,7 @@ The visibility image: RGBA32_UINT at the frame's size, one texel a pixel:
 Every later kernel reads it (lt2_common.glsl's lt2_vis_read), none traces the
 eye's ray. Its first form may trace the short eye segment; a raster form
 later is the lane's own choice behind the same image. */
-#define LT2_VIS_NONE 0xffffffffu
-enum
-{
-	LT2_VIS_KIND_NONE,
-	LT2_VIS_KIND_STRUCTURE,  /* the BSP: the bake's triangles */
-	LT2_VIS_KIND_STILL,      /* a still object (#1706's class) */
-	LT2_VIS_KIND_MOVING,     /* an object that may move */
-	LT2_VIS_KIND_FIRST_PERSON
-};
+/* LT2_VIS_NONE and LT2_VIS_KIND_* are defined in lt/lt2_slots_shared.h. */
 void xgpu_vulkan_lt2_vis_begin(struct xgpu_vulkan_lt2_frame *frame);
 /* (the pixel's point and normals come from the pre-pass's inputs and
 guides: lt2_common.glsl's lt2_surface; vis adds the triangle's identity,
@@ -503,10 +419,30 @@ int xgpu_vulkan_lt2_bake_volume_spots(const struct xgpu_vulkan_lt2_volume_spot *
 int xgpu_vulkan_lt2_lights_changing_beams(struct xgpu_vulkan_lt2_volume_spot *out, int capacity);
 int xgpu_vulkan_lt2_lights_changing_point_glows(const float eye[3], const float fwd[3],
 	struct xgpu_vulkan_lt2_volume_spot *out, int capacity);
+struct xgpu_vulkan_lt2_fog_light
+{
+	float pos[3];
+	float radius;
+	float lum;
+	uint32_t flags; /* bit 0: projectile, bit 1: first_person */
+};
+int xgpu_vulkan_lt2_lights_fog_impulses(const float center[3], float max_horiz_dist,
+	float z_min, float z_max, struct xgpu_vulkan_lt2_fog_light *out, int capacity);
 
 uint64_t xgpu_vulkan_lt2_bake_lamps_generation(void);
+uint64_t xgpu_vulkan_lt2_bake_grid_generation(void);
 struct xgpu_vulkan_buffer *xgpu_vulkan_lt2_bake_lamps(void);
+struct xgpu_vulkan_buffer *xgpu_vulkan_lt2_bake_lamp_bvh(void);
+uint32_t xgpu_vulkan_lt2_bake_lamp_count(void);
 struct xgpu_vulkan_buffer *xgpu_vulkan_lt2_pt_lamp_grid(void);
+struct xgpu_vulkan_buffer *xgpu_vulkan_lt2_pt_regir(void);
+struct xgpu_vulkan_buffer *xgpu_vulkan_lt2_pt_wf_counts(void);
+int xgpu_vulkan_lt2_pt_wf_scratch(struct xgpu_vulkan_buffer **counts,
+	struct xgpu_vulkan_buffer **rays, struct xgpu_vulkan_buffer **hits, uint32_t *max_rays);
+/* Available 56 B compaction slots (32 B wf_rays + 24 B wf_hits) in the shared
+transient wavefront scratch arena reused by post-PT glass/water reflection passes
+once primary PT completes; decoupled from primary DI's quad/checkerboard shrink. */
+uint32_t xgpu_vulkan_lt2_reflect_wf_slots(void);
 /* (debug: the replay's rt_frames "until_baked") 1 once the bake is whole
 (or source-only PT has published its measured emitters)
 and nothing of it is under way: no bake begun again (other lamps, the
@@ -529,10 +465,6 @@ none has been */
 uint32_t xgpu_vulkan_lt2_whole_frames(void);
 /* lt2's frames drawn whole in all (counted as each begins its lanes) */
 uint64_t xgpu_vulkan_lt2_drawn_frames(void);
-/* lane H's reflection scales of the bake shown still being made (the
-lane drawn in lt2's last whole frame): the hold waits for them
-(xgpu_vulkan_lt2_reflect_scale.c) */
-int xgpu_vulkan_lt2_reflect_scale_pending(void);
 /* lt2's clock in seconds (the wall clock's, or with HALO_LT2_FRAME_SECONDS
 one that steps that much each lt2 frame), and whether it steps: the auto
 exposure adapts by it */
@@ -583,6 +515,7 @@ void xgpu_vulkan_lt2_lights_draw(struct xgpu_vulkan_lt2_frame *frame);
 frame (lt/lt2_lights_air.comp's AIR_SUN_NOW, LT2_IMAGE_OWN_LIGHTS + 3: a cell's
 a where it was lit now; lane V's sun edges read it); 0 where it wrote none */
 uint32_t xgpu_vulkan_lt2_lights_air_stamp(void);
+int xgpu_vulkan_lt2_lights_air_reprojected(void);
 /* the sky's mean radiance over the sphere as the lightmap tool lit the level
 (E / pi's unit, rgb): its dome's and its wide fills' (lt/lt2_sky_tag.glsl's
 lights, as the bake and lane G's probes take them), each its radiance by
@@ -599,7 +532,7 @@ struct xgpu_vulkan_lt2_light
 	float axis[4];       /* a spot's or panel's axis; w the shape (LT2_LIGHT_*) */
 	float extent[4];     /* the emitter's size (a disk's radius, a panel's halves) */
 };
-enum { LT2_LIGHT_POINT, LT2_LIGHT_SPOT, LT2_LIGHT_PANEL, LT2_LIGHT_SUN, LT2_LIGHT_LINE };
+enum { LT2_LIGHT_POINT, LT2_LIGHT_SPOT, LT2_LIGHT_PANEL, LT2_LIGHT_SUN, LT2_LIGHT_LINE, LT2_LIGHT_RECTANGLE, LT2_LIGHT_CAPSULE };
 int xgpu_vulkan_lt2_lights_still(const struct xgpu_vulkan_lt2_light **lights);
 /* whether the still set is whole: no light of the last list waiting for its
 gel's texture to come into the scene (lane C's bake begins once it is,
@@ -615,40 +548,6 @@ void xgpu_vulkan_lt2_lights_forget(void);
 lt/lt2_lights_glow.comp), and the map's glows' log said again */
 void xgpu_vulkan_lt2_lights_prepare(void);
 
-/* ---------- lane F: direct (xgpu_vulkan_lt2_direct.c, lt/lt2_direct.frag, lt/lt2_tiles.comp)
-
-direct: RGBA16F at the frame's size: rgb the suns' and the changing lights'
-direct light at the pixel as E / pi at its shaded normal, shadowed by every
-surface (still and moving), at every pixel with a surface; a the suns'
-visibility (0 to 1; 1 none in the way), which the movers' shadows and the
-final read. */
-void xgpu_vulkan_lt2_direct_begin(struct xgpu_vulkan_lt2_frame *frame);
-void xgpu_vulkan_lt2_direct_draw(struct xgpu_vulkan_lt2_frame *frame);
-void xgpu_vulkan_lt2_direct_prepare(void);
-/* the suns at the output's resolution, for sharp shadow edges where the
-lighting's is lower (HALO_LT2_SUNS_FULL=1, or _set): then the lighting's
-kernels leave the suns out, and the frame lane calls _full after the lanes and
-before the upsample, which adds its image (LT2_IMAGE_OWN_DIRECT, the
-output's size: rgb the suns' light, E / pi) at each output pixel; NULL where
-off or not drawn */
-void xgpu_vulkan_lt2_direct_suns_full_set(int on);
-struct xgpu_vulkan_image *xgpu_vulkan_lt2_direct_suns_full(struct xgpu_vulkan_lt2_frame *frame);
-
-/* ---------- lane G: movers (xgpu_vulkan_lt2_movers.c, lt/lt2_movers*, lt/lt2_probes*)
-
-movers: RGBA16F at the frame's size: at an object's pixel rgb its still
-light (E / pi at its shaded normal, from the probe grid), a the share of it
-the other objects leave (rays against the objects that can move; the
-pixel's own object left out); at a structure pixel rgb 0, a the share of
-the still light the objects leave (1 none blocked: rays against the objects
-that can move, about the bake's dominant direction and from every side,
-where the world AO's proxies say one is near).
-The probe grid (LT2_IMAGE_PROBES and lane G's buffers) is read by others only
-through lt/lt2_movers.glsl's lt2_probe_at (the reflections' hits on objects). */
-void xgpu_vulkan_lt2_movers_begin(struct xgpu_vulkan_lt2_frame *frame);
-void xgpu_vulkan_lt2_movers_draw(struct xgpu_vulkan_lt2_frame *frame);
-void xgpu_vulkan_lt2_movers_prepare(void);
-
 /* ---------- lane I: effects (xgpu_vulkan_lt2_effects.c, lt/lt2_effects*)
 
 The frame's effects (particles, contrails, beams, the bolts' and explosions'
@@ -661,10 +560,13 @@ them: the light they add toward the ray's origin and the share of what is
 behind that they let through. The reflections' rays (lane H), the glass's
 and the water's read it, so effects show in reflections. */
 void xgpu_vulkan_lt2_effects_begin(struct xgpu_vulkan_lt2_frame *frame);
+void xgpu_vulkan_lt2_effects_begin_for(struct xgpu_vulkan_lt2_frame *frame, int need_structure);
+int xgpu_vulkan_lt2_reflect_used_recently(void);
 /* builds the frame's effects' structure (before the lanes that read it:
 called first) */
 void xgpu_vulkan_lt2_effects_draw(struct xgpu_vulkan_lt2_frame *frame);
 void xgpu_vulkan_lt2_effects_prepare(void);
+void xgpu_vulkan_lt2_effects_prep_prepare(void);
 /* (HALO_LT2_EFFECTS_DEBUG=1) the effects along each pixel's eye ray drawn
 into the reflect slot's image, after lane H's draw (nothing where off) */
 void xgpu_vulkan_lt2_effects_debug(struct xgpu_vulkan_lt2_frame *frame);
@@ -692,6 +594,113 @@ struct xgpu_vulkan_image *xgpu_vulkan_lt2_volume_sun(void);
 in stream order after DLSS Ray Reconstruction switches from render-res to display-res
 (corners: left, top, right, bottom), so post-RR transparents sample exact display coords */
 void xgpu_vulkan_lt2_volume_set_corners(const int32_t corners[4]);
+/* SOTA Path-Traced Interactive Volumetric Floor Fog (lt/lt2_fog_sim.comp):
+world-locked 128x128x16 RGBA16F fluid/density simulation active on planar-fog maps
+(HALO_INTERACTIVE_FOG, default ON unless "0"; 0.00 ms on non-planar maps). */
+int xgpu_vulkan_lt2_fog_sim_step(struct xgpu_vulkan_lt2_frame *frame);
+struct xgpu_vulkan_image *xgpu_vulkan_lt2_fog_sim_image(void);
+int xgpu_vulkan_lt2_pt_volume_draw(struct xgpu_vulkan_lt2_frame *frame, int has_sharc);
+struct xgpu_vulkan_image *xgpu_vulkan_lt2_pt_volume_image(void);
+int xgpu_vulkan_lt2_pt_volume_drawn(void);
+void xgpu_vulkan_lt2_fog_sim_shutdown(void);
+/* Unified GPU Surface Interaction Clipmaps (lt/lt2_surface_sim.comp, lt/lt2_water_sim.comp):
+ * - Surface Trail Clipmap (LT2_IMAGE_SURFACE_SIM = 114, 512x513 RGBA16F, 40x40 wu):
+ *   grass bend/flatten on grass maps (mode 1), persistent snow track/rim on snow maps (mode 2).
+ *   0.00 ms & 0 VRAM on indoor maps. Controlled by HALO_SURFACE_SIM (default ON unless "0").
+ * - Water Wave Clipmap (LT2_IMAGE_WATER_SIM = 115, 512x513 RGBA16F, 40x40 wu):
+ *   2D damped wave equation with rayQueryEXT shore reflection & refractive caustic focusing.
+ *   0.00 ms & 0 VRAM on non-water maps. Controlled by HALO_WATER_SIM (default ON unless "0"). */
+int xgpu_vulkan_lt2_surface_sim_step(struct xgpu_vulkan_lt2_frame *frame);
+void xgpu_vulkan_lt2_surface_sim_shutdown(void);
+struct xgpu_vulkan_image *xgpu_vulkan_lt2_surface_sim_image(void);
+void xgpu_vulkan_lt2_surface_sim_meta(float origin_xy[2], float *out_inv_extent, float *out_active);
+struct xgpu_vulkan_image *xgpu_vulkan_lt2_water_sim_image(void);
+/* optional scene color storage target for fused pure-PT compose inside lt2_pt_wf_reuse.comp */
+void xgpu_vulkan_lt2_compose_target(struct xgpu_vulkan_image *into, int clear);
+void xgpu_vulkan_lt2_keep_spec_half(int keep);
+int xgpu_vulkan_lt2_composed_inline(void);
+/* optional PT decal light storage target (PT_IMG_DECAL_LIGHT / PT_FLAG_DECAL_LIGHT) */
+void xgpu_vulkan_lt2_set_decal_light(struct xgpu_vulkan_image *decal_light);
+struct xgpu_vulkan_image *xgpu_vulkan_lt2_decal_light(void);
+/* Wave 24A: Multi-Stage Async Compute Batch Scheduler (xgpu_vulkan_submit.c).
+ * Batches eligible independent async work into ONE vk.async_queue submission per overlap window:
+ *   PREPASS (Window 1): AS scene + lt2_lights_grid + lt2_lights_glow + lt2_weather_roof
+ *                       overlapping Mode 2 VisBuf raster + 7-bucket primary shading.
+ *   POST    (Window 2): lt2_lights_air* + sharc_resolve + regir_build overlapping DLSS-RR / FSR 4.
+ * Controlled by HALO_VULKAN_ASYNC_SCHED (default ON = 1; "0" disables Window 1 while preserving
+ * Wave 18A's Window 2 lights_air / sharc / regir overlap). */
+#ifndef XGPU_VULKAN_ASYNC_STAGE_PREPASS
+#define XGPU_VULKAN_ASYNC_STAGE_PREPASS 0
+#define XGPU_VULKAN_ASYNC_STAGE_POST 1
+#define XGPU_VULKAN_ASYNC_STAGES 2
+#define XGPU_VULKAN_ASYNC_STAGE_JOBS_MAX 8
+
+typedef void (*xgpu_vulkan_async_record_fn)(VkCommandBuffer acmd, void *ctx);
+typedef void (*xgpu_vulkan_async_finish_fn)(uint64_t async_serial, void *ctx);
+#endif
+
+int xgpu_vulkan_async_sched_enabled(void);
+uint64_t xgpu_vulkan_async_completed(void);
+int xgpu_vulkan_async_queue_families(uint32_t *out_gfx, uint32_t *out_async);
+int xgpu_vulkan_async_stage_arm(int stage);
+int xgpu_vulkan_async_stage_armed(int stage);
+uint64_t xgpu_vulkan_async_stage_in_flight(int stage);
+int xgpu_vulkan_async_stage_add_job(int stage, const char *name,
+	xgpu_vulkan_async_record_fn record_fn, xgpu_vulkan_async_record_fn release_fn,
+	xgpu_vulkan_async_finish_fn finish_fn, xgpu_vulkan_async_finish_fn acquire_fn, void *ctx);
+uint64_t xgpu_vulkan_async_stage_kick(int stage, VkPipelineStageFlags async_wait_stages);
+void xgpu_vulkan_async_stage_wait(int stage, VkPipelineStageFlags dst_stage, int flush_overlapped_gfx);
+void xgpu_vulkan_async_stage_cancel(int stage);
+
+/* Whether xgpu_vulkan_rt_build() already built/queued this frame's TLAS during Prepass Window 1. */
+int xgpu_vulkan_rt_prepass_scene_current(void);
+
+/* Window 1 (Prepass/VisBuf overlap) LT2 hooks: prepare lights_grid + lights_glow + weather_roof
+ * into XGPU_VULKAN_ASYNC_STAGE_PREPASS before Mode 2 VisBuf, wait right before PT compute,
+ * and cancel any un-kicked snapshot on early exit. */
+struct xgpu_vulkan_lt2_lights_prepass_job
+{
+	int has_grid;
+	uint32_t grid_groups[3];
+	int32_t grid_origin_count[4];
+	uint32_t grid_flags_cap[4];
+	struct xgpu_vulkan_buffer *grid_meta;
+	struct xgpu_vulkan_buffer *lists_buf;
+	int has_glow;
+	uint32_t glow_groups[3];
+	uint32_t glow_own[4];
+	struct xgpu_vulkan_buffer *glow_buf;
+	int glow_turn_index;
+	int glow_count;
+};
+int xgpu_vulkan_lt2_lights_prepass_prepare(struct xgpu_vulkan_lt2_frame *frame,
+	struct xgpu_vulkan_lt2_lights_prepass_job *out);
+void xgpu_vulkan_lt2_lights_prepass_finish(uint64_t async_serial,
+	const struct xgpu_vulkan_lt2_lights_prepass_job *job);
+void xgpu_vulkan_lt2_prepass_async_prepare(const struct xgpu_world_ao_pass *pass,
+	const unsigned char *cells, const struct xgpu_dynamic_lights_block *block);
+void xgpu_vulkan_lt2_prepass_async_wait(void);
+void xgpu_vulkan_lt2_prepass_async_cancel(void);
+
+/* DLSS-RR async compute overlap for volumetric air (lt2_lights_air_mark + lt2_lights_air):
+kick right before DLSS RR (overlapping RT Cores with Tensor Cores), wait at next frame's
+PREPASS_BEGIN (zero stall), cancel at frame_end if DLSS did not run this frame. */
+void xgpu_vulkan_lt2_air_async_kick(void);
+void xgpu_vulkan_lt2_air_async_wait(void);
+void xgpu_vulkan_lt2_air_async_wait_prepass(void);
+void xgpu_vulkan_lt2_air_async_cancel(void);
+void xgpu_vulkan_lt2_lights_air_mark_used(void);
+void xgpu_vulkan_lt2_upscaler_seen(void);
+/* Wave 64 (Direct PT-Native G-Buffer): whether prepass should emit channel-aligned
+ * DI_SURF + PT_MAT directly into Wavefront PT's own images, dropping specular_albedo
+ * and Stage 1A G-buffer repacking. */
+int xgpu_vulkan_lt2_pt_native_gbuffer_wanted(void);
+int xgpu_vulkan_lt2_pt_native_gbuffer(void);
+int xgpu_vulkan_lt2_rain_active(void);
+int xgpu_vulkan_lt2_pt_native_targets(uint32_t width, uint32_t height,
+	struct xgpu_vulkan_image **out_surf, struct xgpu_vulkan_image **out_mat);
+uint32_t xgpu_vulkan_lt2_pt_native_flags(void);
+int xgpu_vulkan_lt2_pt_native_view_read(int which, float **values, uint32_t *width, uint32_t *height);
 /* the effects' structure the dispatches bind at set 0 binding 8 from now
 (VK_NULL_HANDLE: the scene's in its place) */
 void xgpu_vulkan_lt2_set_effects_structure(struct xgpu_vulkan_lt2_frame *frame, VkAccelerationStructureKHR structure);
@@ -745,7 +754,7 @@ struct xgpu_vulkan_image *xgpu_vulkan_lt2_reflect_water(struct xgpu_vulkan_image
 applied to screen in place right before water reflections are traced from layer */
 int xgpu_vulkan_lt2_water_under_on(void);
 struct xgpu_vulkan_image *xgpu_vulkan_lt2_reflect_water_pt(struct xgpu_vulkan_image *layer,
-	const int32_t rectangle[4], struct xgpu_vulkan_image *screen);
+	const int32_t rectangle[4], struct xgpu_vulkan_image *screen, struct xgpu_vulkan_image *refract_src);
 /* live interactive water wake impulses (xgpu_stream.h's
 XGPU_WORLD_AO_MESH_WATER_WAKES): uploaded to a 1040-byte buffer bound at
 LT2_BUFFER_OWN_REFLECT during water reflection and underwater passes */
@@ -754,11 +763,31 @@ void xgpu_vulkan_lt2_reflect_water_wakes_shutdown(void);
 /* unified RT weather state (xgpu_stream.h's XGPU_WORLD_AO_MESH_WEATHER): NULL resets to none */
 void xgpu_vulkan_lt2_weather_set(const struct xgpu_world_rt_weather *weather);
 int xgpu_vulkan_lt2_weather_kind(void);
+int xgpu_vulkan_lt2_sky_pvs_culled(void);
+int xgpu_vulkan_lt2_sun_absent(void);
 /* procedural 3D volumetric explosions & refractive shockwaves (xgpu_stream.h's
 XGPU_WORLD_AO_MESH_BLASTS): up to XGPU_WORLD_RT_BLASTS active blasts */
 void xgpu_vulkan_lt2_blasts_set(const void *data, uint32_t count);
 uint32_t xgpu_vulkan_lt2_blasts_get(struct xgpu_world_rt_blast *out);
 void xgpu_vulkan_lt2_blasts_shutdown(void);
+/* unified 3D emissive & volumetric effect primitives (xgpu_stream.h's
+XGPU_WORLD_AO_MESH_VOL_EFFECTS): up to XGPU_WORLD_RT_VOL_EFFECTS primitives
+bound at LT2_BUFFER_VOL_EFFECTS (slot 24) */
+void xgpu_vulkan_lt2_vol_effects_set(const void *data, uint32_t count);
+uint32_t xgpu_vulkan_lt2_vol_effects_bind(struct xgpu_vulkan_lt2_frame *frame);
+void xgpu_vulkan_lt2_vol_effects_shutdown(void);
+/* world-space path-traced PBR fluid blood decals (xgpu_stream.h's
+XGPU_WORLD_AO_MESH_BLOOD_DECALS): up to XGPU_WORLD_RT_BLOOD_DECALS records
+bound at LT2_BUFFER_BLOOD_DECALS (slot 26) */
+void xgpu_vulkan_lt2_blood_decals_set(const void *data, uint32_t count);
+int xgpu_vulkan_lt2_blood_active(void);
+int xgpu_vulkan_lt2_blood_screen_rect(const float camera[4][4], const int32_t corners[4],
+	const int32_t full_rect[4], const struct xgpu_world_rt_blood_decal *decals, uint32_t count,
+	int32_t out_rect[4]);
+int xgpu_vulkan_lt2_blood_decals_screen_rect(const float camera[4][4], const int32_t corners[4],
+	const int32_t full_rect[4], int32_t out_rect[4]);
+uint32_t xgpu_vulkan_lt2_blood_decals_bind(struct xgpu_vulkan_lt2_frame *frame);
+void xgpu_vulkan_lt2_blood_decals_shutdown(void);
 /* destroy the persistently cached acoustic bake compute pipeline (xgpu_vulkan_acoustic.c) */
 void xgpu_vulkan_acoustic_shutdown(void);
 /* the traced glass (lt/lt2_glass.comp): the structure's breakable panes and
@@ -770,7 +799,30 @@ mirror ray's light added. 1 drawn, 0 not (no lt2 frame in this submission,
 no glass in the scene, the kernel not made) */
 int xgpu_vulkan_lt2_reflect_traced_glass(struct xgpu_vulkan_image *screen, const int32_t rectangle[4],
 	const int32_t corners[4]);
-/* Stage 3 GPU relief table (4096 x float[4]: pom_depth, relief_bump, relief_ao, uintBitsToFloat(flags)) */
-struct xgpu_vulkan_buffer *xgpu_vulkan_lt2_materials_relief_buffer(void);
+/* Unified Hardware SER Water & Glass Reflections (lt2.ser_pipeline Stages 5 & 6) */
+int xgpu_vulkan_lt2_ser_water_ready(void);
+int xgpu_vulkan_lt2_ser_glass_ready(void);
+int xgpu_vulkan_lt2_ser_water_dispatch(struct xgpu_vulkan_lt2_frame *frame,
+	const int32_t (*rectangles)[4], uint32_t rectangle_count,
+	uint32_t block, int clear_layer, int has_wakes, int has_rain);
+int xgpu_vulkan_lt2_ser_glass_dispatch(struct xgpu_vulkan_lt2_frame *frame,
+	const int32_t (*rectangles)[4], uint32_t rectangle_count, const int32_t viewport[4],
+	uint32_t block, int clear_layer, int own_glass, int anchored, int allow_direct_lights,
+	int is_traced, int temporal_out, int pt_mode, const float jitter_ndc[2]);
+/* Host scenery / FP weapon classification (xgpu_vulkan_lt2_materials.c): returns XGPU_SCENERY_FAMILY_* and optional profile. */
+uint32_t xgpu_vulkan_lt2_material_scenery(uint32_t material, uint32_t *out_profile);
+/* Monotonic generation counter incremented whenever any scenery material classifications refresh. */
+uint32_t xgpu_vulkan_lt2_materials_scenery_gen(void);
+/* Domain-specific generation counter incremented ONLY on map reset, biome/scope
+   change, ground/water shader arrival, or materials entering/leaving world terrain/
+   cliff/rock/flora families (never on late weapons, actors, vehicles, or props). */
+uint32_t xgpu_vulkan_lt2_materials_terrain_gen(void);
+/* Domain-specific generation counter incremented ONLY on map reset, biome/scope
+   change, or materials entering/leaving XGPU_SCENERY_FAMILY_ARCH. */
+uint32_t xgpu_vulkan_lt2_materials_arch_gen(void);
+/* Alias of terrain_gen kept for callers that track world scenery classifications. */
+uint32_t xgpu_vulkan_lt2_materials_class_gen(void);
+/* Detected map biome (XGPU_SCENERY_ROCK_* 0..4, or UINT32_MAX if unknown/custom). */
+uint32_t xgpu_vulkan_lt2_materials_map_biome(void);
 
 #endif

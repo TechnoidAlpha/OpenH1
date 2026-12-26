@@ -22,7 +22,7 @@
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 #define WF_GRID_CANDS 32u
-#define WF_GRID_MAX_FIXTURES 8u
+#define WF_GRID_MAX_FIXTURES 20u
 
 shared vec3 s_min[64];
 shared vec3 s_max[64];
@@ -244,7 +244,11 @@ void main()
         if (gl_GlobalInvocationID.x == 0u)
         {
             bool use_vose = (own.seed.w & WF_FLAG_LIGHT_CDF) != 0u;
-            lt2_buffers[WF_BUF_LAMP_GRID].words[15u] = use_vose ? (count | WF_LAMP_GRID_VOSE_FLAG) : count;
+            uint slot_flag = (own.wf.z & 1u) != 0u ? WF_LAMP_GRID_C0_SLOT_FLAG : 0u;
+            lt2_buffers[WF_BUF_LAMP_GRID].words[12u] = own.seed.x;
+            lt2_buffers[WF_BUF_LAMP_GRID].words[13u] = own.seed.y;
+            lt2_buffers[WF_BUF_LAMP_GRID].words[14u] = own.seed.z;
+            lt2_buffers[WF_BUF_LAMP_GRID].words[15u] = (use_vose ? (count | WF_LAMP_GRID_VOSE_FLAG) : count) | slot_flag;
         }
         return;
     }
@@ -258,7 +262,10 @@ void main()
     uint gy = is_c0 ? WF_LAMP_GRID_C0_Y : WF_LAMP_GRID_Y;
     uint gz = is_c0 ? WF_LAMP_GRID_C0_Z : WF_LAMP_GRID_Z;
     uint stride = use_vose ? WF_LAMP_GRID_STRIDE : WF_LAMP_GRID_NEAR;
-    uint base_at = is_c0 ? (use_vose ? WF_LAMP_GRID_C0_BASE : WF_LAMP_GRID_C0_BASE_LEGACY) : WF_LAMP_GRID_HEADER;
+    uint c0_slot = (own.wf.z & 1u);
+    uint base_at = is_c0
+        ? ((use_vose ? WF_LAMP_GRID_C0_BASE : WF_LAMP_GRID_C0_BASE_LEGACY) + c0_slot * WF_LAMP_GRID_C0_CELLS * stride)
+        : WF_LAMP_GRID_HEADER;
 
     uint cell = own.wf.y + gl_GlobalInvocationID.x;
     uint total_cells = gx * gy * gz;
@@ -281,10 +288,7 @@ void main()
     vec3 gmin, cell_size;
     if (is_c0)
     {
-        gmin = uintBitsToFloat(uvec3(
-            lt2_buffers[WF_BUF_LAMP_GRID].words[12u],
-            lt2_buffers[WF_BUF_LAMP_GRID].words[13u],
-            lt2_buffers[WF_BUF_LAMP_GRID].words[14u]));
+        gmin = uintBitsToFloat(own.seed.xyz);
         cell_size = vec3(WF_LAMP_GRID_C0_CELL);
     }
     else

@@ -6,14 +6,188 @@
 // without temporal smearing or 2001 low-res BMP banding.
 #version 460
 #extension GL_GOOGLE_include_directive : require
-#define LT2_OWN ivec4 corners; uvec4 flags;
+#define LT2_OWN ivec4 corners; uvec4 flags; vec4 hdr; vec4 paper;
 #include "lt2_common.glsl"
+#include "pt_display.glsl"
 
 layout(local_size_x = 8, local_size_y = 8) in;
+
+// Specialization constant (constant_id = 0):
+//   0 = generic runtime own.flags (backwards compatible default)
+//   bit 0 (1): SUN_SPEC_ACTIVE — use compile-time gates below
+//   bit 1 (2): SUN_SPEC_PURE_LINEAR_SDR_NEUT — pure linear HDR, in-place target, fused SDR PBR Neutral
+//   bit 2 (4): SUN_SPEC_SUN — include sun-flare SSBO read & optical corona/starburst/ghosts
+//   bit 3 (8): SUN_SPEC_BLOOM — include 4-tap tent bloom composite
+layout(constant_id = 0) const uint SUN_SPEC_FLAGS = 0u;
+#define SUN_SPEC_ACTIVE               ((SUN_SPEC_FLAGS & 1u) != 0u)
+#define SUN_SPEC_PURE_LINEAR_SDR_NEUT (SUN_SPEC_ACTIVE && ((SUN_SPEC_FLAGS & 2u) != 0u))
+#define SUN_SPEC_SUN                  (!SUN_SPEC_ACTIVE || ((SUN_SPEC_FLAGS & 4u) != 0u))
+#define SUN_SPEC_BLOOM                (!SUN_SPEC_ACTIVE || ((SUN_SPEC_FLAGS & 8u) != 0u))
 
 #define LT2_SUN_FLARE_BUF    lt2_buffers[LT2_BUFFER_OWN_EFFECTS + 3].words
 #define LT2_SUN_FLARE_TARGET (LT2_IMAGE_OWN_EFFECTS + 1)
 #define LT2_SUN_FLARE_BLOOM  (LT2_IMAGE_OWN_EFFECTS + 2)
+
+// Exact display.hdr tone map helpers (matching port/linux/src/xgpu_hdr.c) so
+// lt2_pt_sun_flare.comp fuses HDR tone mapping in registers without a second 4K pass.
+const vec3 HDR_LUMA = vec3(0.2126, 0.7152, 0.0722);
+
+vec3 hdr_linear(vec3 value)
+{
+    vec3 v = max(value, vec3(0.0));
+    return mix(pow((v + 0.055) / 1.055, vec3(2.4)), v / 12.92, lessThanEqual(v, vec3(0.04045)));
+}
+
+vec3 hdr_encoded(vec3 light)
+{
+    vec3 l = max(light, vec3(0.0));
+    return mix(1.055 * pow(l, vec3(1.0 / 2.4)) - 0.055, l * 12.92, lessThanEqual(l, vec3(0.0031308)));
+}
+
+float hdr_shoulder(float x, float knee, float peak)
+{
+    float range = peak - knee;
+    if (x <= knee)
+        return x;
+    if (range <= 0.0)
+        return peak;
+    float t = (x - knee) / range;
+    return knee + range * t / (1.0 + t);
+}
+
+float hdr_highlight(float x, float knee, float peak, float full)
+{
+    if (!(full > knee && full < peak))
+        return hdr_shoulder(x, knee, peak);
+    if (x <= knee)
+        return x;
+    float body = full - knee, rest = peak - full;
+    float u = (x - knee) / body, v = (x - knee) / rest;
+    return knee + body * u / (1.0 + u) + rest * v * v / (1.0 + v * v);
+}
+
+vec3 hdr_tone_map_linear(vec3 light, float mode, float peak, float full)
+{
+    light = max(light, vec3(0.0));
+    vec3 sdr = min(light, vec3(1.0));
+    float sdr_luminance = dot(sdr, HDR_LUMA);
+    float luminance = dot(light, HDR_LUMA);
+    float gain = 1.0, knee = 1.0;
+    if (mode > 0.5)
+    {
+        gain = 1.2 * (1.0 + 0.6 * smoothstep(0.5, 1.0, sdr_luminance));
+        knee = min(1.0, 0.75 * peak);
+    }
+    else if (luminance <= sdr_luminance)
+        return light;
+    float peak_lin = max(light.r, max(light.g, light.b));
+    float peak_enc = peak_lin <= 0.0031308 ? peak_lin * 12.92 : (1.055 * pow(peak_lin, 1.0 / 2.4) - 0.055);
+    float clipped = smoothstep(1.0, 2.0, peak_enc);
+    float most = peak_lin * gain;
+    float hue = most > 0.0 ? gain * hdr_highlight(most, knee, peak, full) / most : 0.0;
+    float brightened = sdr_luminance > 0.0 ? hdr_highlight(gain * luminance / sdr_luminance, knee, peak, full) : 0.0;
+    return mix(light * hue, sdr * brightened, clipped);
+}
+
+vec3 hdr_tone_map(vec3 value, float mode, float peak, float full)
+{
+    vec3 v = max(value, vec3(0.0));
+    vec3 light = hdr_linear(v);
+    if (!(mode > 0.5) && dot(light, HDR_LUMA) <= dot(min(light, vec3(1.0)), HDR_LUMA))
+        return v;
+    return hdr_encoded(hdr_tone_map_linear(light, mode, peak, full));
+}
+
+vec3 hdr_neutral(vec3 color)
+{
+    const float start = 0.8;
+    const float desaturation = 0.15;
+    float peak = max(color.r, max(color.g, color.b));
+    if (peak < start)
+        return color;
+    const float d = 1.0 - start;
+    float new_peak = 1.0 - d * d / (peak + d - start);
+    color *= new_peak / peak;
+    float g = 1.0 - 1.0 / (desaturation * (peak - new_peak) + 1.0);
+    return mix(color, vec3(new_peak), g);
+}
+
+float gt7_pq_inverse(float v)
+{
+    float y = max(v, 0.0) * 100.0 / 10000.0;
+    float ym = pow(y, 0.1593017578125);
+    return exp2(78.84375 * (log2(0.8359375 + 18.8515625 * ym) - log2(1.0 + 18.6875 * ym)));
+}
+
+float gt7_pq(float n)
+{
+    n = clamp(n, 0.0, 1.0);
+    float np = pow(n, 1.0 / 78.84375);
+    float l = max(np - 0.8359375, 0.0) / (18.8515625 - 18.6875 * np);
+    return pow(l, 1.0 / 0.1593017578125) * 10000.0 / 100.0;
+}
+
+vec3 gt7_ictcp(vec3 rgb)
+{
+    float l = gt7_pq_inverse((rgb.r * 1688.0 + rgb.g * 2146.0 + rgb.b * 262.0) / 4096.0);
+    float m = gt7_pq_inverse((rgb.r * 683.0 + rgb.g * 2951.0 + rgb.b * 462.0) / 4096.0);
+    float s = gt7_pq_inverse((rgb.r * 99.0 + rgb.g * 309.0 + rgb.b * 3688.0) / 4096.0);
+    return vec3((2048.0 * l + 2048.0 * m) / 4096.0, (6610.0 * l - 13613.0 * m + 7003.0 * s) / 4096.0,
+        (17933.0 * l - 17390.0 * m - 543.0 * s) / 4096.0);
+}
+
+vec3 gt7_rgb(vec3 ictcp)
+{
+    float l = gt7_pq(ictcp.x + 0.00860904 * ictcp.y + 0.11103 * ictcp.z);
+    float m = gt7_pq(ictcp.x - 0.00860904 * ictcp.y - 0.11103 * ictcp.z);
+    float s = gt7_pq(ictcp.x + 0.560031 * ictcp.y - 0.320627 * ictcp.z);
+    return max(vec3(3.43661 * l - 2.50645 * m + 0.0698454 * s, -0.79133 * l + 1.9836 * m - 0.192271 * s,
+        -0.0259499 * l - 0.0989137 * m + 1.12486 * s), vec3(0.0));
+}
+
+float gt7_curve(float x, float target)
+{
+    const float alpha = 0.25, mid = 0.538, linear_section = 0.444, toe = 1.280;
+    if (x < 0.0)
+        return 0.0;
+    float k = (linear_section - 1.0) / (alpha - 1.0);
+    float ka = target * linear_section + target * k;
+    float kb = -target * k * exp(linear_section / k);
+    float kc = -1.0 / (k * target);
+    if (x < linear_section * target)
+    {
+        float weight = smoothstep(0.0, mid, x);
+        return (1.0 - weight) * mid * pow(x / mid, toe) + weight * x;
+    }
+    return ka + kb * exp(x * kc);
+}
+
+vec3 gt7_tone_map(vec3 rgb, float target)
+{
+    vec3 ucs = gt7_ictcp(rgb);
+    vec3 skewed = vec3(gt7_curve(rgb.r, target), gt7_curve(rgb.g, target), gt7_curve(rgb.b, target));
+    vec3 skewed_ucs = gt7_ictcp(skewed);
+    float chroma = 1.0 - smoothstep(0.98, 1.16, ucs.x / gt7_ictcp(vec3(target)).x);
+    vec3 scaled = gt7_rgb(vec3(skewed_ucs.x, ucs.y * chroma, ucs.z * chroma));
+    return min(0.4 * skewed + 0.6 * scaled, vec3(target));
+}
+
+vec3 hdr_camera_linear(vec3 light, float peak, float paper, float exposure)
+{
+    vec3 l = max(light, vec3(0.0)) * exposure;
+    float target = peak * paper;
+    if (!(target >= 250.0))
+        return hdr_neutral(l);
+    vec3 wide = mat3(0.627404, 0.069097, 0.016391, 0.329283, 0.919540, 0.088013, 0.043313, 0.011362, 0.895595) * l;
+    vec3 mapped = gt7_tone_map(wide * paper / 100.0, target / 100.0) * 100.0 / paper;
+    return max(mat3(1.660491, -0.124550, -0.018151, -0.587641, 1.132900, -0.100579, -0.072850, -0.008349,
+        1.118730) * mapped, vec3(0.0));
+}
+
+vec3 hdr_camera(vec3 value, float peak, float paper, float exposure)
+{
+    return hdr_encoded(hdr_camera_linear(hdr_linear(max(value, vec3(0.0))), peak, paper, exposure));
+}
 
 // Soft anti-aliased hexagonal bokeh disc (aspect-corrected delta in NDC).
 float hex_disc(vec2 d, float radius, float soft)
@@ -31,6 +205,15 @@ float ghost_ring(vec2 d, float radius, float width)
     return exp(-x * x);
 }
 
+// 1-LSB triangular TPDF dither for direct 8-bit SDR writes (preserves exact 0.0 black).
+vec3 sun_flare_dither_sdr(vec3 rgb, vec2 p)
+{
+    float n = fract(52.9829189 * fract(dot(p + 0.5, vec2(0.06711056, 0.00583715))));
+    float tri = n * 2.0 - 1.0;
+    tri = sign(tri) * (1.0 - sqrt(max(1.0 - abs(tri), 0.0)));
+    return max(rgb + (tri * (1.0 / 255.0)) * min(rgb * 255.0, vec3(1.0)), vec3(0.0));
+}
+
 void main()
 {
     ivec2 pixel = ivec2(gl_GlobalInvocationID.xy) + own.corners.xy;
@@ -41,115 +224,242 @@ void main()
     vec2 uv = (vec2(pixel - own.corners.xy) + 0.5) / vp_size;
     vec3 add = vec3(0.0);
 
-    // Native-resolution linear-HDR optical emissive bloom (from 5-mip Jimenez pyramid).
-    if (own.flags.x != 0u)
+    bool linear_target = SUN_SPEC_PURE_LINEAR_SDR_NEUT ? true : ((own.flags.z & 1u) != 0u);
+    bool tone_map = SUN_SPEC_PURE_LINEAR_SDR_NEUT ? true : ((own.flags.z & 4u) != 0u);
+    bool use_alt_src = SUN_SPEC_PURE_LINEAR_SDR_NEUT ? false : ((own.flags.z & 2u) != 0u);
+    bool pure_linear = SUN_SPEC_PURE_LINEAR_SDR_NEUT ? true : ((own.flags.z & 8u) != 0u);
+    bool always_fetch_screen = SUN_SPEC_PURE_LINEAR_SDR_NEUT || linear_target || tone_map;
+
+    // Issue target texelFetch BEFORE bloom/sun work when output is unconditionally written
+    // (100% of PT frames) so target DRAM latency hides bloom TMU fetches and sun ALU.
+    vec4 screen = vec4(0.0);
+    if (always_fetch_screen)
     {
-        vec3 bloom = textureLod(sampler2D(lt2_float[LT2_SUN_FLARE_BLOOM], lt2_linear), uv, 0.0).rgb;
+        screen = use_alt_src
+            ? texelFetch(lt2_float[LT2_IMAGE_OWN_EFFECTS + 7u], pixel, 0)
+            : texelFetch(lt2_float[LT2_SUN_FLARE_TARGET], pixel, 0);
+    }
+
+    // Native-resolution linear-HDR optical emissive bloom (from 5-mip Jimenez pyramid).
+    // 4-tap half-texel tent reconstruction turns quarter-res R11G11B10F bilinear diamonds
+    // into a C1-smooth halo and suppresses 5-bit blue quantization banding in dark interiors.
+    if (SUN_SPEC_BLOOM && (SUN_SPEC_ACTIVE || own.flags.x != 0u))
+    {
+        vec2 b_off = 0.5 / vec2(max(textureSize(lt2_float[LT2_SUN_FLARE_BLOOM], 0), ivec2(1)));
+        vec3 b0 = textureLod(sampler2D(lt2_float[LT2_SUN_FLARE_BLOOM], lt2_linear), uv + vec2(-b_off.x, -b_off.y), 0.0).rgb;
+        vec3 b1 = textureLod(sampler2D(lt2_float[LT2_SUN_FLARE_BLOOM], lt2_linear), uv + vec2( b_off.x, -b_off.y), 0.0).rgb;
+        vec3 b2 = textureLod(sampler2D(lt2_float[LT2_SUN_FLARE_BLOOM], lt2_linear), uv + vec2(-b_off.x,  b_off.y), 0.0).rgb;
+        vec3 b3 = textureLod(sampler2D(lt2_float[LT2_SUN_FLARE_BLOOM], lt2_linear), uv + vec2( b_off.x,  b_off.y), 0.0).rgb;
+        vec3 bloom = 0.25 * (b0 + b1 + b2 + b3);
         if (!any(isnan(bloom)) && !any(isinf(bloom)))
             add += max(bloom, vec3(0.0)) * 0.048;
     }
 
-    float vis = own.flags.y != 0u ? uintBitsToFloat(LT2_SUN_FLARE_BUF[3]) : 0.0;
-    float on_screen = own.flags.y != 0u ? uintBitsToFloat(LT2_SUN_FLARE_BUF[10]) : 0.0;
-    if (vis > 1.0e-4 && on_screen > 1.0e-4)
+    if (SUN_SPEC_SUN && (SUN_SPEC_ACTIVE || own.flags.y != 0u))
     {
-        vec3 flare_col = uintBitsToFloat(uvec3(
-            LT2_SUN_FLARE_BUF[4], LT2_SUN_FLARE_BUF[5], LT2_SUN_FLARE_BUF[6]));
-        vec2 sun_ndc = uintBitsToFloat(uvec2(LT2_SUN_FLARE_BUF[8], LT2_SUN_FLARE_BUF[9]));
-        if (!any(isnan(flare_col)) && !any(isnan(sun_ndc)))
+        float vis = uintBitsToFloat(LT2_SUN_FLARE_BUF[3]);
+        float on_screen = uintBitsToFloat(LT2_SUN_FLARE_BUF[10]);
+        if (vis > 1.0e-4 && on_screen > 1.0e-4)
         {
-            float aspect = vp_size.x / vp_size.y;
-            vec2 ndc = uv * 2.0 - 1.0;
-
-            // Aspect-corrected vector from sun center (vertical height = 2.0 NDC units).
-            vec2 d_sun = (ndc - sun_ndc) * vec2(aspect, 1.0);
-            float r = length(d_sun);
-            vec3 sun_add = vec3(0.0);
-
-            // 1. Intense HDR solar core + physical Mie atmospheric aureole + subtle chromatic corona ring.
-            float core = exp(-r * r / (0.017 * 0.017)) * 4.2;
-            float inner_glow = 1.15 / pow(1.0 + r / 0.028, 2.35);
-            float mie_halo = 0.28 / pow(1.0 + r / 0.14, 2.0);
-            // Warm-core to slightly cool outer atmospheric scattering tint.
-            vec3 core_tint = mix(vec3(1.08, 1.02, 0.94), vec3(0.92, 0.98, 1.08), clamp(r * 2.8, 0.0, 1.0));
-            sun_add += flare_col * core_tint * (core + inner_glow + mie_halo);
-
-            // Faint prismatic atmospheric corona ring around the sun.
-            vec3 corona_ring = vec3(
-                ghost_ring(d_sun, 0.118, 0.026),
-                ghost_ring(d_sun, 0.112, 0.024),
-                ghost_ring(d_sun, 0.106, 0.023)) * 0.055;
-            sun_add += flare_col * corona_ring;
-
-            // 2. Crisp 6-blade optical aperture starburst (with gentle 12-blade harmonic & radial falloff).
-            float theta = atan(d_sun.y, d_sun.x);
-            float sun_spin = 0.22 + (sun_ndc.x * 0.12 - sun_ndc.y * 0.08);
-            float blades6 = pow(abs(cos(3.0 * (theta + sun_spin))), 96.0);
-            float blades12 = pow(abs(cos(6.0 * (theta + sun_spin + 0.26))), 64.0);
-            float star_env = exp(-r * 14.5) * (1.0 - exp(-r * 45.0));
-            vec3 star_chroma = vec3(
-                0.95 + 0.15 * sin(r * 26.0),
-                1.0,
-                0.95 + 0.15 * sin(r * 26.0 + 2.1));
-            sun_add += flare_col * star_chroma * (blades6 * 0.22 + blades12 * 0.06) * star_env;
-
-            // 3. Tasteful, thin optical anamorphic horizontal streak (anchored at sun).
-            float streak_y = exp(-abs(d_sun.y) * 78.0);
-            float streak_x = exp(-abs(d_sun.x) * 3.2);
-            float streak_y2 = exp(-abs(d_sun.y) * 24.0) * exp(-abs(d_sun.x) * 6.5);
-            vec3 streak_col = mix(flare_col, flare_col * vec3(0.82, 0.94, 1.18), 0.35);
-            sun_add += streak_col * (streak_y * streak_x * 0.32 + streak_y2 * 0.09);
-
-            // 4. Multi-coated chromatic lens ghosts along the optical axis (sun -> center -> opposite).
-            // Gently attenuated when the sun is dead-center or off-frame so ghosts stay clean and never
-            // obscure the aiming reticle.
-            float sun_rad = length(sun_ndc);
-            float ghost_fade = on_screen * smoothstep(0.05, 0.30, sun_rad) * smoothstep(1.65, 0.95, sun_rad);
-            if (ghost_fade > 1.0e-4)
+            vec3 flare_col = uintBitsToFloat(uvec3(
+                LT2_SUN_FLARE_BUF[4], LT2_SUN_FLARE_BUF[5], LT2_SUN_FLARE_BUF[6]));
+            vec2 sun_ndc = uintBitsToFloat(uvec2(LT2_SUN_FLARE_BUF[8], LT2_SUN_FLARE_BUF[9]));
+            if (!any(isnan(flare_col)) && !any(isnan(sun_ndc)))
             {
-                vec3 ghosts = vec3(0.0);
+                float aspect = vp_size.x / vp_size.y;
+                vec2 ndc = uv * 2.0 - 1.0;
 
-                // Ghost 1: subtle warm-amber soft hex between sun and center (t = 0.45)
-                vec2 g1 = (ndc - sun_ndc * 0.45) * vec2(aspect, 1.0);
-                ghosts += vec3(1.10, 0.85, 0.62) * hex_disc(g1, 0.048, 0.018) * 0.030;
+                // Aspect-corrected vector from sun center (vertical height = 2.0 NDC units).
+                vec2 d_sun = (ndc - sun_ndc) * vec2(aspect, 1.0);
+                float r = length(d_sun);
+                vec3 sun_add = vec3(0.0);
 
-                // Ghost 2: crisp small teal-emerald hex near opposite side of center (t = -0.32)
-                vec2 g2 = (ndc + sun_ndc * 0.32) * vec2(aspect, 1.0);
-                ghosts += vec3(0.42, 1.05, 0.88) * hex_disc(g2, 0.034, 0.009) * 0.048;
+                // 1. Intense HDR solar core + physical Mie atmospheric aureole + subtle chromatic corona ring.
+                float core = r < 0.10 ? exp(-r * r * (1.0 / (0.017 * 0.017))) * 4.2 : 0.0;
+                float inner_glow = 1.15 / pow(1.0 + r * (1.0 / 0.028), 2.35);
+                float mie_t = 1.0 + r * (1.0 / 0.14);
+                float mie_halo = 0.28 / (mie_t * mie_t);
+                // Warm-core to slightly cool outer atmospheric scattering tint.
+                vec3 core_tint = mix(vec3(1.08, 1.02, 0.94), vec3(0.92, 0.98, 1.08), clamp(r * 2.8, 0.0, 1.0));
+                sun_add += flare_col * core_tint * (core + inner_glow + mie_halo);
 
-                // Ghost 3: multi-coated chromatic ring (t = -0.68) with subtle RGB radial dispersion
-                vec2 g3_r = (ndc + sun_ndc * 0.66) * vec2(aspect, 1.0);
-                vec2 g3_g = (ndc + sun_ndc * 0.69) * vec2(aspect, 1.0);
-                vec2 g3_b = (ndc + sun_ndc * 0.72) * vec2(aspect, 1.0);
-                ghosts += vec3(
-                    ghost_ring(g3_r, 0.092, 0.011) * 0.95,
-                    ghost_ring(g3_g, 0.088, 0.010) * 1.00,
-                    ghost_ring(g3_b, 0.084, 0.010) * 1.15) * 0.045;
-                ghosts += vec3(0.55, 0.85, 1.15) * hex_disc(g3_g, 0.084, 0.025) * 0.014;
+                // Faint prismatic atmospheric corona ring around the sun (zero beyond r >= 0.24).
+                if (r < 0.24)
+                {
+                    vec3 corona_ring = vec3(
+                        ghost_ring(d_sun, 0.118, 0.026),
+                        ghost_ring(d_sun, 0.112, 0.024),
+                        ghost_ring(d_sun, 0.106, 0.023)) * 0.055;
+                    sun_add += flare_col * corona_ring;
+                }
 
-                // Ghost 4: tiny sharp magenta-violet secondary lens bounce (t = -1.08)
-                vec2 g4 = (ndc + sun_ndc * 1.08) * vec2(aspect, 1.0);
-                ghosts += vec3(0.92, 0.58, 1.15) * hex_disc(g4, 0.024, 0.007) * 0.042;
+                // 2. Crisp 6-blade optical aperture starburst (exp(-0.65 * 14.5) < 8e-5 beyond r >= 0.65).
+                if (r < 0.65)
+                {
+                    float theta = atan(d_sun.y, d_sun.x);
+                    float sun_spin = 0.22 + (sun_ndc.x * 0.12 - sun_ndc.y * 0.08);
+                    float c3 = abs(cos(3.0 * (theta + sun_spin)));
+                    float c6 = abs(cos(6.0 * (theta + sun_spin + 0.26)));
+                    float blades6 = pow(c3, 96.0);
+                    float blades12 = pow(c6, 64.0);
+                    float star_env = exp(-r * 14.5) * (1.0 - exp(-r * 45.0));
+                    vec3 star_chroma = vec3(
+                        0.95 + 0.15 * sin(r * 26.0),
+                        1.0,
+                        0.95 + 0.15 * sin(r * 26.0 + 2.1));
+                    sun_add += flare_col * star_chroma * (blades6 * 0.22 + blades12 * 0.06) * star_env;
+                }
 
-                // Ghost 5: large faint outer chromatic halo ring (t = -1.35)
-                vec2 g5 = (ndc + sun_ndc * 1.35) * vec2(aspect, 1.0);
-                ghosts += vec3(
-                    ghost_ring(g5, 0.145, 0.016) * 1.05,
-                    ghost_ring(g5, 0.138, 0.015) * 0.88,
-                    ghost_ring(g5, 0.131, 0.015) * 0.72) * 0.032;
+                // 3. Tasteful, thin optical anamorphic horizontal streak (exp(-0.45 * 24) < 2e-5).
+                if (abs(d_sun.y) < 0.45)
+                {
+                    float streak_y = exp(-abs(d_sun.y) * 78.0);
+                    float streak_x = exp(-abs(d_sun.x) * 3.2);
+                    float streak_y2 = exp(-abs(d_sun.y) * 24.0) * exp(-abs(d_sun.x) * 6.5);
+                    vec3 streak_col = mix(flare_col, flare_col * vec3(0.82, 0.94, 1.18), 0.35);
+                    sun_add += streak_col * (streak_y * streak_x * 0.32 + streak_y2 * 0.09);
+                }
 
-                sun_add += flare_col * ghosts * ghost_fade;
+                // 4. Multi-coated chromatic lens ghosts along the optical axis (sun -> center -> opposite).
+                float sun_rad = length(sun_ndc);
+                float ghost_fade = on_screen * smoothstep(0.05, 0.30, sun_rad) * (1.0 - smoothstep(0.95, 1.65, sun_rad));
+                if (ghost_fade > 1.0e-4)
+                {
+                    vec3 ghosts = vec3(0.0);
+
+                    vec2 g1 = (ndc - sun_ndc * 0.45) * vec2(aspect, 1.0);
+                    if (dot(g1, g1) < 0.010)
+                        ghosts += vec3(1.10, 0.85, 0.62) * hex_disc(g1, 0.048, 0.018) * 0.030;
+
+                    vec2 g2 = (ndc + sun_ndc * 0.32) * vec2(aspect, 1.0);
+                    if (dot(g2, g2) < 0.004)
+                        ghosts += vec3(0.42, 1.05, 0.88) * hex_disc(g2, 0.034, 0.009) * 0.048;
+
+                    vec2 g3_g = (ndc + sun_ndc * 0.69) * vec2(aspect, 1.0);
+                    if (dot(g3_g, g3_g) < 0.035)
+                    {
+                        vec2 g3_r = (ndc + sun_ndc * 0.66) * vec2(aspect, 1.0);
+                        vec2 g3_b = (ndc + sun_ndc * 0.72) * vec2(aspect, 1.0);
+                        ghosts += vec3(
+                            ghost_ring(g3_r, 0.092, 0.011) * 0.95,
+                            ghost_ring(g3_g, 0.088, 0.010) * 1.00,
+                            ghost_ring(g3_b, 0.084, 0.010) * 1.15) * 0.045;
+                        ghosts += vec3(0.55, 0.85, 1.15) * hex_disc(g3_g, 0.084, 0.025) * 0.014;
+                    }
+
+                    vec2 g4 = (ndc + sun_ndc * 1.08) * vec2(aspect, 1.0);
+                    if (dot(g4, g4) < 0.0025)
+                        ghosts += vec3(0.92, 0.58, 1.15) * hex_disc(g4, 0.024, 0.007) * 0.042;
+
+                    vec2 g5 = (ndc + sun_ndc * 1.35) * vec2(aspect, 1.0);
+                    if (dot(g5, g5) < 0.050)
+                        ghosts += vec3(
+                            ghost_ring(g5, 0.145, 0.016) * 1.05,
+                            ghost_ring(g5, 0.138, 0.015) * 0.88,
+                            ghost_ring(g5, 0.131, 0.015) * 0.72) * 0.032;
+
+                    sun_add += flare_col * ghosts * ghost_fade;
+                }
+
+                add += sun_add * on_screen;
             }
-
-            add += sun_add * on_screen;
         }
     }
 
-    if (!any(greaterThan(add, vec3(1.0e-5))))
-        return;
+    if (!always_fetch_screen)
+    {
+        if (!any(greaterThan(add, vec3(1.0e-5))))
+            return;
+        screen = use_alt_src
+            ? texelFetch(lt2_float[LT2_IMAGE_OWN_EFFECTS + 7u], pixel, 0)
+            : texelFetch(lt2_float[LT2_SUN_FLARE_TARGET], pixel, 0);
+    }
 
-    vec4 screen = texelFetch(lt2_float[LT2_SUN_FLARE_TARGET], pixel, 0);
-    vec3 linear = pow(max(screen.rgb, vec3(0.0)), vec3(2.2)) + max(add, vec3(0.0));
-    vec3 out_rgb = pow(max(linear, vec3(0.0)), vec3(1.0 / 2.2));
+    vec3 out_rgb;
+    if (SUN_SPEC_PURE_LINEAR_SDR_NEUT)
+    {
+        vec3 linear = vec3(
+            (isnan(screen.r) || isinf(screen.r)) ? 0.0 : clamp(screen.r, 0.0, 65504.0),
+            (isnan(screen.g) || isinf(screen.g)) ? 0.0 : clamp(screen.g, 0.0, 65504.0),
+            (isnan(screen.b) || isinf(screen.b)) ? 0.0 : clamp(screen.b, 0.0, 65504.0));
+        linear += max(add, vec3(0.0));
+        float exposure = own.paper.y > 0.0 ? own.paper.y : 1.0;
+        vec3 mapped_lin = hdr_neutral(linear * exposure);
+        if (own.hdr.z > 0.0 && own.hdr.z != 1.0)
+            mapped_lin /= own.hdr.z;
+        out_rgb = min(hdr_encoded(mapped_lin), vec3(65504.0));
+    }
+    else if (pure_linear)
+    {
+        // Layer 3 Phase 1: Pure linear HDR end-to-end — zero pt_shoulder double-tonemap,
+        // zero pow(1/2.2) -> hdr_linear(2.4) round-trip. Feed sanitized linear HDR directly
+        // into the single Khronos PBR Neutral (SDR) / GT7 ICtCp (HDR) filmic tonemapper and
+        // encode once via hdr_encoded().
+        vec3 linear = vec3(
+            (isnan(screen.r) || isinf(screen.r)) ? 0.0 : clamp(screen.r, 0.0, 65504.0),
+            (isnan(screen.g) || isinf(screen.g)) ? 0.0 : clamp(screen.g, 0.0, 65504.0),
+            (isnan(screen.b) || isinf(screen.b)) ? 0.0 : clamp(screen.b, 0.0, 65504.0));
+        linear += max(add, vec3(0.0));
+        if (tone_map)
+        {
+            vec3 mapped_lin = own.hdr.x > 1.5
+                ? hdr_camera_linear(linear, own.hdr.y, own.paper.x, own.paper.y > 0.0 ? own.paper.y : 1.0)
+                : hdr_tone_map_linear(linear, own.hdr.x, own.hdr.y, own.hdr.w);
+            if (own.hdr.z > 0.0 && own.hdr.z != 1.0)
+                mapped_lin /= own.hdr.z;
+            out_rgb = min(hdr_encoded(mapped_lin), vec3(65504.0));
+        }
+        else
+        {
+            // Unfused path (e.g. HALO_RT_AUTO_EXPOSURE=1 -> lt2_exposure_meter + post_tone_map):
+            // encode once with exact sRGB transfer so hdr_linear() / linear_of() invert bit-accurately.
+            out_rgb = min(hdr_encoded(linear), vec3(65504.0));
+        }
+    }
+    else
+    {
+        vec3 linear;
+        if (linear_target)
+        {
+            linear = max(screen.rgb, vec3(0.0));
+            if (any(isnan(linear)) || any(isinf(linear)))
+                linear = vec3(0.0);
+            if (max(max(linear.r, linear.g), linear.b) > pt_knee)
+            {
+                ivec2 dst_sz = max(use_alt_src
+                    ? textureSize(lt2_float[LT2_IMAGE_OWN_EFFECTS + 7u], 0)
+                    : textureSize(lt2_float[LT2_SUN_FLARE_TARGET], 0), ivec2(1));
+                ivec2 guide_sz = textureSize(lt2_float[LT2_IMAGE_PT_RR_DIFFUSE], 0);
+                float cov = guide_sz == dst_sz
+                    ? step(0.5, texelFetch(lt2_float[LT2_IMAGE_PT_RR_DIFFUSE], pixel, 0).a)
+                    : clamp(textureLod(sampler2D(lt2_float[LT2_IMAGE_PT_RR_DIFFUSE], lt2_linear),
+                        (vec2(pixel) + 0.5) / vec2(dst_sz), 0.0).a * (1.0 / 0.74), 0.0, 1.0);
+                if (cov > 0.0)
+                    linear = mix(linear, pt_shoulder(linear, false), cov);
+            }
+            linear += max(add, vec3(0.0));
+        }
+        else
+            linear = pow(max(screen.rgb, vec3(0.0)), vec3(2.2)) + max(add, vec3(0.0));
+        out_rgb = min(pow(max(linear, vec3(0.0)), vec3(1.0 / 2.2)), vec3(65504.0));
+        if (tone_map)
+        {
+            uvec3 bits = floatBitsToUint(out_rgb);
+            bvec3 special = equal(bits & uvec3(0x7f800000u), uvec3(0x7f800000u));
+            bvec3 not_number = notEqual(bits & uvec3(0x007fffffu), uvec3(0u));
+            bvec3 negative = notEqual(bits & uvec3(0x80000000u), uvec3(0u));
+            vec3 frame_val = mix(out_rgb, mix(mix(vec3(65504.0), vec3(-65504.0), negative), vec3(0.0), not_number), special);
+            vec3 mapped = own.hdr.x > 1.5
+                ? hdr_camera(frame_val, own.hdr.y, own.paper.x, own.paper.y > 0.0 ? own.paper.y : 1.0)
+                : hdr_tone_map(frame_val, own.hdr.x, own.hdr.y, own.hdr.w);
+            if (own.hdr.z > 0.0 && own.hdr.z != 1.0)
+                mapped = hdr_encoded(hdr_linear(mapped) / own.hdr.z);
+            out_rgb = min(mapped, vec3(65504.0));
+        }
+        else if (!linear_target)
+        {
+            out_rgb = sun_flare_dither_sdr(out_rgb, vec2(pixel));
+        }
+    }
     imageStore(lt2_float_out[LT2_SUN_FLARE_TARGET], pixel, vec4(out_rgb, screen.a));
 }

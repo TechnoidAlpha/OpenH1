@@ -612,7 +612,7 @@ struct xgpu_stream_capabilities
 	(the pixel key's vr_effect: xgpu_backend_capabilities' soft_effects) */
 	uint8_t soft_effects;
 	/* display.temporal_aa "fsr": the backend upscales a window's view with
-	AMD FSR (MOTION's _UPSCALE: xgpu_backend_capabilities' temporal_upscale) */
+	AMD FSR 4 (MOTION's _UPSCALE: xgpu_backend_capabilities' temporal_upscale) */
 	uint8_t temporal_upscale;
 	/* display.temporal_aa "dlss": the backend upscales a window's view with
 	NVIDIA DLSS (MOTION's _UPSCALE, technique 2: xgpu_backend_capabilities'
@@ -1717,6 +1717,9 @@ struct xgpu_stream_lt_effects
 };
 /* (the guest's: xgpu_stream_encode.c) one LT_EFFECTS record */
 void xgpu_backend_lt_effects(const struct xgpu_lt_effect *effects, unsigned long count, const float eye[3]);
+/* self-contained current-frame pre-pass LT_EFFECTS record with its Xbox texture header pointer in pad */
+void xgpu_backend_lt_effects_textured(const struct xgpu_lt_effect *effects, unsigned long count,
+	const float eye[3], uint32_t texture_header);
 
 /* LT_MATERIAL_NAMES: the ray-traced lighting's materials named (lt2's
 material table, port/assets/rt/materials.toml, is keyed by them, and the
@@ -1909,6 +1912,21 @@ enum
 	plays as it did); a host before it, which only an older replay of a
 	newer recording would be, keeps these records in the list as lights */
 	XGPU_LT_LIGHT_STILL_SET,
+	/* Finite-area dynamic emitters (docs/asset-handoff-spec.md §5):
+	- XGPU_LT_LIGHT_RECTANGLE: rectangular emitter of full size (2*half_len x 2*half_width):
+	  forward = unit emission normal, left = unit long axis, up = unit short axis (left x forward),
+	  emitter_radius = half_width, gel_width (when gel_slot < 0) = strip_half_len (0.5 * full_length),
+	  cone_inner / cone_outer = optional directional beam cosines (-1 none),
+	  power = total linear RGB flux (flux-normalized across emitter area).
+	- XGPU_LT_LIGHT_CAPSULE: cylindrical/capsule emitter of length 2*half_len and tube radius:
+	  left = unit long axis, forward = optional unit emission normal (zero for omnidirectional),
+	  up = unit short axis, emitter_radius = tube radius,
+	  gel_width (when gel_slot < 0) = strip_half_len (0.5 * full_length),
+	  cone_inner / cone_outer = optional directional beam cosines (-1 none),
+	  power = total linear RGB flux (flux-normalized across emitter area).
+	Added without raising XGPU_STREAM_VERSION or changing sizeof(struct xgpu_stream_lt_light) (148 bytes). */
+	XGPU_LT_LIGHT_RECTANGLE,
+	XGPU_LT_LIGHT_CAPSULE,
 };
 /* a still set's size past which a share's head is not believed (a
 sanity bound on a damaged stream, not a cap: the set is every still light
@@ -1972,6 +1990,10 @@ enum
 	/* A sky directional light whose .sky tag carries a lens_flare reference (used to
 	gate procedural sun corona/starburst so flareless night moons do not trigger it). */
 	XGPU_LT_LIGHT_SUN_FLARE = 1 << 23,
+	/* Surface-only micro-emitter (e.g. Jackal wrist shield projector orb, Pelican
+	interior cabin/cockpit lights): shades surfaces in direct/GI lighting, but is
+	excluded from the 3D volumetric air grid and volumetric beam list. */
+	XGPU_LT_LIGHT_NO_VOLUME = 1 << 24,
 };
 enum
 {
@@ -2359,6 +2381,8 @@ wind velocity, flake size, linear tint, ripple rate, and visor gate flags */
 #define XGPU_WORLD_RT_WEATHER_RAIN 1u
 #define XGPU_WORLD_RT_WEATHER_SNOW 2u
 #define XGPU_WORLD_RT_WEATHER_FLAG_VISOR 1u
+#define XGPU_WORLD_RT_WEATHER_FLAG_SKY_VALID 2u
+#define XGPU_WORLD_RT_WEATHER_FLAG_SKY_VISIBLE 4u
 struct xgpu_world_rt_weather
 {
 	uint32_t kind;
@@ -2385,6 +2409,7 @@ enum
 	XGPU_WORLD_RT_BLAST_WRAITH = 3u,
 	XGPU_WORLD_RT_BLAST_NEEDLER = 4u,
 	XGPU_WORLD_RT_BLAST_VEHICLE = 5u,
+	XGPU_WORLD_RT_BLAST_FRAG = 6u,
 };
 struct xgpu_world_rt_blast
 {
@@ -2394,6 +2419,146 @@ struct xgpu_world_rt_blast
 	float duration;
 	uint32_t kind;
 	uint32_t seed;
+};
+/* (_CLUSTER_PVS, id 0): active structure BSP's cluster-to-cluster PVS bitset.
+Payload layout (uint32_t words; count = word count, size = count * 4, 0 resets):
+  uint32_t header[4] = { bsp_id, cluster_count, row_words, flags };
+  uint32_t pvs[cluster_count * row_words];
+where cluster_count <= XGPU_WORLD_RT_CLUSTER_PVS_MAX_CLUSTERS (512),
+row_words = (cluster_count + 31) / 32, and row c has bit j set
+(pvs[c * row_words + (j >> 5)] & (1u << (j & 31u))) if cluster j is
+potentially visible from cluster c (self-bit c is always set). */
+#define XGPU_WORLD_AO_MESH_CLUSTER_PVS 16u
+#define XGPU_WORLD_RT_CLUSTER_PVS_MAX_CLUSTERS 512u
+#define XGPU_WORLD_RT_CLUSTER_PVS_MAX_ROW_WORDS 16u
+#define XGPU_WORLD_RT_CLUSTER_PVS_HEADER_WORDS 4u
+#define XGPU_WORLD_RT_CLUSTER_PVS_MAX_WORDS \
+	(XGPU_WORLD_RT_CLUSTER_PVS_HEADER_WORDS + \
+	 XGPU_WORLD_RT_CLUSTER_PVS_MAX_CLUSTERS * XGPU_WORLD_RT_CLUSTER_PVS_MAX_ROW_WORDS)
+/* (_SKINNED_PARTS, id = skinned mesh id): part table mapping each D3D8 vertex
+buffer mirror ID (vb_id) to its concatenated vertex slice in the skinned mesh's
+output buffer (hit_skinned / hit_skinned_prev) for Mode 0 hardware raster
+single-skinning (struct xgpu_world_rt_skinned_part, count of them). */
+#define XGPU_WORLD_AO_MESH_SKINNED_PARTS 17u
+#define XGPU_WORLD_RT_SKINNED_PARTS_MAX 256u
+struct xgpu_world_rt_skinned_part
+{
+	uint32_t vb_id;
+	uint32_t first_vertex;
+	uint32_t vertex_count;
+};
+/* (_VOL_EFFECTS, id 0): unified 3D emissive & volumetric effect primitives
+(plasma orbs/bolts from light volumes, emissive beam/tracer contrails,
+volumetric smoke contrail tubes, and procedural 3D electric lightning arcs:
+struct xgpu_world_rt_vol_effect, count of them, at most
+XGPU_WORLD_RT_VOL_EFFECTS) */
+#define XGPU_WORLD_AO_MESH_VOL_EFFECTS 18u
+#define XGPU_WORLD_RT_VOL_EFFECTS 512u
+enum
+{
+	XGPU_WORLD_RT_VOL_EFFECT_CAPSULE = 0u,
+	XGPU_WORLD_RT_VOL_EFFECT_BEAM = 1u,
+	XGPU_WORLD_RT_VOL_EFFECT_SMOKE_TUBE = 2u,
+	XGPU_WORLD_RT_VOL_EFFECT_ARC = 3u,
+};
+#define XGPU_WORLD_RT_VOL_EFFECT_FLAG_FIRST_PERSON (1u << 8)
+#define XGPU_WORLD_RT_VOL_EFFECT_FLAG_TURBULENT    (1u << 9)
+#define XGPU_WORLD_RT_VOL_EFFECT_FLAG_ADDITIVE     (1u << 10)
+struct xgpu_world_rt_vol_effect
+{
+	float p0[3];
+	float r0;
+	float p1[3];
+	float r1;
+	float color0[3];
+	float alpha0;
+	float color1[3];
+	float alpha1;
+	uint32_t kind_flags;
+	uint32_t seed;
+	float phase;
+	float param;
+};
+/* (_SKY_ATMO, id 0): Hillaire (EGSR 2020) physical atmosphere & volumetric cloud
+parameters extracted from Halo's active 'sky ' tag (struct xgpu_world_rt_sky_atmo,
+128 bytes = 8 * vec4, std430; count 0 or 1) */
+#define XGPU_WORLD_AO_MESH_SKY_ATMO 19u
+#define XGPU_WORLD_RT_SKY_ATMO_FLAG_ON 1u
+#define XGPU_WORLD_RT_SKY_ATMO_FLAG_CLOUDS 2u
+#define XGPU_WORLD_RT_SKY_ATMO_FLAG_NIGHT 4u
+#define XGPU_WORLD_RT_SKY_ATMO_FLAG_OVERCAST 8u
+#define XGPU_WORLD_RT_SKY_ATMO_FLAG_HAS_SUN 16u
+struct xgpu_world_rt_sky_atmo
+{
+	uint32_t enabled_flags;
+	uint32_t sky_gen;
+	float time_sec;
+	float night_factor;
+	float sun_dir[3];
+	float sun_angular_radius;
+	float sun_color[3];
+	float sun_power;
+	float ambient_tint[3];
+	float ambient_power;
+	float horizon_fog_color[3];
+	float fog_density;
+	float rayleigh_scale;
+	float mie_scale;
+	float ozone_scale;
+	float mie_g;
+	float cloud_coverage;
+	float cloud_density;
+	float cloud_altitude;
+	float cloud_thickness;
+	float cloud_tint[3];
+	float wind_speed;
+};
+/* (_BLOOD_DECALS, id 0): world-space path-traced PBR fluid blood decals
+(struct xgpu_world_rt_blood_decal, 64 bytes = 4 * vec4, std430; up to
+XGPU_WORLD_RT_BLOOD_DECALS active splatters/smears/bootprints/tire tracks per frame) */
+#define XGPU_WORLD_AO_MESH_BLOOD_DECALS 20u
+#define XGPU_WORLD_RT_BLOOD_DECALS 512u
+struct xgpu_world_rt_blood_decal
+{
+	float pos[3];
+	float radius;
+	float normal[3];
+	float age_sec;
+	float tangent[3];
+	float aspect;
+	uint32_t species_flags;
+	uint32_t seed;
+	float intensity;
+	float slab_depth;
+};
+/* (_SIM_AGENTS, id 0): ground-truth per-frame physics feed from Halo's live
+object table (biped feet, vehicle wheels/treads, hover thrusters, vehicle
+chassis, blasts, live projectiles: struct xgpu_world_rt_sim_agent, 48 bytes =
+3 * vec4, std430; up to XGPU_WORLD_RT_SIM_AGENTS per frame) */
+#define XGPU_WORLD_AO_MESH_SIM_AGENTS 21u
+#define XGPU_WORLD_RT_SIM_AGENTS 64u
+enum
+{
+	XGPU_WORLD_RT_SIM_AGENT_FOOT = 0u,        /* Biped feet/body contact */
+	XGPU_WORLD_RT_SIM_AGENT_WHEEL = 1u,       /* Vehicle tire / Scorpion tread ground contact */
+	XGPU_WORLD_RT_SIM_AGENT_HOVER_JET = 2u,   /* Ghost / Wraith / Banshee hover thrust cone */
+	XGPU_WORLD_RT_SIM_AGENT_CHASSIS = 3u,     /* Vehicle body displacement sphere */
+	XGPU_WORLD_RT_SIM_AGENT_BLAST = 4u,       /* Explosion shockwave / crater impulse */
+	XGPU_WORLD_RT_SIM_AGENT_PROJECTILE = 5u,  /* Live plasma bolt / rocket / fuel rod streak */
+};
+#define XGPU_WORLD_RT_SIM_AGENT_FLAG_GROUNDED     (1u << 0)
+#define XGPU_WORLD_RT_SIM_AGENT_FLAG_LOCAL_PLAYER (1u << 1)
+#define XGPU_WORLD_RT_SIM_AGENT_FLAG_IN_WATER     (1u << 2)
+struct xgpu_world_rt_sim_agent
+{
+	float pos[3];        /* world position (wu) */
+	float radius;        /* contact / influence radius (wu) */
+	float vel[3];        /* exact world velocity (wu/s) */
+	float strength;      /* physical weight / impulse (0..4) */
+	uint32_t kind;       /* XGPU_WORLD_RT_SIM_AGENT_* */
+	uint32_t flags;      /* XGPU_WORLD_RT_SIM_AGENT_FLAG_* */
+	float height;        /* height above ground or hover-jet cone reach (wu) */
+	float param;         /* extra param: blast norm_age [0..1] or hover downforce */
 };
 /* (an instance's: its nodes can never move, from its tags: the structure,
 or scenery, sound scenery or a light fixture attached to nothing, with no
@@ -2427,11 +2592,32 @@ geometry 1: XGPU_WORLD_RT_MATERIAL_TRANSPARENT, never taken, the light
 through it tinted by its transmission) */
 #define XGPU_WORLD_RT_VERTICES (1u << 20)
 #define XGPU_WORLD_RT_MATERIALS 4096u
-#define XGPU_WORLD_RT_TEXTURES 512u
+#define XGPU_WORLD_RT_TEXTURES 1024u
+#define XGPU_WORLD_RT_MESH_META_MAGIC              0x5732u
+#define XGPU_WORLD_RT_MESH_META_FLAG_FP            (1u << 16)
+#define XGPU_WORLD_RT_MESH_META_FLAG_RIGID_EXT     (1u << 17)
+#define XGPU_WORLD_RT_RIGID_EXT_MAGIC              0x52544E31u /* "RTN1" */
+#define XGPU_WORLD_RT_RIGID_EXT_VERSION            1u
+#define XGPU_WORLD_RT_RIGID_EXT_HAS_NODE_FROM_BIND (1u << 0)
 struct xgpu_world_rt_mesh
 {
 	uint32_t vertex_count, triangle_count, opaque_count, material_count;
 	uint32_t pad[4];
+};
+/* Optional versioned trailing extension appended after the materials of a
+non-skinned XGPU_WORLD_AO_MESH_INDEXED blob when header->pad[0] carries
+XGPU_WORLD_RT_MESH_META_MAGIC and header->pad[3] sets
+XGPU_WORLD_RT_MESH_META_FLAG_RIGID_EXT. Gated by both presence bit and
+exact byte_length so legacy recordings stay readable and missing data is
+strictly distinct from identity. node_from_bind is row-major FP32 3x4
+(translation in indices 3, 7, 11) in map world units. */
+struct xgpu_world_rt_rigid_ext
+{
+	uint32_t magic;
+	uint32_t version;
+	uint32_t byte_length;
+	uint32_t flags;
+	float node_from_bind[12];
 };
 /* a vertex's attributes (24 bytes): its texture coordinates (the base
 map's, unscaled), its normal and tangent (octahedral, two snorm16: x low),
@@ -2582,6 +2768,10 @@ the ray-traced lighting a perfect specular surface whose reflection is the
 traced one, in the place of the mirror's second view, which the game then
 does not draw (render.c); its strength the reflection pass's constants) */
 #define XGPU_WORLD_RT_EVAL_BIT_DYNAMIC_MIRROR (1u << 21)
+/* (environment: self-illumination genuinely varies over time — pulsing/blinking
+primary/secondary, sweeping/flickering plasma band, or UV texture scroll — so
+DI area lamps evaluate L_e(u, v, t) live per sample) */
+#define XGPU_WORLD_RT_EVAL_BIT_SELF_ILLUMINATION_ANIMATED (1u << 22)
 #define XGPU_WORLD_RT_EVAL_MAP_BASE 0u
 #define XGPU_WORLD_RT_EVAL_MAP_PRIMARY_DETAIL 1u
 #define XGPU_WORLD_RT_EVAL_MAP_SECONDARY_DETAIL 2u
@@ -2763,6 +2953,7 @@ every triangle of its mesh the light tree's, lit by its glow (WORLD_AO_MESH
 _GLOWS); its own mask, which no ray takes (each ray's mask is 0x1F or
 less), so nothing meets it: not the eye, nor a shadow, nor a bounce */
 #define XGPU_WORLD_AO_INSTANCE_GLOW 32u
+#define XGPU_WORLD_AO_INSTANCE_CAMO 64u
 #define XGPU_WORLD_AO_INSTANCE_OWNERS (1u << 24)
 /* (pad, a rigid object's instance: a skinned one's pad is its pose's
 key) an object whose glow's light is a light of its own, a light
@@ -2828,6 +3019,7 @@ XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_motion, 16 + 16 + 64 + 16 + 16);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_temporal_pass, sizeof(struct xgpu_motion_pass));
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_world_ao_mesh, 32);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_rt_mesh, 32);
+XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_rt_rigid_ext, 64);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_rt_vertex, 24);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_rt_material, 64);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_rt_texture, 80);
@@ -2836,10 +3028,14 @@ XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_rt_material_frame, 32);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_rt_pose, 16 + 64 * 48);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_rt_trs, 32);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_rt_keyframe_header, 40);
+XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_rt_skinned_part, 12);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_world_rt_keyframes, 24);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_photo_mode, 24);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_rt_glow, XGPU_WORLD_RT_GLOW_WORDS * 4u);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_rt_blast, 32);
+XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_rt_vol_effect, 80);
+XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_rt_sky_atmo, 128);
+XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_rt_sim_agent, 48);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_ao_instance, 64);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_ao_instance_move, 64);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_world_ao_instances, 16);

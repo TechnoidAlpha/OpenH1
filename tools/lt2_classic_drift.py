@@ -123,7 +123,10 @@ SWITCH_EVERY = CYCLE
 # the sources whose change can change a bake without changing its key (lt2_bake_key hashes the bake's version, its
 # kernels' SPIR-V, the structure and its lights, but not the C that drives it): the replay's bake cache is a folder
 # per hash of these files' git objects in the build, so a build that changes them bakes again
-BAKE_SOURCES = ("port/linux/vulkan/xgpu_vulkan_lt2_bake.c", "port/linux/vulkan/xgpu_vulkan_lt2.h",
+BAKE_SOURCES = ("port/linux/vulkan/xgpu_vulkan_lt2_bake.c",
+                "port/linux/vulkan/xgpu_vulkan_lt2_emitters.inc",
+                "port/linux/vulkan/xgpu_vulkan_lt2_hybrid_legacy.inc",
+                "port/linux/vulkan/xgpu_vulkan_lt2.h",
                 "port/linux/vulkan/xgpu_vulkan_lt_lights.c", "port/linux/vulkan/xgpu_vulkan_lt_lights.h",
                 "port/linux/vulkan/xgpu_vulkan_lt_sky.c", "port/linux/vulkan/xgpu_vulkan_rt.c")
 

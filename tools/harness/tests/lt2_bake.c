@@ -13,13 +13,25 @@ on the GPU, lt/lt2_bake_unpack.comp, in the order lt/lt2_bake_pack.comp packs it
 static struct
 {
 	uint32_t lamp_count, samples;
+	uint32_t *lamp_bvh_words;
+	uint32_t lamp_bvh_pvs_gen;
+	uint64_t grid_generation, grid_key[2];
 } bake;
 static uint32_t lamp_words[LAMP_WORDS];
+static uint32_t dummy_lamp_bvh_words[1];
+static uint32_t cluster_pvs_gen;
 static struct
 {
 	struct xgpu_vulkan_lt2_light *still;
 	int still_count;
 } lt2d;
+
+static uint32_t pt_cluster_pvs_generation(void) { return cluster_pvs_gen; }
+static void lt2_bake_lamp_bvh_build(void)
+{
+	bake.lamp_bvh_words = dummy_lamp_bvh_words;
+	bake.lamp_bvh_pvs_gen = pt_cluster_pvs_generation();
+}
 
 #include "under_test.inc"
 
@@ -131,6 +143,39 @@ static void case_hash(void)
 	CHECK(again[0] != hash[0] && again[1] != hash[1], "a and b alike");
 }
 
+static void case_grid(void)
+{
+	struct xgpu_vulkan_lt2_light lights[2];
+
+	memset(lights, 0, sizeof(lights));
+	lights[0].axis[3] = LT2_LIGHT_SUN;
+	lights[1].colour[0] = 1.0f;
+	lt2d.still = lights;
+	lt2d.still_count = 2;
+	lt2_bake_still_lights();
+	lt2_bake_grid_update();
+	CHECK(bake.grid_generation == 1, "no initial grid");
+	lamp_words[3] = 1;
+	lamp_words[LT2_BAKE_SKY_AT] = 23;
+	lights[0].colour[0] = 1.0f;
+	lt2_bake_grid_update();
+	CHECK(bake.grid_generation == 1, "sky change invalidated local lamp grid");
+	lt2d.still++;
+	lt2d.still_count--;
+	lt2_bake_grid_update();
+	CHECK(bake.grid_generation == 1, "sun removal shifted fixture indices");
+	lights[1].position[0] = 3.0f;
+	lt2_bake_grid_update();
+	CHECK(bake.grid_generation == 2, "moving a fixture at constant power left a stale grid");
+	lamp_words[LT2_BAKE_LAMPS_AT + 15]++;
+	lt2_bake_grid_update();
+	CHECK(bake.grid_generation == 3, "lamp power change ignored");
+	bake.lamp_count = 0;
+	lt2d.still_count = 0;
+	lt2_bake_grid_update();
+	CHECK(bake.grid_generation == 4, "last lamp removed without clearing grid");
+}
+
 int main(int argc, char **argv)
 {
 	if (argc < 2)
@@ -139,6 +184,8 @@ int main(int argc, char **argv)
 		case_alias();
 	else if (!strcmp(argv[1], "fixtures"))
 		case_fixtures();
+	else if (!strcmp(argv[1], "grid"))
+		case_grid();
 	else if (!strcmp(argv[1], "half"))
 		case_half();
 	else if (!strcmp(argv[1], "rounds"))

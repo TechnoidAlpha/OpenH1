@@ -12,13 +12,18 @@ as its rows, about the middle of the Xbox's. -->
 <screen name="pause" back="close all">
 	<box x="206" y="243" width="226" align="middle">
 		<list focus="resume">
-			<item id="resume" label="RESUME GAME" do="close"/>
+			<item id="resume" label="RESUME GAME" if="theater.inactive" do="close"/>
+			<item id="theater_resume" label="RESUME FILM" if="theater.active" do="close"/>
+			<item id="theater_restart" label="RESTART FILM" if="theater.active" do="theater restart"/>
 			<item id="photo_mode" label="PHOTO MODE" if="photo.available" do="pause photo mode"/>
+			<item id="theater_hud" label="{theater.hud_label}" if="theater.active" do="theater hud"/>
 			<item id="settings" label="SETTINGS" do="open settings"/>
 			<item id="chapters" label="CHAPTERS" if="pause.chapters" do="pause chapters"/>
 			<item id="host" label="HOST CONTROLS" if="pause.host_controls" do="open host controls"/>
 			<item id="end" label="END GAME" if="pause.end_game" do="pause end game"/>
-			<item id="leave" label="LEAVE GAME" do="pause leave"/>
+			<item id="leave" label="LEAVE GAME" if="theater.inactive" do="pause leave"/>
+			<item id="theater_exit" label="RETURN TO THEATER" if="theater.active" do="theater exit"/>
+			<item id="theater_main" label="MAIN MENU" if="theater.active" do="theater main menu"/>
 		</list>
 		<legend x="29"/>
 	</box>

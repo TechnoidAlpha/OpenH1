@@ -556,7 +556,16 @@ void player_control_get_unit_camera_info(
 
 	if (camera_info->unit_index != NONE)
 	{
-		unit = unit_get(camera_info->unit_index);
+		/* port: guard against stale/deleted unit handles during demo/Theater playback
+		 * before player_control refreshes. */
+		unit = (struct unit_datum *)object_try_and_get_and_verify_type(
+			camera_info->unit_index,
+			_object_mask_unit);
+		if (unit == NULL)
+		{
+			camera_info->unit_index = NONE;
+			return;
+		}
 		unit_get_camera_position(camera_info->unit_index, &camera_info->position);
 
 		if (unit->object.parent_object_index != NONE)

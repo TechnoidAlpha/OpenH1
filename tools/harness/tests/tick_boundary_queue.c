@@ -68,6 +68,8 @@ static void network_game_server_update_ticks(void *server, short ticks)
 { (void)server; CHECK(connection == _game_connection_network_server, "host"); build(ticks); }
 /* (the updates' numbers are the ticks': the next to take is the next tick's) */
 static long update_client_get_maximum_possible_server_time(void) { return built; }
+static boolean demo_playback_seeking(void) { return FALSE; }
+static boolean demo_playback_stepping(void) { return FALSE; }
 
 static boolean game_time_run_substep(void)
 {

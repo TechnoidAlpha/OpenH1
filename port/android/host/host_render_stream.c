@@ -1245,7 +1245,10 @@ static int decode_record(struct host_render_decoder *decoder, const unsigned cha
 			mesh->kind == XGPU_WORLD_AO_MESH_INSTANCE_COLOURS || mesh->kind == XGPU_WORLD_AO_MESH_INSTANCE_MOVES ||
 			mesh->kind == XGPU_WORLD_AO_MESH_GLOWS || mesh->kind == XGPU_WORLD_AO_MESH_INSTANCE_FACTS ||
 			mesh->kind == XGPU_WORLD_AO_MESH_TEXTURE_FACTS || mesh->kind == XGPU_WORLD_AO_MESH_WATER_WAKES ||
-			mesh->kind == XGPU_WORLD_AO_MESH_WEATHER || mesh->kind == XGPU_WORLD_AO_MESH_BLASTS;
+			mesh->kind == XGPU_WORLD_AO_MESH_WEATHER || mesh->kind == XGPU_WORLD_AO_MESH_BLASTS ||
+			mesh->kind == XGPU_WORLD_AO_MESH_CLUSTER_PVS || mesh->kind == XGPU_WORLD_AO_MESH_VOL_EFFECTS ||
+			mesh->kind == XGPU_WORLD_AO_MESH_SKY_ATMO || mesh->kind == XGPU_WORLD_AO_MESH_BLOOD_DECALS ||
+			mesh->kind == XGPU_WORLD_AO_MESH_SIM_AGENTS;
 
 		if (mesh->id >= XGPU_STREAM_WORLD_AO_MESHES || mesh->count > XGPU_STREAM_WORLD_AO_MESH_TRIANGLES ||
 			(!mesh->id && !whole_map && (mesh->count || mesh->kind != XGPU_WORLD_AO_MESH_TRIANGLES)) ||
@@ -1279,7 +1282,19 @@ static int decode_record(struct host_render_decoder *decoder, const unsigned cha
 				(uint64_t)mesh->count * sizeof(struct xgpu_world_rt_weather) != mesh->size)) ||
 			(mesh->kind == XGPU_WORLD_AO_MESH_BLASTS && (mesh->count > XGPU_WORLD_RT_BLASTS ||
 				(uint64_t)mesh->count * sizeof(struct xgpu_world_rt_blast) != mesh->size)) ||
-			mesh->kind > XGPU_WORLD_AO_MESH_BLASTS ||
+			(mesh->kind == XGPU_WORLD_AO_MESH_CLUSTER_PVS && (mesh->count > XGPU_WORLD_RT_CLUSTER_PVS_MAX_WORDS ||
+				(uint64_t)mesh->count * 4u != mesh->size)) ||
+			(mesh->kind == XGPU_WORLD_AO_MESH_SKINNED_PARTS && (mesh->count > XGPU_WORLD_RT_SKINNED_PARTS_MAX ||
+				(uint64_t)mesh->count * sizeof(struct xgpu_world_rt_skinned_part) != mesh->size)) ||
+			(mesh->kind == XGPU_WORLD_AO_MESH_VOL_EFFECTS && (mesh->count > XGPU_WORLD_RT_VOL_EFFECTS ||
+				(uint64_t)mesh->count * sizeof(struct xgpu_world_rt_vol_effect) != mesh->size)) ||
+			(mesh->kind == XGPU_WORLD_AO_MESH_SKY_ATMO && (mesh->count > 1u ||
+				(uint64_t)mesh->count * sizeof(struct xgpu_world_rt_sky_atmo) != mesh->size)) ||
+			(mesh->kind == XGPU_WORLD_AO_MESH_BLOOD_DECALS && (mesh->count > XGPU_WORLD_RT_BLOOD_DECALS ||
+				(uint64_t)mesh->count * sizeof(struct xgpu_world_rt_blood_decal) != mesh->size)) ||
+			(mesh->kind == XGPU_WORLD_AO_MESH_SIM_AGENTS && (mesh->count > XGPU_WORLD_RT_SIM_AGENTS ||
+				(uint64_t)mesh->count * sizeof(struct xgpu_world_rt_sim_agent) != mesh->size)) ||
+			mesh->kind > XGPU_WORLD_AO_MESH_SIM_AGENTS ||
 			(mesh->size && !data_inside(decoder, start, size, mesh->data, mesh->size)))
 			return XGPU_STREAM_ERROR_BOUNDS;
 		CALL(world_ao_mesh, mesh);
@@ -2014,6 +2029,7 @@ static struct
 	/* optional low-latency hooks (VK_NV_low_latency2 / Reflex; atomic reads on guest thread) */
 	host_render_stream_latency_sleep_fn latency_sleep;
 	host_render_stream_latency_end_fn latency_sim_end;
+	host_render_stream_gpu_frame_fn gpu_frame_listener;
 } render =
 {
 	.variable_last = 1,
@@ -3287,11 +3303,19 @@ void host_render_stream_latency_hooks(host_render_stream_latency_sleep_fn sleep_
 	__atomic_store_n(&render.latency_sim_end, sim_end_fn, __ATOMIC_RELEASE);
 }
 
+void host_render_stream_set_gpu_frame_listener(host_render_stream_gpu_frame_fn listener)
+{
+	__atomic_store_n(&render.gpu_frame_listener, listener, __ATOMIC_RELEASE);
+}
+
 void host_render_stream_gpu_frame(uint32_t frame, uint64_t nanoseconds)
 {
 	struct xgpu_stream_ring *ring = render.ring;
+	host_render_stream_gpu_frame_fn listener = __atomic_load_n(&render.gpu_frame_listener, __ATOMIC_ACQUIRE);
 	uint64_t microseconds = nanoseconds / 1000u;
 
+	if (listener)
+		listener(frame, nanoseconds);
 	if (!ring || !ring->pipelines || render.gpu_frames_off)
 		return;
 	frame_gpu_publish((struct xgpu_stream_gpu_frames *)((uint8_t *)host_pointer(ring->pipelines) +

@@ -74,6 +74,11 @@ against the truth export's lights.json at the same tick.
 #include "scenario/scenario_definitions.h"
 #include "structures/structures.h"
 #include "structures/structure_bsp_definitions.h"
+#include "models/model_definitions.h"
+#include "rasterizer/rasterizer_geometry.h"
+#include "rasterizer/rasterizer_model_types.h"
+#include "shaders/shaders.h"
+#include "shaders/shader_definitions.h"
 #include "tag_files/tag_groups.h"
 #include "tag_files/tag_files.h"
 
@@ -94,13 +99,18 @@ against the truth export's lights.json at the same tick.
 #include "world_rt.h"
 #include "world_proxies.h"
 #include "lt_light_colour.h"
+#include "network_time_of_day.h"
 
 #include <math.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <xtl.h>
 #include "profile_sections.h"
+
+/* (cache_files.c) */
+boolean tag_index_is_group(long tag_index, long group_tag);
 
 /* (the C library's own fopen: the dump's folder is a whole host path, not
 an Xbox path for port/linux/include/stdio.h to translate) */
@@ -208,6 +218,7 @@ static struct
 	/* whether that BSP is lit live (lt_lights_real_sky): -1 not known */
 	void const *real_bsp;
 	int live;
+	struct lt_falloff_cache falloff_cache;
 } lt = { -1 };
 
 /* room for count records in the frame's list (lt.lights: it doubles, its
@@ -464,7 +475,8 @@ static void lt_gather_visible(struct lt_input_light *lights, long count)
 	}
 	if (!any)
 		return;
-	for (handle = particle_data ? data_next_index(particle_data, NONE) : NONE; handle != NONE;
+	if (particle_data && particle_data->valid && particle_data->actual_count > 0)
+	for (handle = data_next_index(particle_data, NONE); handle != NONE;
 		handle = data_next_index(particle_data, handle))
 	{
 		long effect = lt_particle_effect(handle);
@@ -478,25 +490,28 @@ static void lt_gather_visible(struct lt_input_light *lights, long count)
 			;
 		if (index == count || !lt_particle_light(handle, &position, &radius, radiance))
 			continue;
-		for (index = 0; index < count; index++)
+		for (; index < count; index++)
 		{
 			if (effects[index] == effect)
 				lt_visible_add(sums[index], lights[index].position, &position, radius, radiance);
 		}
 	}
-	for (handle = particle_systems && system_particles ? data_next_index(particle_systems, NONE) : NONE; handle != NONE;
+	if (particle_systems && particle_systems->valid && particle_systems->actual_count > 0 &&
+		system_particles && system_particles->valid && system_particles->actual_count > 0)
+	for (handle = data_next_index(particle_systems, NONE); handle != NONE;
 		handle = data_next_index(particle_systems, handle))
 	{
 		long effect = lt_system_effect(handle);
 		struct particle_system_datum *system;
 		struct particle_system_definition *definition;
 		short type_index;
+		long first_match;
 
 		if (effect == NONE)
 			continue;
-		for (index = 0; index < count && effects[index] != effect; index++)
+		for (first_match = 0; first_match < count && effects[first_match] != effect; first_match++)
 			;
-		if (index == count)
+		if (first_match == count)
 			continue;
 		system = particle_system_get(handle);
 		definition = particle_system_definition_get(system->definition_index);
@@ -523,7 +538,7 @@ static void lt_gather_visible(struct lt_input_light *lights, long count)
 
 					if (!lt_system_glow(&draws[draw], radiance, &half_width, &half_height))
 						continue;
-					for (index = 0; index < count; index++)
+					for (index = first_match; index < count; index++)
 					{
 						if (effects[index] == effect)
 							lt_visible_add(sums[index], lights[index].position, &particle->position,
@@ -707,13 +722,21 @@ HALO_LT_REAL_SKY=0 or 1 overrides it (checking: 0 the lightmap kept, the
 pass the dynamic lights' alone) */
 int lt_lights_real_sky(void)
 {
-	struct structure_bsp *bsp = global_structure_bsp_get();
-	struct scenario *scenario = global_scenario_get();
-	char const *given = getenv("HALO_LT_REAL_SKY");
+	static int env_real_sky = -2;
+	struct structure_bsp *bsp;
+	struct scenario *scenario;
 	long index, exterior = 0, total = 0;
 
-	if (given && *given)
-		return atoi(given) != 0;
+	if (env_real_sky < -1)
+	{
+		char const *given = getenv("HALO_LT_REAL_SKY");
+
+		env_real_sky = (given && *given) ? (atoi(given) != 0) : -1;
+	}
+	if (env_real_sky >= 0)
+		return env_real_sky;
+	bsp = global_structure_bsp_get();
+	scenario = global_scenario_get();
 	if (!bsp || !scenario)
 		return FALSE;
 	if (bsp == lt.real_bsp)
@@ -741,14 +764,28 @@ direction alone (~/dev/rt2-realtime-design.md section 9.3): the tag's is
 kept */
 static void lt_sun_angles(short sky_index, long light_index, real_euler_angles2d *angles)
 {
-	char const *given = getenv("HALO_LT_SUN_ANGLES");
-	float yaw, pitch;
+	static int env_parsed = 0;
+	static int env_set = 0;
+	static float env_yaw = 0.0f, env_pitch = 0.0f;
 
 	(void)sky_index;
-	if (given && light_index == 0 && sscanf(given, "%f,%f", &yaw, &pitch) == 2)
+	if (!env_parsed)
 	{
-		angles->yaw = yaw * (_pi / 180.0f);
-		angles->pitch = pitch * (_pi / 180.0f);
+		char const *given = getenv("HALO_LT_SUN_ANGLES");
+		float yaw, pitch;
+
+		env_parsed = 1;
+		if (given && sscanf(given, "%f,%f", &yaw, &pitch) == 2)
+		{
+			env_yaw = yaw * (_pi / 180.0f);
+			env_pitch = pitch * (_pi / 180.0f);
+			env_set = 1;
+		}
+	}
+	if (env_set && light_index == 0)
+	{
+		angles->yaw = env_yaw;
+		angles->pitch = env_pitch;
 	}
 }
 
@@ -827,6 +864,45 @@ static void lt_gather_sky(struct lt_inputs *in)
 		}
 		for (index = 0; index < in->sky_light_count; index++)
 			in->sky_lights[index].power *= scales[index];
+	}
+	/* Time of Day (host/gameplay preset or live cycle) + Photo Mode sun override
+	(applied AFTER lt_sun_bake_k so the baked calibration cache always hits the
+	tag's original sun direction). */
+	for (index = 0; block->address && index < in->sky_light_count; index++)
+	{
+		struct lt_input_sky_light *out = &in->sky_lights[index];
+
+		if (out->diameter < LT_SKY_FILL_NARROWEST && out->power > 0.0f)
+		{
+			struct lt_sky_light const *light = (struct lt_sky_light const *)block->address + index;
+			real_euler_angles2d angles = light->direction;
+
+			lt_sun_angles(sky_index, index, &angles);
+			if (time_of_day_sun_angles(&angles.yaw, &angles.pitch))
+			{
+				real_vector3d direction;
+				real_euler_angles2d up_angles;
+				real_vector3d up;
+				float rgb_scale[3];
+				float power_scale = 1.0f;
+
+				vector3d_from_euler_angles2d(&direction, &angles);
+				up_angles.yaw = angles.yaw;
+				up_angles.pitch = angles.pitch + 0.5f * _pi;
+				vector3d_from_euler_angles2d(&up, &up_angles);
+				out->direction[0] = direction.i;
+				out->direction[1] = direction.j;
+				out->direction[2] = direction.k;
+				out->up[0] = up.i;
+				out->up[1] = up.j;
+				out->up[2] = up.k;
+				time_of_day_sun_tint(angles.pitch, rgb_scale, &power_scale);
+				out->color[0] *= rgb_scale[0];
+				out->color[1] *= rgb_scale[1];
+				out->color[2] *= rgb_scale[2];
+				out->power *= power_scale;
+			}
+		}
 	}
 	memcpy(in->ambient_color, sky + LT_SKY_OUTDOOR_AMBIENT_COLOR_OFFSET, sizeof(in->ambient_color));
 	memcpy(&in->ambient_power, sky + LT_SKY_OUTDOOR_AMBIENT_POWER_OFFSET, sizeof(in->ambient_power));
@@ -963,6 +1039,668 @@ static unsigned int lt_headlight_lamps(long object_index, float const position[3
 	return count;
 }
 
+/* Recessed cone-fixture spotlight promotion:
+Halo CE light fixtures such as b40_spotlight / dam_spotlight / car_spotlight
+and b40_foglight combine a high-power emissive shader_environment lens
+(radiosity.power > 0) recessed inside an opaque metal socket with a
+translucent volumetric cone mesh shining into the room, while carrying only a
+weak omnidirectional lens-flare 'ligh' tag (cos_cutoff == -1, low radiosity
+intensity, marker tucked behind/at the socket backplate). Because the fixture
+carries a 'ligh' tag, world_rt marks it WORLD_RT_INSTANCE_OWN_LIGHT and
+suppresses its emissive lens triangles; meanwhile the weak point 'ligh' sits
+behind the recessed metal housing and is self-occluded by persistent shadow
+rays. Extracting the emissive lens, cone axis, cone half-angle, housing
+clearance and collimated spotlight power from the fixture's own model geometry
+(cached per scenario + object definition) promotes every such fixture across
+all maps into a real, unoccluded, shadow-casting finite-aperture spotlight. */
+#define LT_FIXTURE_CONE_CACHE 64
+#define LT_SHADER_TYPE_ENVIRONMENT 3
+#define LT_MODEL_PART_STRIPPED_BIT 0
+
+struct lt_model_geometry
+{
+	byte reserved[0x24];
+	struct tag_block parts;
+};
+
+struct lt_model_part
+{
+	unsigned long flags;
+	short shader_index;
+	char previous_part_index;
+	char next_part_index;
+	short centroid_primary_node_index;
+	short centroid_secondary_node_index;
+	real centroid_primary_node_weight;
+	real centroid_secondary_node_weight;
+	real_point3d centroid;
+	struct tag_block uncompressed_vertices;
+	struct tag_block compressed_vertices;
+	struct tag_block triangles;
+	struct triangle_buffer triangle_buffer;
+	struct vertex_buffer vertex_buffer;
+};
+typedef char lt_model_part_size_assert[sizeof(struct lt_model_part) == 0x68 ? 1 : -1];
+
+struct lt_model_shader_reference
+{
+	struct tag_reference shader;
+	short permutation_index;
+	word pad;
+	long unused[3];
+};
+
+struct lt_fixture_cone
+{
+	long definition_index;
+	unsigned char state; /* 0 empty, 1 none, 2 valid */
+	short node_index;
+	real_point3d lens_local;
+	real_point3d emitter_local;
+	real_vector3d axis_local;
+	float outer_cos;
+	float inner_cos;
+	float power[3];
+	float reach;
+	float emitter_radius;
+	float housing_depth;
+};
+
+static struct
+{
+	void const *scenario;
+	struct lt_fixture_cone entries[LT_FIXTURE_CONE_CACHE];
+	int count;
+} lt_fixture_cones;
+
+static struct model const *lt_object_model_get(long definition_index)
+{
+	struct object_definition const *object_definition;
+	long model_index;
+
+	if (definition_index == NONE || !tag_index_is_group(definition_index, OBJECT_DEFINITION_TAG))
+		return NULL;
+	object_definition = object_definition_get(definition_index);
+	if (!object_definition)
+		return NULL;
+	model_index = object_definition->object.model.index;
+	if (model_index == NONE || (!tag_index_is_group(model_index, MODELS_GROUP_TAG) &&
+		!tag_index_is_group(model_index, 'mod2')))
+		return NULL;
+	return model_definition_get(model_index);
+}
+
+static long lt_model_part_vertex_stride(struct vertex_buffer const *vb)
+{
+	if (!vb || !vb->hardware_format || vb->count <= 0)
+		return 0;
+	if (vb->type == _rasterizer_vertex_type_model_compressed)
+		return (long)sizeof(struct model_vertex_compressed);
+	if (vb->type == _rasterizer_vertex_type_model_uncompressed)
+		return (long)sizeof(struct model_vertex_uncompressed);
+	return 0;
+}
+
+static struct shader const *lt_model_part_shader(struct model const *model, struct lt_model_part const *part)
+{
+	struct lt_model_shader_reference const *reference;
+
+	if (!model || !part || TEST_FLAG(part->flags, LT_MODEL_PART_STRIPPED_BIT) ||
+		!VALID_INDEX(part->shader_index, model->shaders.count))
+		return NULL;
+	reference = TAG_BLOCK_GET_ELEMENT(&model->shaders, part->shader_index, struct lt_model_shader_reference);
+	if (!reference || reference->shader.index == NONE ||
+		!tag_index_is_group(reference->shader.index, SHADER_DEFINITION_TAG))
+		return NULL;
+	return shader_definition_get(reference->shader.index);
+}
+
+static void lt_fixture_cone_extract(long definition_index, struct lt_fixture_cone *out)
+{
+	struct model const *model = lt_object_model_get(definition_index);
+	short geom_indices[MAXIMUM_REGIONS_PER_MODEL];
+	int geom_count = 0, gi, pi, channel;
+	short region_index, lens_node = 0;
+	float lens_area = 0.0f, lens_power_sum = 0.0f;
+	float lens_center_sum[3], lens_normal_sum[3], lens_color_sum[3];
+	float cone_sum[3];
+	long cone_verts = 0;
+	real_point3d lens_center, cone_center;
+	real_vector3d axis, lens_normal;
+	float dir_len, lens_n_len;
+	float cone_near = 1.0e9f, cone_far = 0.0f, housing_front = 0.0f, cone_tan = 0.0f;
+	float aperture_along, core_angle, outer_angle, inner_angle, omega, intensity, peak, reach, cone_reach, emitter_r;
+	float lens_color[3];
+	const float pi_val = 3.14159265f;
+
+	memset(out, 0, sizeof(*out));
+	out->definition_index = definition_index;
+	out->state = 1;
+	if (!model || !model->nodes.address || model->nodes.count <= 0 || !model->regions.address ||
+		model->regions.count <= 0 || !model->geometries.address || model->geometries.count <= 0 ||
+		!model->shaders.address || model->shaders.count <= 0)
+		return;
+	for (region_index = 0; region_index < MIN(model->regions.count, MAXIMUM_REGIONS_PER_MODEL); region_index++)
+	{
+		struct model_region const *region = TAG_BLOCK_GET_ELEMENT(&model->regions, region_index, struct model_region);
+		struct model_region_permutation const *perm;
+		int lod, dup;
+		short gidx = NONE;
+
+		if (!region || region->permutations.count <= 0 || !region->permutations.address)
+			continue;
+		perm = TAG_BLOCK_GET_ELEMENT(&region->permutations, 0, struct model_region_permutation);
+		for (lod = 4; lod >= 0; lod--)
+		{
+			if (VALID_INDEX(perm->geometry_indices[lod], model->geometries.count))
+			{
+				gidx = perm->geometry_indices[lod];
+				break;
+			}
+		}
+		if (gidx == NONE)
+			continue;
+		for (dup = 0; dup < geom_count; dup++)
+			if (geom_indices[dup] == gidx)
+				break;
+		if (dup == geom_count && geom_count < MAXIMUM_REGIONS_PER_MODEL)
+			geom_indices[geom_count++] = gidx;
+	}
+	if (geom_count == 0)
+		return;
+
+	memset(lens_center_sum, 0, sizeof(lens_center_sum));
+	memset(lens_normal_sum, 0, sizeof(lens_normal_sum));
+	memset(lens_color_sum, 0, sizeof(lens_color_sum));
+	memset(cone_sum, 0, sizeof(cone_sum));
+
+	/* Pass 1: find emissive shader_environment lens triangles and translucent cone centroid. */
+	for (gi = 0; gi < geom_count; gi++)
+	{
+		struct lt_model_geometry const *geom = TAG_BLOCK_GET_ELEMENT(&model->geometries, geom_indices[gi],
+			struct lt_model_geometry);
+
+		if (!geom || geom->parts.count <= 0 || geom->parts.count > MAXIMUM_PARTS_PER_MODEL_GEOMETRY ||
+			!geom->parts.address)
+			continue;
+		for (pi = 0; pi < geom->parts.count; pi++)
+		{
+			struct lt_model_part const *part = TAG_BLOCK_GET_ELEMENT(&geom->parts, pi, struct lt_model_part);
+			struct shader const *shader = lt_model_part_shader(model, part);
+			long stride;
+
+			if (!shader)
+				continue;
+			stride = lt_model_part_vertex_stride(&part->vertex_buffer);
+			if (stride <= 0)
+				continue;
+			if (shader->base.type == LT_SHADER_TYPE_ENVIRONMENT &&
+				shader->base.radiosity.power > 0.0f && shader->base.radiosity.power < 1.0e6f)
+			{
+				struct triangle_buffer const *tb = &part->triangle_buffer;
+				byte *verts = NULL;
+				BYTE *inds = NULL;
+				long index_count = 0, step = 1, idx;
+
+				if (!tb->hardware_format || tb->count <= 0)
+					continue;
+				if (tb->type == _triangle_buffer_type_precompiled_strip)
+				{
+					index_count = tb->count + 2;
+					step = 1;
+				}
+				else if (tb->type == _triangle_buffer_type_triangles)
+				{
+					index_count = tb->count * 3;
+					step = 3;
+				}
+				else
+					continue;
+				IDirect3DVertexBuffer8_Lock((IDirect3DVertexBuffer8 *)part->vertex_buffer.hardware_format,
+					0, 0, &verts, D3DLOCK_READONLY);
+				IDirect3DIndexBuffer8_Lock((IDirect3DIndexBuffer8 *)tb->hardware_format,
+					0, 0, &inds, D3DLOCK_READONLY);
+				if (verts && inds)
+				{
+					unsigned short const *list = (unsigned short const *)inds;
+					float rpow = shader->base.radiosity.power;
+					float rc[3];
+
+					rc[0] = shader->base.radiosity.color_of_emitted_light.red;
+					rc[1] = shader->base.radiosity.color_of_emitted_light.green;
+					rc[2] = shader->base.radiosity.color_of_emitted_light.blue;
+					if (!(lt_light_luminance(rc) > 0.0f))
+						rc[0] = rc[1] = rc[2] = 1.0f;
+					for (idx = 0; idx + 2 < index_count; idx += step)
+					{
+						unsigned short a = list[idx], b = list[idx + 1], c = list[idx + 2];
+						real_point3d const *p0, *p1, *p2;
+						real_vector3d e1, e2, cr;
+						float cr_len, tri_area;
+
+						if (a == b || b == c || a == c || a >= part->vertex_buffer.count ||
+							b >= part->vertex_buffer.count || c >= part->vertex_buffer.count)
+							continue;
+						if (tb->type == _triangle_buffer_type_precompiled_strip && (idx & 1))
+						{
+							unsigned short swap = b;
+
+							b = c;
+							c = swap;
+						}
+						p0 = (real_point3d const *)(verts + (long)a * stride);
+						p1 = (real_point3d const *)(verts + (long)b * stride);
+						p2 = (real_point3d const *)(verts + (long)c * stride);
+						vector_from_points3d(p0, p1, &e1);
+						vector_from_points3d(p0, p2, &e2);
+						cross_product3d(&e1, &e2, &cr);
+						cr_len = magnitude3d(&cr);
+						if (!(cr_len > 1.0e-7f) || !valid_real(cr_len))
+							continue;
+						tri_area = 0.5f * cr_len;
+						lens_area += tri_area;
+						lens_center_sum[0] += tri_area * (p0->x + p1->x + p2->x) * (1.0f / 3.0f);
+						lens_center_sum[1] += tri_area * (p0->y + p1->y + p2->y) * (1.0f / 3.0f);
+						lens_center_sum[2] += tri_area * (p0->z + p1->z + p2->z) * (1.0f / 3.0f);
+						lens_normal_sum[0] += 0.5f * cr.i;
+						lens_normal_sum[1] += 0.5f * cr.j;
+						lens_normal_sum[2] += 0.5f * cr.k;
+						lens_power_sum += tri_area * rpow;
+						for (channel = 0; channel < 3; channel++)
+							lens_color_sum[channel] += tri_area * rpow * rc[channel];
+						if (VALID_INDEX(part->centroid_primary_node_index, model->nodes.count))
+							lens_node = part->centroid_primary_node_index;
+					}
+				}
+				if (verts)
+					IDirect3DVertexBuffer8_Unlock((IDirect3DVertexBuffer8 *)part->vertex_buffer.hardware_format);
+				if (inds)
+					IDirect3DIndexBuffer8_Unlock((IDirect3DIndexBuffer8 *)tb->hardware_format);
+			}
+			else if (shader_type_is_transparent(shader->base.type))
+			{
+				byte *verts = NULL;
+				long vi;
+
+				IDirect3DVertexBuffer8_Lock((IDirect3DVertexBuffer8 *)part->vertex_buffer.hardware_format,
+					0, 0, &verts, D3DLOCK_READONLY);
+				if (verts)
+				{
+					for (vi = 0; vi < part->vertex_buffer.count; vi++)
+					{
+						real_point3d const *p = (real_point3d const *)(verts + vi * stride);
+
+						if (!valid_real(p->x) || !valid_real(p->y) || !valid_real(p->z))
+							continue;
+						cone_sum[0] += p->x;
+						cone_sum[1] += p->y;
+						cone_sum[2] += p->z;
+						cone_verts++;
+					}
+					IDirect3DVertexBuffer8_Unlock((IDirect3DVertexBuffer8 *)part->vertex_buffer.hardware_format);
+				}
+			}
+		}
+	}
+
+	if (!(lens_area > 1.0e-5f) || !(lens_power_sum > 0.0f) || cone_verts <= 0)
+		return;
+	lens_center.x = lens_center_sum[0] / lens_area;
+	lens_center.y = lens_center_sum[1] / lens_area;
+	lens_center.z = lens_center_sum[2] / lens_area;
+	cone_center.x = cone_sum[0] / (float)cone_verts;
+	cone_center.y = cone_sum[1] / (float)cone_verts;
+	cone_center.z = cone_sum[2] / (float)cone_verts;
+	vector_from_points3d(&lens_center, &cone_center, &axis);
+	dir_len = normalize3d(&axis);
+	if (!(dir_len > 0.15f))
+		return;
+	lens_normal.i = lens_normal_sum[0];
+	lens_normal.j = lens_normal_sum[1];
+	lens_normal.k = lens_normal_sum[2];
+	lens_n_len = normalize3d(&lens_normal);
+	if (!(lens_n_len > 1.0e-6f) || !(fabsf(dot_product3d(&lens_normal, &axis)) > 0.5f))
+		return;
+
+	/* Pass 2: measure cone extent along axis and recessed housing front clearance. */
+	for (gi = 0; gi < geom_count; gi++)
+	{
+		struct lt_model_geometry const *geom = TAG_BLOCK_GET_ELEMENT(&model->geometries, geom_indices[gi],
+			struct lt_model_geometry);
+
+		if (!geom || geom->parts.count <= 0 || geom->parts.count > MAXIMUM_PARTS_PER_MODEL_GEOMETRY ||
+			!geom->parts.address)
+			continue;
+		for (pi = 0; pi < geom->parts.count; pi++)
+		{
+			struct lt_model_part const *part = TAG_BLOCK_GET_ELEMENT(&geom->parts, pi, struct lt_model_part);
+			struct shader const *shader = lt_model_part_shader(model, part);
+			long stride, vi;
+			byte *verts = NULL;
+			int is_trans, is_emissive;
+
+			if (!shader)
+				continue;
+			stride = lt_model_part_vertex_stride(&part->vertex_buffer);
+			if (stride <= 0)
+				continue;
+			is_trans = shader_type_is_transparent(shader->base.type) != FALSE;
+			is_emissive = shader->base.type == LT_SHADER_TYPE_ENVIRONMENT && shader->base.radiosity.power > 0.0f;
+			if (is_emissive)
+				continue;
+			IDirect3DVertexBuffer8_Lock((IDirect3DVertexBuffer8 *)part->vertex_buffer.hardware_format,
+				0, 0, &verts, D3DLOCK_READONLY);
+			if (verts)
+			{
+				for (vi = 0; vi < part->vertex_buffer.count; vi++)
+				{
+					real_point3d const *p = (real_point3d const *)(verts + vi * stride);
+					real_vector3d rel;
+					float along, r2, perp;
+
+					if (!valid_real(p->x) || !valid_real(p->y) || !valid_real(p->z))
+						continue;
+					vector_from_points3d(&lens_center, p, &rel);
+					along = dot_product3d(&rel, &axis);
+					if (!(along > 0.0f))
+						continue;
+					if (is_trans)
+					{
+						if (along < cone_near)
+							cone_near = along;
+						if (along > cone_far)
+							cone_far = along;
+					}
+					else
+					{
+						r2 = rel.i * rel.i + rel.j * rel.j + rel.k * rel.k - along * along;
+						perp = r2 > 0.0f ? sqrtf(r2) : 0.0f;
+						if (perp < 1.5f && along > housing_front)
+							housing_front = along;
+					}
+				}
+				IDirect3DVertexBuffer8_Unlock((IDirect3DVertexBuffer8 *)part->vertex_buffer.hardware_format);
+			}
+		}
+	}
+	if (!(cone_far > 0.25f))
+		return;
+
+	/* Measure cone half-angle tangent from the outer half of the translucent cone mesh. */
+	for (gi = 0; gi < geom_count; gi++)
+	{
+		struct lt_model_geometry const *geom = TAG_BLOCK_GET_ELEMENT(&model->geometries, geom_indices[gi],
+			struct lt_model_geometry);
+
+		if (!geom || geom->parts.count <= 0 || geom->parts.count > MAXIMUM_PARTS_PER_MODEL_GEOMETRY ||
+			!geom->parts.address)
+			continue;
+		for (pi = 0; pi < geom->parts.count; pi++)
+		{
+			struct lt_model_part const *part = TAG_BLOCK_GET_ELEMENT(&geom->parts, pi, struct lt_model_part);
+			struct shader const *shader = lt_model_part_shader(model, part);
+			long stride, vi;
+			byte *verts = NULL;
+
+			if (!shader || !shader_type_is_transparent(shader->base.type))
+				continue;
+			stride = lt_model_part_vertex_stride(&part->vertex_buffer);
+			if (stride <= 0)
+				continue;
+			IDirect3DVertexBuffer8_Lock((IDirect3DVertexBuffer8 *)part->vertex_buffer.hardware_format,
+				0, 0, &verts, D3DLOCK_READONLY);
+			if (verts)
+			{
+				for (vi = 0; vi < part->vertex_buffer.count; vi++)
+				{
+					real_point3d const *p = (real_point3d const *)(verts + vi * stride);
+					real_vector3d rel;
+					float along, r2, perp, t;
+
+					if (!valid_real(p->x) || !valid_real(p->y) || !valid_real(p->z))
+						continue;
+					vector_from_points3d(&lens_center, p, &rel);
+					along = dot_product3d(&rel, &axis);
+					if (!(along > 0.5f * cone_far))
+						continue;
+					r2 = rel.i * rel.i + rel.j * rel.j + rel.k * rel.k - along * along;
+					perp = r2 > 0.0f ? sqrtf(r2) : 0.0f;
+					t = perp / along;
+					if (t > cone_tan)
+						cone_tan = t;
+				}
+				IDirect3DVertexBuffer8_Unlock((IDirect3DVertexBuffer8 *)part->vertex_buffer.hardware_format);
+			}
+		}
+	}
+	if (!(cone_tan > 0.05f) || !(cone_tan < 3.0f))
+		return;
+
+	aperture_along = MAX(housing_front, cone_near < cone_far ? cone_near : 0.0f) + 0.025f;
+	if (aperture_along > cone_far * 0.45f)
+		aperture_along = cone_far * 0.45f;
+	core_angle = atanf(cone_tan) * 1.45f;
+	if (core_angle < 0.38397244f) /* 22 deg */
+		core_angle = 0.38397244f;
+	else if (core_angle > 0.78539816f) /* 45 deg */
+		core_angle = 0.78539816f;
+	/* In Halo's radiosity, the glowing shader_environment lens radiates a wide
+	cosine-weighted hemisphere across the open sconce cup (~78 deg half-angle)
+	illuminating adjacent pillar bases, ledges, consoles, and nearby characters,
+	while the translucent cone mesh represents the collimated inner beam core
+	(core_angle, 22..45 deg). Store core_angle in inner_cos and the wide cup
+	spill in outer_cos so direct surface lighting gets natural wide sconce spill
+	while lt2_bake_volume_spots_build() collimates the volumetric air shaft to
+	inner_cos. */
+	inner_angle = core_angle;
+	outer_angle = 1.36135682f; /* 78 deg */
+	if (outer_angle < inner_angle + 0.17453293f)
+		outer_angle = inner_angle + 0.17453293f;
+	out->outer_cos = cosf(outer_angle);
+	out->inner_cos = cosf(inner_angle);
+	if (!(out->inner_cos > out->outer_cos + 0.001f))
+		out->inner_cos = MIN(out->outer_cos + 0.001f, 1.0f);
+
+	omega = 2.0f * pi_val * (1.0f - out->inner_cos);
+	intensity = lens_power_sum * (4.0f * pi_val / MAX(omega, 0.15f)) * 1.8f;
+	if (intensity < 0.5f)
+		intensity = 0.5f;
+	else if (intensity > 24.0f)
+		intensity = 24.0f;
+	for (channel = 0; channel < 3; channel++)
+		lens_color[channel] = lens_color_sum[channel] / lens_power_sum;
+	lt_light_colour_tool(lens_color, out->power);
+	for (channel = 0; channel < 3; channel++)
+		out->power[channel] *= intensity * LT_TOOL_K;
+	peak = MAX(out->power[0], MAX(out->power[1], out->power[2]));
+	if (!(peak > 0.0f))
+		return;
+	reach = lt_fixture_reach(peak);
+	cone_reach = MAX(cone_far * 8.0f, 14.0f);
+	out->reach = reach < cone_reach ? reach : cone_reach;
+	emitter_r = sqrtf(lens_area / pi_val);
+	if (emitter_r < 0.05f)
+		emitter_r = 0.05f;
+	else if (emitter_r > 0.14f)
+		emitter_r = 0.14f;
+
+	out->node_index = lens_node;
+	out->lens_local = lens_center;
+	out->emitter_local.x = lens_center.x + axis.i * aperture_along;
+	out->emitter_local.y = lens_center.y + axis.j * aperture_along;
+	out->emitter_local.z = lens_center.z + axis.k * aperture_along;
+	out->axis_local = axis;
+	out->emitter_radius = emitter_r;
+	out->housing_depth = MAX(housing_front, 0.25f);
+	out->state = 2;
+	platform_log("lt lights: recessed cone fixture %s: lens area %.4f power %.1f, cone %.1f..%.1f deg, "
+		"intensity %.2f, reach %.1f, aperture +%.3f r=%.3f",
+		tag_get_name(definition_index) ? tag_get_name(definition_index) : "?",
+		(double)lens_area, (double)(lens_power_sum / lens_area),
+		(double)(inner_angle * (180.0f / pi_val)), (double)(outer_angle * (180.0f / pi_val)),
+		(double)intensity, (double)out->reach, (double)aperture_along, (double)out->emitter_radius);
+}
+
+static struct lt_fixture_cone const *lt_fixture_cone_lookup(long definition_index)
+{
+	void const *scenario = global_scenario_try_and_get();
+	int index;
+
+	if (lt_fixture_cones.scenario != scenario)
+	{
+		lt_fixture_cones.scenario = scenario;
+		lt_fixture_cones.count = 0;
+	}
+	for (index = 0; index < lt_fixture_cones.count; index++)
+	{
+		if (lt_fixture_cones.entries[index].definition_index == definition_index)
+			return lt_fixture_cones.entries[index].state == 2 ? &lt_fixture_cones.entries[index] : NULL;
+	}
+	if (lt_fixture_cones.count >= LT_FIXTURE_CONE_CACHE)
+		return NULL;
+	index = lt_fixture_cones.count++;
+	lt_fixture_cone_extract(definition_index, &lt_fixture_cones.entries[index]);
+	return lt_fixture_cones.entries[index].state == 2 ? &lt_fixture_cones.entries[index] : NULL;
+}
+
+static void lt_fixture_cone_apply(struct lt_input_light *out, long carrier, struct object_datum const *object)
+{
+	struct lt_fixture_cone const *cone;
+	struct model const *model;
+	struct model_node const *node;
+	real_matrix4x3 const *node_matrix;
+	real_matrix4x3 node_copy, world_from_model;
+	real_point3d world_lens, world_emitter, original;
+	real_vector3d world_axis, delta;
+	struct location loc;
+	float p0, p1, p2, max_dist, axis_len;
+	int channel;
+
+	/* Skip if already a directional spotlight or overridden by scenario placement. */
+	if (out->cone_scale > 0.0f && (-out->cone_offset / out->cone_scale) > -0.99f)
+		return;
+	if (out->fixture.intensity > 0.0f)
+		return;
+	p0 = lt_image_linear(out->color[0]);
+	p1 = lt_image_linear(out->color[1]);
+	p2 = lt_image_linear(out->color[2]);
+	if (!(MAX(p0, MAX(p1, p2)) < 0.25f))
+		return;
+	cone = lt_fixture_cone_lookup(object->definition_index);
+	if (!cone)
+		return;
+	model = lt_object_model_get(object->definition_index);
+	if (!model || !model->nodes.address || !VALID_INDEX(cone->node_index, model->nodes.count))
+		return;
+	if (!object_has_node(carrier, cone->node_index))
+		return;
+	node = TAG_BLOCK_GET_ELEMENT(&model->nodes, cone->node_index, struct model_node);
+	node_matrix = object_get_node_matrix(carrier, cone->node_index);
+	if (!node || !node_matrix)
+		return;
+	node_copy = *node_matrix;
+	if (TEST_FLAG(object->object.flags, _object_mirrored_bit))
+		negate_vector3d(&node_copy.left, &node_copy.left);
+	matrix4x3_multiply(&node_copy, &node->runtime_default_inverse_matrix, &world_from_model);
+	matrix4x3_transform_point(&world_from_model, &cone->lens_local, &world_lens);
+	matrix4x3_transform_point(&world_from_model, &cone->emitter_local, &world_emitter);
+	matrix4x3_transform_vector(&world_from_model, &cone->axis_local, &world_axis);
+	axis_len = normalize3d(&world_axis);
+	if (!(axis_len > 1.0e-5f))
+		return;
+	original.x = out->position[0];
+	original.y = out->position[1];
+	original.z = out->position[2];
+	vector_from_points3d(&original, &world_lens, &delta);
+	max_dist = MAX(0.5f, cone->housing_depth * 2.5f);
+	if (magnitude3d(&delta) > max_dist)
+		return;
+	scenario_location_from_point(&loc, &world_emitter);
+	if (loc.cluster_index == NONE)
+	{
+		real_point3d mid;
+
+		mid.x = 0.5f * (world_lens.x + world_emitter.x);
+		mid.y = 0.5f * (world_lens.y + world_emitter.y);
+		mid.z = 0.5f * (world_lens.z + world_emitter.z);
+		scenario_location_from_point(&loc, &mid);
+		if (loc.cluster_index != NONE)
+			world_emitter = mid;
+		else
+		{
+			scenario_location_from_point(&loc, &world_lens);
+			if (loc.cluster_index != NONE)
+				world_emitter = world_lens;
+			else
+				world_emitter = original;
+		}
+	}
+	out->position[0] = world_emitter.x;
+	out->position[1] = world_emitter.y;
+	out->position[2] = world_emitter.z;
+	out->axis[0] = world_axis.i;
+	out->axis[1] = world_axis.j;
+	out->axis[2] = world_axis.k;
+	out->radius = cone->reach;
+	for (channel = 0; channel < 3; channel++)
+		out->color[channel] = lt_image_encoded(cone->power[channel]);
+	out->cone_scale = 1.0f / (cone->inner_cos - cone->outer_cos);
+	out->cone_offset = -out->cone_scale * cone->outer_cos;
+	out->visible_radius = cone->emitter_radius;
+}
+
+/* Ensure every non-gel spotlight has an orthonormal (forward, left, up) disk
+frame. lt_lights_build.c defaults up to (0,0,1) when drawn == NULL (all baked
+fixtures), which makes left = forward x up degenerate for vertical ceiling
+spotlights and tilts disk jitter into the ceiling/housing. */
+static void lt_orthonormalize_spot_frames(struct xgpu_stream_lt_light *records, int count)
+{
+	int index;
+
+	for (index = 0; index < count; index++)
+	{
+		struct xgpu_stream_lt_light *r = &records[index];
+		real_vector3d fwd, ref, left, up;
+		float dot_fu, left_len2;
+
+		if (r->kind != XGPU_LT_LIGHT_SPOT || (r->flags & XGPU_LT_LIGHT_GEL))
+			continue;
+		fwd.i = r->forward[0];
+		fwd.j = r->forward[1];
+		fwd.k = r->forward[2];
+		if (!(normalize3d(&fwd) > 1.0e-5f))
+			continue;
+		dot_fu = fwd.i * r->up[0] + fwd.j * r->up[1] + fwd.k * r->up[2];
+		left_len2 = r->left[0] * r->left[0] + r->left[1] * r->left[1] + r->left[2] * r->left[2];
+		if (fabsf(dot_fu) <= 0.01f && left_len2 >= 0.5f)
+			continue;
+		if (fabsf(fwd.k) < 0.9f)
+		{
+			ref.i = 0.0f;
+			ref.j = 0.0f;
+			ref.k = 1.0f;
+		}
+		else
+		{
+			ref.i = 1.0f;
+			ref.j = 0.0f;
+			ref.k = 0.0f;
+		}
+		cross_product3d(&fwd, &ref, &left);
+		if (!(normalize3d(&left) > 1.0e-5f))
+			continue;
+		cross_product3d(&left, &fwd, &up);
+		if (!(normalize3d(&up) > 1.0e-5f))
+			continue;
+		r->left[0] = left.i;
+		r->left[1] = left.j;
+		r->left[2] = left.k;
+		r->up[0] = up.i;
+		r->up[1] = up.j;
+		r->up[2] = up.k;
+	}
+}
+
 static void lt_gather_one(struct lt_input_light *out, struct halo_dynamic_light const *light, unsigned long long key,
 	long object_index, unsigned long owner, unsigned char baked,
 	struct rasterizer_light_submit_parameters const *drawn)
@@ -1044,12 +1782,17 @@ static void lt_gather_one(struct lt_input_light *out, struct halo_dynamic_light 
 			out->fixture.color[2] = fixture->color.blue;
 			out->fixture.intensity = fixture->intensity;
 		}
+		if (source == XGPU_LT_LIGHT_SOURCE_FIXTURE && object &&
+			object->object.type == _object_type_light_fixture)
+			lt_fixture_cone_apply(out, carrier, object);
 		out->carrier_exists = object != NULL;
 		out->carrier_projectile = object && object->object.type == _object_type_projectile;
-		out->carrier_vehicle = object && object->object.type == _object_type_vehicle;
+		/* bit 0: vehicle (headlight), bit 1: weapon/biped (third-person / AI handheld flashlight) */
+		out->carrier_vehicle = (object && object->object.type == _object_type_vehicle ? 1u : 0u) |
+			(object && (object->object.type == _object_type_weapon || object->object.type == _object_type_biped) ? 2u : 0u);
 		/* (a vehicle's headlight: a spot through a gel on it, not a
 		flashlight; lt_lights_build.c's XGPU_LT_LIGHT_HEADLIGHT) */
-		if (out->carrier_vehicle && out->has_gel && out->gel_index != NONE && !(light->flags & HALO_DYNAMIC_LIGHT_FLASHLIGHT))
+		if ((out->carrier_vehicle & 1u) && out->has_gel && out->gel_index != NONE && !(light->flags & HALO_DYNAMIC_LIGHT_FLASHLIGHT))
 			out->lamp_count = lt_headlight_lamps(carrier, light->position, out->gel_forward, out->lamps);
 		/* (the carrier's own instances, dynamic_lights_owner's) */
 		out->carrier_owner = object ? (unsigned int)world_rt_owner(world_proxies_source_rays_object(carrier)) : 0;
@@ -1141,6 +1884,15 @@ static struct
 	seam restores the exact surveyed records and generation without re-surveying */
 	void const *cache_scenario;
 	struct lt_still_bsp_entry cache[LT_STILL_BSP_CACHE];
+	/* O(1) gate for lt_still_fingerprint: skip 2048-slot object/light scan whenever
+	neither light_data nor object_header_data allocated or freed any datum */
+	int fp_valid;
+	void const *fp_scenario;
+	int fp_bsp_index, fp_live, fp_enhanced, fp_has_falloff;
+	long fp_tick;
+	boolean fp_light_valid, fp_obj_valid;
+	short fp_light_count, fp_light_actual, fp_light_next_id, fp_light_free;
+	short fp_obj_count, fp_obj_actual, fp_obj_next_id, fp_obj_free;
 } lt_still;
 
 static void lt_still_cache_invalidate(void)
@@ -1148,6 +1900,7 @@ static void lt_still_cache_invalidate(void)
 	int index;
 
 	lt_still.cache_scenario = NULL;
+	lt_still.fp_valid = 0;
 	for (index = 0; index < LT_STILL_BSP_CACHE; index++)
 	{
 		lt_still.cache[index].bsp_index = NONE;
@@ -1308,7 +2061,8 @@ static boolean lt_still_survey(struct lt_inputs const *frame)
 	in.light_count = games + (int)fixtures;
 	in.game_count = games;
 	lt_gather_visible(lt_still.inputs, in.light_count);
-	written = lt_lights_build_list(&in, lt_still.inputs, lt_still.built, (int)lt_still.built_room);
+	written = lt_lights_build_cached(&in, lt_still.inputs, lt_still.built, (int)lt_still.built_room, &lt.falloff_cache);
+	lt_orthonormalize_spot_frames(lt_still.built, written);
 	/* (the still ones, and every fixture's the lightmap holds, whatever the
 	game classed it: what the bake's still set takes) */
 	lt_still.count = 0;
@@ -1346,15 +2100,69 @@ this frame will append (all still lights on Frame 0 burst of a new BSP/generatio
 then LT_STILL_A_FRAME per frame afterwards) */
 static int lt_still_prepare(struct lt_inputs const *frame)
 {
-	unsigned int fingerprint = lt_still_fingerprint(frame);
 	void const *scenario = global_scenario_try_and_get();
 	int bsp_index = global_structure_bsp_index;
+	int enhanced = halo_dynamic_lights_enhanced();
+	long now_ticks = game_time_get();
+	boolean light_valid = light_data && light_data->valid;
+	short light_count = light_valid ? light_data->count : 0;
+	short light_actual = light_valid ? light_data->actual_count : 0;
+	short light_next_id = light_valid ? light_data->next_identifier : 0;
+	short light_free = light_valid ? light_data->first_free_absolute_index : 0;
+	boolean obj_valid = object_header_data && object_header_data->valid;
+	short obj_count = obj_valid ? object_header_data->count : 0;
+	short obj_actual = obj_valid ? object_header_data->actual_count : 0;
+	short obj_next_id = obj_valid ? object_header_data->next_identifier : 0;
+	short obj_free = obj_valid ? object_header_data->first_free_absolute_index : 0;
+	unsigned int fingerprint;
 	int share;
 
 	if (scenario != lt_still.cache_scenario)
 	{
 		lt_still_cache_invalidate();
 		lt_still.cache_scenario = scenario;
+	}
+	if (lt_still.made && lt_still.fp_valid &&
+		now_ticks >= lt_still.fp_tick &&
+		lt_still.fp_scenario == scenario &&
+		lt_still.fp_bsp_index == bsp_index &&
+		lt_still.fp_live == frame->live &&
+		lt_still.fp_enhanced == enhanced &&
+		lt_still.fp_has_falloff == frame->has_falloff &&
+		lt_still.fp_light_valid == light_valid &&
+		lt_still.fp_light_count == light_count &&
+		lt_still.fp_light_actual == light_actual &&
+		lt_still.fp_light_next_id == light_next_id &&
+		lt_still.fp_light_free == light_free &&
+		lt_still.fp_obj_valid == obj_valid &&
+		lt_still.fp_obj_count == obj_count &&
+		lt_still.fp_obj_actual == obj_actual &&
+		lt_still.fp_obj_next_id == obj_next_id &&
+		lt_still.fp_obj_free == obj_free)
+	{
+		lt_still.fp_tick = now_ticks;
+		fingerprint = lt_still.fingerprint;
+	}
+	else
+	{
+		fingerprint = lt_still_fingerprint(frame);
+		lt_still.fp_valid = 1;
+		lt_still.fp_scenario = scenario;
+		lt_still.fp_bsp_index = bsp_index;
+		lt_still.fp_live = frame->live;
+		lt_still.fp_enhanced = enhanced;
+		lt_still.fp_has_falloff = frame->has_falloff;
+		lt_still.fp_tick = now_ticks;
+		lt_still.fp_light_valid = light_valid;
+		lt_still.fp_light_count = light_count;
+		lt_still.fp_light_actual = light_actual;
+		lt_still.fp_light_next_id = light_next_id;
+		lt_still.fp_light_free = light_free;
+		lt_still.fp_obj_valid = obj_valid;
+		lt_still.fp_obj_count = obj_count;
+		lt_still.fp_obj_actual = obj_actual;
+		lt_still.fp_obj_next_id = obj_next_id;
+		lt_still.fp_obj_free = obj_free;
 	}
 	if (!lt_still.made || fingerprint != lt_still.fingerprint)
 	{
@@ -1585,11 +2393,16 @@ static struct
 } lt_sprite_means[LT_SPRITE_MEANS];
 static int lt_sprite_mean_count;
 
+static void lt_attached_cache_invalidate(void);
+static void lt_looping_glow_cache_invalidate(void);
+
 void lt_lights_particles_new_map(void)
 {
 	lt_sprite_mean_count = 0;
 	lt_still_cache_invalidate();
 	lt_still.made = 0;
+	lt_attached_cache_invalidate();
+	lt_looping_glow_cache_invalidate();
 }
 
 /* how a particle's definition glows: its blend (LT_PARTICLE_BLEND_*), -1
@@ -1775,7 +2588,8 @@ static void lt_gather_particle_lamps(struct lt_inputs *in, struct lt_input_lamp 
 	real_vector3d left, up;
 	long particle_index, count = in->lamp_count, lit_count = 0, index;
 
-	if (!particle_data || in->lamp_count != in->lamps_in_world ||
+	if (!particle_data || !particle_data->valid || particle_data->actual_count <= 0 ||
+		in->lamp_count != in->lamps_in_world ||
 		!lt_array_room(&lit, &lit_room, in->light_count, sizeof(*lit)))
 		return;
 	for (index = 0; index < in->light_count; index++)
@@ -2069,7 +2883,9 @@ static void lt_gather_system_lamps(struct lt_inputs *in, struct lt_input_lamp *o
 	real_vector3d left, up;
 	long system_index, count = in->lamp_count;
 
-	if (!particle_systems || !system_particles || in->lamp_count != in->lamps_in_world)
+	if (!particle_systems || !particle_systems->valid || particle_systems->actual_count <= 0 ||
+		!system_particles || !system_particles->valid || system_particles->actual_count <= 0 ||
+		in->lamp_count != in->lamps_in_world)
 		return;
 	lt_camera_axes(&left, &up);
 	for (system_index = data_next_index(particle_systems, NONE); system_index != NONE && count + 4 <= room;
@@ -2183,7 +2999,9 @@ static void lt_gather_contrail_lamps(struct lt_inputs *in, struct lt_input_lamp 
 {
 	long contrail_index, count = in->lamp_count;
 
-	if (!contrail_data || !contrail_point_data || in->lamp_count != in->lamps_in_world)
+	if (!contrail_data || !contrail_data->valid || contrail_data->actual_count <= 0 ||
+		!contrail_point_data || !contrail_point_data->valid || contrail_point_data->actual_count <= 0 ||
+		in->lamp_count != in->lamps_in_world)
 		return;
 	for (contrail_index = data_next_index(contrail_data, NONE); contrail_index != NONE && count + 2 <= room;
 		contrail_index = data_next_index(contrail_data, contrail_index))
@@ -2360,6 +3178,7 @@ static struct
 	int top, capacity;
 	int *free_slots, free_count;
 	int *hash, hash_size;
+	int hash_dirty;
 	int *chosen;
 	double seconds, said;
 	int started, sent, strongest_kind;
@@ -2394,6 +3213,7 @@ static void lt_glow_hash_put(int index)
 	while (lt_glows.hash[at] >= 0)
 		at = (at + 1u) & mask;
 	lt_glows.hash[at] = index;
+	lt_glows.hash_dirty = 1;
 }
 
 /* the slots by handle and kind made again from the glows, and the free
@@ -2403,9 +3223,12 @@ static void lt_glows_index(void)
 {
 	int index;
 
+	if (!lt_glows.hash_dirty && lt_glows.top == 0 && lt_glows.free_count == 0)
+		return;
 	for (index = 0; index < lt_glows.hash_size; index++)
 		lt_glows.hash[index] = -1;
 	lt_glows.free_count = 0;
+	lt_glows.hash_dirty = 0;
 	for (index = lt_glows.top - 1; index >= 0; index--)
 	{
 		if (lt_glows.glows[index].handle == NONE)
@@ -2442,6 +3265,7 @@ static boolean lt_glows_room(int capacity)
 		lt_glows.glows[index].handle = NONE;
 	lt_glows.capacity = capacity;
 	lt_glows.hash_size = capacity * 2;
+	lt_glows.hash_dirty = 1;
 	lt_glows_index();
 	return TRUE;
 }
@@ -2524,16 +3348,50 @@ static boolean lt_str_contains_ci(char const *haystack, char const *needle)
 
 /* looping cinematic/teleportation effects (such as c40's intro orange teleporter
 ring) also emit RT glow lights from their particles when they have no light part */
+#define LT_LOOPING_GLOW_CACHE_SIZE 64
+static struct
+{
+	void const *scenario;
+	int count;
+	long def[LT_LOOPING_GLOW_CACHE_SIZE];
+	unsigned char result[LT_LOOPING_GLOW_CACHE_SIZE];
+} lt_looping_glow_cache;
+
+static void lt_looping_glow_cache_invalidate(void)
+{
+	lt_looping_glow_cache.scenario = NULL;
+	lt_looping_glow_cache.count = 0;
+}
+
 static boolean lt_effect_looping_glows(long definition_index)
 {
+	void const *scenario;
 	char const *name;
+	boolean matched;
+	int index;
 
 	if (definition_index == NONE)
 		return FALSE;
+	scenario = global_scenario_try_and_get();
+	if (lt_looping_glow_cache.scenario != scenario)
+	{
+		lt_looping_glow_cache.scenario = scenario;
+		lt_looping_glow_cache.count = 0;
+	}
+	for (index = 0; index < lt_looping_glow_cache.count; index++)
+	{
+		if (lt_looping_glow_cache.def[index] == definition_index)
+			return lt_looping_glow_cache.result[index] != 0;
+	}
 	name = tag_get_name(definition_index);
-	if (!name)
-		return FALSE;
-	return lt_str_contains_ci(name, "teleport") || lt_str_contains_ci(name, "cinematics\\");
+	matched = name && (lt_str_contains_ci(name, "teleport") || lt_str_contains_ci(name, "cinematics\\"));
+	if (lt_looping_glow_cache.count < LT_LOOPING_GLOW_CACHE_SIZE)
+	{
+		index = lt_looping_glow_cache.count++;
+		lt_looping_glow_cache.def[index] = definition_index;
+		lt_looping_glow_cache.result[index] = (unsigned char)(matched ? 1 : 0);
+	}
+	return matched;
 }
 
 /* an effect's slot for a sprite of it: its own, else made where the effect
@@ -2575,31 +3433,35 @@ static void lt_glow_add(struct lt_glow *glow, real_point3d const *point, real r,
 }
 
 /* the effects' sprites this frame (their glows' sums) */
-static void lt_glows_effects(void)
+static void lt_glows_effects(int want_log)
 {
 	long handle, definition_index, object_index;
 	boolean going;
 	real_point3d position;
 
 	lt_glows.alive_count = lt_glows.effect_count = 0;
-	for (handle = effects_port_next(NONE, &definition_index, &object_index, &going, &position); handle != NONE;
-		handle = effects_port_next(handle, &definition_index, &object_index, &going, &position))
+	if (lt_glows.top > 0 || want_log)
 	{
-		struct lt_glow *glow;
-
-		lt_glows.effect_count++;
-		if (!effects_port_one_time(handle) && !lt_effect_looping_glows(definition_index))
-			continue;
-		/* (an effect on a moving object moves with it) */
-		if ((glow = lt_glow_slot(handle, 0, FALSE)) != NULL)
+		for (handle = effects_port_next(NONE, &definition_index, &object_index, &going, &position); handle != NONE;
+			handle = effects_port_next(handle, &definition_index, &object_index, &going, &position))
 		{
-			glow->place[0] = position.x;
-			glow->place[1] = position.y;
-			glow->place[2] = position.z;
+			struct lt_glow *glow;
+
+			lt_glows.effect_count++;
+			if (!effects_port_one_time(handle) && !lt_effect_looping_glows(definition_index))
+				continue;
+			/* (an effect on a moving object moves with it) */
+			if ((glow = lt_glow_slot(handle, 0, FALSE)) != NULL)
+			{
+				glow->place[0] = position.x;
+				glow->place[1] = position.y;
+				glow->place[2] = position.z;
+			}
+			lt_glows.alive_count++;
 		}
-		lt_glows.alive_count++;
 	}
-	for (handle = particle_data ? data_next_index(particle_data, NONE) : NONE; handle != NONE;
+	if (particle_data && particle_data->valid && particle_data->actual_count > 0)
+	for (handle = data_next_index(particle_data, NONE); handle != NONE;
 		handle = data_next_index(particle_data, handle))
 	{
 		struct lt_glow *glow;
@@ -2611,7 +3473,9 @@ static void lt_glows_effects(void)
 			continue;
 		lt_glow_add(glow, &position, radius, 4.0f * radius * radius, radiance);
 	}
-	for (handle = particle_systems && system_particles ? data_next_index(particle_systems, NONE) : NONE; handle != NONE;
+	if (particle_systems && particle_systems->valid && particle_systems->actual_count > 0 &&
+		system_particles && system_particles->valid && system_particles->actual_count > 0)
+	for (handle = data_next_index(particle_systems, NONE); handle != NONE;
 		handle = data_next_index(particle_systems, handle))
 	{
 		struct lt_glow *glow = lt_glow_effect(lt_system_effect(handle));
@@ -2658,7 +3522,10 @@ static void lt_glows_contrails(void)
 {
 	long contrail_index;
 
-	for (contrail_index = contrail_data && contrail_point_data ? data_next_index(contrail_data, NONE) : NONE;
+	if (!contrail_data || !contrail_data->valid || contrail_data->actual_count <= 0 ||
+		!contrail_point_data || !contrail_point_data->valid || contrail_point_data->actual_count <= 0)
+		return;
+	for (contrail_index = data_next_index(contrail_data, NONE);
 		contrail_index != NONE; contrail_index = data_next_index(contrail_data, contrail_index))
 	{
 		struct contrail_datum const *contrail = datum_get(contrail_data, contrail_index);
@@ -2806,62 +3673,80 @@ static int lt_glows_append(int count, struct lt_input_light const *lights, long 
 	same moment, or a paused game, takes the glows as they are) */
 	if (dt > 0.0f)
 	{
+		int has_sources = (particle_data && particle_data->valid && particle_data->actual_count > 0) ||
+			(particle_systems && particle_systems->valid && particle_systems->actual_count > 0 &&
+			 system_particles && system_particles->valid && system_particles->actual_count > 0) ||
+			(contrail_data && contrail_data->valid && contrail_data->actual_count > 0 &&
+			 contrail_point_data && contrail_point_data->valid && contrail_point_data->actual_count > 0);
+
 		lt_glows.seconds = seconds;
-		lt_glows.lit_count = 0;
-		if (!lt_array_room(&lt_glows.lit, &lt_glows.lit_room, light_count, sizeof(lt_glows.lit[0])))
-			light_count = 0;
-		for (index = 0; index < light_count; index++)
+		if (has_sources || lt_glows.top > 0 || log)
 		{
-			long effect = lt_light_effect(((unsigned long long)lights[index].key[1] << 32) | lights[index].key[0]);
-
-			if (effect != NONE && lt_light_suppresses_particles(&lights[index]))
-				lt_glows.lit[lt_glows.lit_count++] = effect;
-		}
-		qsort(lt_glows.lit, (size_t)lt_glows.lit_count, sizeof(lt_glows.lit[0]), lt_long_order);
-		lt_glows_index();
-		for (index = 0; index < lt_glows.top; index++)
-		{
-			struct lt_glow *glow = &lt_glows.glows[index];
-
-			glow->now_any = FALSE;
-			glow->now_power[0] = glow->now_power[1] = glow->now_power[2] = 0.0f;
-			glow->spread[0] = glow->spread[1] = glow->weight = 0.0;
-			glow->middle[0] = glow->middle[1] = glow->middle[2] = 0.0;
-		}
-		lt_glows_effects();
-		lt_glows_contrails();
-		a = 1.0f - expf(-dt / LT_GLOW_SMOOTH);
-		for (index = 0; index < lt_glows.top; index++)
-		{
-			struct lt_glow *glow = &lt_glows.glows[index];
-			real radius = glow->now_radius;
-			float reach;
-
-			if (glow->handle == NONE)
-				continue;
-			if (glow->kind == 0 && glow->spread[0] > 0.0)
-				radius = (real)sqrt(glow->spread[1] / glow->spread[0]);
-			if (glow->kind != 0 && glow->weight > 0.0)
+			lt_glows.lit_count = 0;
+			if (has_sources)
 			{
-				for (k = 0; k < 3; k++)
-					glow->place[k] = (float)(glow->middle[k] / glow->weight);
+				if (!lt_array_room(&lt_glows.lit, &lt_glows.lit_room, light_count, sizeof(lt_glows.lit[0])))
+					light_count = 0;
+				for (index = 0; index < light_count; index++)
+				{
+					long effect = lt_light_effect(((unsigned long long)lights[index].key[1] << 32) | lights[index].key[0]);
+
+					if (effect != NONE && lt_light_suppresses_particles(&lights[index]))
+						lt_glows.lit[lt_glows.lit_count++] = effect;
+				}
+				if (lt_glows.lit_count > 1)
+					qsort(lt_glows.lit, (size_t)lt_glows.lit_count, sizeof(lt_glows.lit[0]), lt_long_order);
 			}
-			if (glow->now_any)
-				glow->radius = lt_glow_luminance(glow->power) > 0.0f ? glow->radius + (radius - glow->radius) * a : radius;
-			for (k = 0; k < 3; k++)
-				glow->power[k] += (glow->now_power[k] - glow->power[k]) * a;
-			/* (gone: its light under a hundredth of the least, nothing left) */
-			if (!glow->now_any && lt_glow_luminance(glow->power) < 0.01f * LT_GLOW_LEAST)
+			lt_glows_index();
+			for (index = 0; index < lt_glows.top; index++)
 			{
-				glow->handle = NONE;
-				continue;
+				struct lt_glow *glow = &lt_glows.glows[index];
+
+				glow->now_any = FALSE;
+				glow->now_power[0] = glow->now_power[1] = glow->now_power[2] = 0.0f;
+				glow->spread[0] = glow->spread[1] = glow->weight = 0.0;
+				glow->middle[0] = glow->middle[1] = glow->middle[2] = 0.0;
 			}
-			/* (its reach the light it has now: a fading light reaches less, as
-			far as its light is LT_GLOW_LEAST; up to a quarter octave, so its
-			cells in lane D's grid are made again only as it crosses one) */
-			reach = sqrtf(lt_glow_luminance(glow->power) / LT_GLOW_LEAST);
-			reach = reach > 0.0f ? exp2f(ceilf(4.0f * log2f(reach)) / 4.0f) : 0.0f;
-			glow->range = reach > LT_GLOW_RANGE_MOST ? LT_GLOW_RANGE_MOST : reach;
+			lt_glows_effects(log);
+			lt_glows_contrails();
+			if (lt_glows.top > 0)
+			{
+				a = 1.0f - expf(-dt / LT_GLOW_SMOOTH);
+				for (index = 0; index < lt_glows.top; index++)
+				{
+					struct lt_glow *glow = &lt_glows.glows[index];
+					real radius = glow->now_radius;
+					float reach;
+
+					if (glow->handle == NONE)
+						continue;
+					if (glow->kind == 0 && glow->spread[0] > 0.0)
+						radius = (real)sqrt(glow->spread[1] / glow->spread[0]);
+					if (glow->kind != 0 && glow->weight > 0.0)
+					{
+						for (k = 0; k < 3; k++)
+							glow->place[k] = (float)(glow->middle[k] / glow->weight);
+					}
+					if (glow->now_any)
+						glow->radius = lt_glow_luminance(glow->power) > 0.0f ? glow->radius + (radius - glow->radius) * a : radius;
+					for (k = 0; k < 3; k++)
+						glow->power[k] += (glow->now_power[k] - glow->power[k]) * a;
+					/* (gone: its light under a hundredth of the least, nothing left) */
+					if (!glow->now_any && lt_glow_luminance(glow->power) < 0.01f * LT_GLOW_LEAST)
+					{
+						glow->handle = NONE;
+						continue;
+					}
+					/* (its reach the light it has now: a fading light reaches less, as
+					far as its light is LT_GLOW_LEAST; up to a quarter octave, so its
+					cells in lane D's grid are made again only as it crosses one) */
+					reach = sqrtf(lt_glow_luminance(glow->power) / LT_GLOW_LEAST);
+					reach = reach > 0.0f ? exp2f(ceilf(4.0f * log2f(reach)) / 4.0f) : 0.0f;
+					glow->range = reach > LT_GLOW_RANGE_MOST ? LT_GLOW_RANGE_MOST : reach;
+				}
+				while (lt_glows.top > 0 && lt_glows.glows[lt_glows.top - 1].handle == NONE)
+					lt_glows.top--;
+			}
 		}
 	}
 	/* (every one that lights: lane D's grid samples them as it does every
@@ -2998,6 +3883,737 @@ int lt_lights_object_glows(long object_index)
 	return FALSE;
 }
 
+/* ---------- node-attached moving dynamic emitters (First-Principles Pillar #4)
+
+Vehicles and scenery whose authored light strips, cabin lamps, or cockpit
+fixtures glow in shaders without carrying a Halo 'ligh' tag (or whose tag
+lacks interior bay illumination) declare real physical dynamic emitters here
+in bind-pose model space. Each frame, active matching objects transform their
+attached emitters through the live node matrix
+(node_copy * node->runtime_default_inverse_matrix, mirror- and scale-aware),
+apply a small clearance lift along world_dir so shadow rays never self-hit
+the strip housing, and append standard spot/point records into the GPU light
+list sampled by ReSTIR DI and ReGIR.
+
+HALO_LT_ATTACHED_EMITTERS: 0 disables; HALO_LT_ATTACHED_EMITTERS_LOG=1 logs
+active attached emitters once a second. */
+
+/* Must match xgpu_stream.h's enum values (added after XGPU_LT_LIGHT_STILL_SET = 7). */
+#ifndef XGPU_LT_LIGHT_RECTANGLE
+#define XGPU_LT_LIGHT_RECTANGLE 8u
+#endif
+#ifndef XGPU_LT_LIGHT_CAPSULE
+#define XGPU_LT_LIGHT_CAPSULE 9u
+#endif
+
+enum lt_attached_shape
+{
+	LT_ATTACHED_SHAPE_POINT = 0,
+	LT_ATTACHED_SHAPE_DISK = 1,
+	LT_ATTACHED_SHAPE_RECTANGLE = 2,
+	LT_ATTACHED_SHAPE_CAPSULE = 3,
+};
+
+enum
+{
+	LT_ATTACHED_FLAG_SKIP_DEAD = 1u << 0,
+	LT_ATTACHED_FLAG_SKIP_INVISIBLE = 1u << 1,
+	LT_ATTACHED_FLAG_NO_SPECULAR = 1u << 2,
+	LT_ATTACHED_FLAG_EXCLUDE_CRASHED = 1u << 3,
+	LT_ATTACHED_FLAG_ALLOW_SCENERY = 1u << 4,
+	LT_ATTACHED_FLAG_NO_VOLUME = 1u << 5,
+};
+
+/* Standardized physical node-attached emitter descriptor (docs/asset-handoff-spec.md §5):
+- shape: point, disk, rectangle, or capsule.
+- emission_normal (forward) is kept explicitly separate from long_axis (left).
+- full_length and full_width are FULL dimensions in world units (converted once at
+  ingestion to strip_half_len = 0.5 * full_length and half_width = 0.5 * full_width);
+  radius is the sphere/disk/capsule tube radius in world units.
+- power_rgb is total linear RGB flux (flux-normalized across emitter area). */
+struct lt_attached_emitter
+{
+	char const *model_match;
+	char const *node_name;
+	enum lt_attached_shape shape;
+	float local_pos[3];
+	float emission_normal[3];
+	float long_axis[3];
+	float full_length;
+	float full_width;
+	float radius;
+	float power_rgb[3];
+	float reach;
+	float cone_cos_inner;
+	float cone_cos_outer;
+	float hull_clear_offset;
+	unsigned int flags;
+};
+
+#define LT_PELICAN_BAY_FLAGS \
+	(LT_ATTACHED_FLAG_SKIP_DEAD | LT_ATTACHED_FLAG_SKIP_INVISIBLE | \
+	 LT_ATTACHED_FLAG_EXCLUDE_CRASHED | LT_ATTACHED_FLAG_ALLOW_SCENERY | \
+	 LT_ATTACHED_FLAG_NO_VOLUME)
+/* Powered hardware emitter that remains illuminated on corpses too (e.g. Jackal wrist shield
+projector lens in lt/actor_jackal.glsl). Surface-only micro-emitter: excluded from volumetric air. */
+#define LT_JACKAL_PROJECTOR_FLAGS \
+	(LT_ATTACHED_FLAG_SKIP_INVISIBLE | LT_ATTACHED_FLAG_EXCLUDE_CRASHED | \
+	 LT_ATTACHED_FLAG_NO_VOLUME)
+
+/* Pelican R6 interior cabin lights (exact bind-pose model coordinates verified
+against retail vehicles\pelican\pelican mesh and docs/asset-handoff-spec.md §5:
+10 recessed troop-bay ceiling rectangles of full size 0.142 x 0.084 WU along local X/Y,
+5 starboard / 5 port at [0.617 + 0.4*i, +-0.509, 1.315] (i = 0..4), emission normal
+[0, -sign(y)*0.2754, -0.9613], long axis [1, 0, 0], total linear RGB power
+{0.125, 0.117, 0.1045}; plus 1 separate cockpit disk wash at [4.22, 0.0, 1.36]
+inside the canopy volume, total linear RGB power {0.0387, 0.0432, 0.0405}). */
+static struct lt_attached_emitter const lt_attached_emitters[] = {
+	/* Starboard troop-bay recessed cabin light rectangles (y = -0.509, inward +Y / -Z) */
+	{ "vehicles\\pelican\\pelican", NULL, LT_ATTACHED_SHAPE_RECTANGLE,
+		{ 0.617f, -0.509f, 1.315f }, { 0.0f, 0.2754f, -0.9613f }, { 1.0f, 0.0f, 0.0f },
+		0.142f, 0.084f, 0.0f, { 0.125f, 0.117f, 0.1045f }, 5.0f, 0.25f, 0.0f, 0.025f, LT_PELICAN_BAY_FLAGS },
+	{ "vehicles\\pelican\\pelican", NULL, LT_ATTACHED_SHAPE_RECTANGLE,
+		{ 1.017f, -0.509f, 1.315f }, { 0.0f, 0.2754f, -0.9613f }, { 1.0f, 0.0f, 0.0f },
+		0.142f, 0.084f, 0.0f, { 0.125f, 0.117f, 0.1045f }, 5.0f, 0.25f, 0.0f, 0.025f, LT_PELICAN_BAY_FLAGS },
+	{ "vehicles\\pelican\\pelican", NULL, LT_ATTACHED_SHAPE_RECTANGLE,
+		{ 1.417f, -0.509f, 1.315f }, { 0.0f, 0.2754f, -0.9613f }, { 1.0f, 0.0f, 0.0f },
+		0.142f, 0.084f, 0.0f, { 0.125f, 0.117f, 0.1045f }, 5.0f, 0.25f, 0.0f, 0.025f, LT_PELICAN_BAY_FLAGS },
+	{ "vehicles\\pelican\\pelican", NULL, LT_ATTACHED_SHAPE_RECTANGLE,
+		{ 1.817f, -0.509f, 1.315f }, { 0.0f, 0.2754f, -0.9613f }, { 1.0f, 0.0f, 0.0f },
+		0.142f, 0.084f, 0.0f, { 0.125f, 0.117f, 0.1045f }, 5.0f, 0.25f, 0.0f, 0.025f, LT_PELICAN_BAY_FLAGS },
+	{ "vehicles\\pelican\\pelican", NULL, LT_ATTACHED_SHAPE_RECTANGLE,
+		{ 2.217f, -0.509f, 1.315f }, { 0.0f, 0.2754f, -0.9613f }, { 1.0f, 0.0f, 0.0f },
+		0.142f, 0.084f, 0.0f, { 0.125f, 0.117f, 0.1045f }, 5.0f, 0.25f, 0.0f, 0.025f, LT_PELICAN_BAY_FLAGS },
+	/* Port troop-bay recessed cabin light rectangles (y = +0.509, inward -Y / -Z) */
+	{ "vehicles\\pelican\\pelican", NULL, LT_ATTACHED_SHAPE_RECTANGLE,
+		{ 0.617f, 0.509f, 1.315f }, { 0.0f, -0.2754f, -0.9613f }, { 1.0f, 0.0f, 0.0f },
+		0.142f, 0.084f, 0.0f, { 0.125f, 0.117f, 0.1045f }, 5.0f, 0.25f, 0.0f, 0.025f, LT_PELICAN_BAY_FLAGS },
+	{ "vehicles\\pelican\\pelican", NULL, LT_ATTACHED_SHAPE_RECTANGLE,
+		{ 1.017f, 0.509f, 1.315f }, { 0.0f, -0.2754f, -0.9613f }, { 1.0f, 0.0f, 0.0f },
+		0.142f, 0.084f, 0.0f, { 0.125f, 0.117f, 0.1045f }, 5.0f, 0.25f, 0.0f, 0.025f, LT_PELICAN_BAY_FLAGS },
+	{ "vehicles\\pelican\\pelican", NULL, LT_ATTACHED_SHAPE_RECTANGLE,
+		{ 1.417f, 0.509f, 1.315f }, { 0.0f, -0.2754f, -0.9613f }, { 1.0f, 0.0f, 0.0f },
+		0.142f, 0.084f, 0.0f, { 0.125f, 0.117f, 0.1045f }, 5.0f, 0.25f, 0.0f, 0.025f, LT_PELICAN_BAY_FLAGS },
+	{ "vehicles\\pelican\\pelican", NULL, LT_ATTACHED_SHAPE_RECTANGLE,
+		{ 1.817f, 0.509f, 1.315f }, { 0.0f, -0.2754f, -0.9613f }, { 1.0f, 0.0f, 0.0f },
+		0.142f, 0.084f, 0.0f, { 0.125f, 0.117f, 0.1045f }, 5.0f, 0.25f, 0.0f, 0.025f, LT_PELICAN_BAY_FLAGS },
+	{ "vehicles\\pelican\\pelican", NULL, LT_ATTACHED_SHAPE_RECTANGLE,
+		{ 2.217f, 0.509f, 1.315f }, { 0.0f, -0.2754f, -0.9613f }, { 1.0f, 0.0f, 0.0f },
+		0.142f, 0.084f, 0.0f, { 0.125f, 0.117f, 0.1045f }, 5.0f, 0.25f, 0.0f, 0.025f, LT_PELICAN_BAY_FLAGS },
+	/* Separate cockpit overhead dome / avionics console disk wash inside canopy volume */
+	{ "vehicles\\pelican\\pelican", NULL, LT_ATTACHED_SHAPE_DISK,
+		{ 4.22f, 0.0f, 1.36f }, { 0.35f, 0.0f, -0.9367f }, { 0.0f, 1.0f, 0.0f },
+		0.0f, 0.0f, 0.045f, { 0.0387f, 0.0432f, 0.0405f }, 2.4f, 0.35f, 0.05f, 0.020f, LT_PELICAN_BAY_FLAGS },
+	/* Covenant Jackal wrist shield projector orb (lt/actor_jackal.glsl glowing red emitter lens &
+	ring on node "frame shield", bind-pose coordinates verified from retail characters\jackal\jackal
+	"shield light" marker & node 26 default inverse matrix). Stays lit on dead Jackals too so
+	the glowing red wrist orb casts realistic inverse-square crimson light onto dark sand/floors. */
+	{ "characters\\jackal\\jackal", "frame shield", LT_ATTACHED_SHAPE_POINT,
+		{ -0.0490f, -0.2430f, 0.3623f }, { -0.9860f, -0.0628f, -0.1524f }, { 0.0f, 0.0f, 0.0f },
+		0.0f, 0.0f, 0.045f, { 0.140f, 0.012f, 0.003f }, 2.8f, -1.0f, -1.0f, 0.030f, LT_JACKAL_PROJECTOR_FLAGS },
+};
+
+#define LT_ATTACHED_EMITTER_COUNT ((int)(sizeof(lt_attached_emitters) / sizeof(lt_attached_emitters[0])))
+#define LT_ATTACHED_DEF_CACHE_SIZE 128
+#define LT_ATTACHED_DEF_MAX_MATCHES 24
+#define LT_ATTACHED_ACTIVE_MAX 128
+#define LT_ATTACHED_CAMERA_RANGE 120.0f
+
+struct lt_attached_def_entry
+{
+	long definition_index;
+	short match_count;
+	unsigned char emitter_indices[LT_ATTACHED_DEF_MAX_MATCHES];
+	short node_indices[LT_ATTACHED_DEF_MAX_MATCHES];
+};
+
+static struct
+{
+	void const *scenario;
+	void const *tag_instances;
+	long tag_count;
+	int scanned;
+	int has_any_def;
+	unsigned long matched_mask;
+	int count;
+	struct lt_attached_def_entry entries[LT_ATTACHED_DEF_CACHE_SIZE];
+	/* per-tick active matching object list (rebuilt only when object table changes) */
+	int active_valid;
+	long active_tick;
+	short active_obj_count, active_obj_actual, active_obj_next_id, active_obj_free;
+	int active_count;
+	long active_objects[LT_ATTACHED_ACTIVE_MAX];
+	short active_def_indices[LT_ATTACHED_ACTIVE_MAX];
+	double said;
+} lt_attached_cache;
+
+static void lt_attached_cache_invalidate(void)
+{
+	lt_attached_cache.scenario = NULL;
+	lt_attached_cache.tag_instances = NULL;
+	lt_attached_cache.tag_count = 0;
+	lt_attached_cache.scanned = 0;
+	lt_attached_cache.has_any_def = 0;
+	lt_attached_cache.matched_mask = 0u;
+	lt_attached_cache.count = 0;
+	lt_attached_cache.active_valid = 0;
+	lt_attached_cache.active_count = 0;
+}
+
+static boolean lt_attached_finite(float x)
+{
+	return x == x && x >= -1.0e30f && x <= 1.0e30f;
+}
+
+static boolean lt_path_contains_ci(char const *haystack, char const *needle)
+{
+	char const *p;
+
+	if (!haystack || !needle || !*needle)
+		return FALSE;
+	for (p = haystack; *p; p++)
+	{
+		char const *a = p;
+		char const *b = needle;
+
+		while (*a && *b)
+		{
+			unsigned char ca = (unsigned char)*a;
+			unsigned char cb = (unsigned char)*b;
+
+			if (ca == '/')
+				ca = '\\';
+			else if (ca >= 'A' && ca <= 'Z')
+				ca = (unsigned char)(ca + ('a' - 'A'));
+			if (cb == '/')
+				cb = '\\';
+			else if (cb >= 'A' && cb <= 'Z')
+				cb = (unsigned char)(cb + ('a' - 'A'));
+			if (ca != cb)
+				break;
+			a++;
+			b++;
+		}
+		if (!*b)
+			return TRUE;
+	}
+	return FALSE;
+}
+
+static boolean lt_str_eq_ci(char const *a, char const *b)
+{
+	if (!a || !b)
+		return FALSE;
+	while (*a && *b)
+	{
+		unsigned char ca = (unsigned char)*a;
+		unsigned char cb = (unsigned char)*b;
+
+		if (ca >= 'A' && ca <= 'Z')
+			ca = (unsigned char)(ca + ('a' - 'A'));
+		if (cb >= 'A' && cb <= 'Z')
+			cb = (unsigned char)(cb + ('a' - 'A'));
+		if (ca != cb)
+			return FALSE;
+		a++;
+		b++;
+	}
+	return *a == '\0' && *b == '\0';
+}
+
+static short lt_attached_resolve_node(struct model const *model, char const *node_name)
+{
+	short index;
+
+	if (!model || !model->nodes.address || model->nodes.count <= 0)
+		return 0;
+	if (!node_name || !*node_name)
+		return 0;
+	for (index = 0; index < model->nodes.count; index++)
+	{
+		struct model_node const *node = TAG_BLOCK_GET_ELEMENT(&model->nodes, index, struct model_node);
+
+		if (node && lt_str_eq_ci(node->name, node_name))
+			return index;
+	}
+	return 0;
+}
+
+static int lt_attached_match_def(long definition_index, struct lt_attached_def_entry *entry)
+{
+	struct object_definition const *object_def;
+	struct model const *model;
+	char const *obj_name;
+	char const *model_name = NULL;
+	boolean is_wreck;
+	int i;
+
+	entry->definition_index = definition_index;
+	entry->match_count = 0;
+	obj_name = tag_get_name(definition_index);
+	object_def = (struct object_definition const *)tag_get(OBJECT_DEFINITION_TAG, definition_index);
+	if (object_def && object_def->object.model.index != NONE)
+		model_name = tag_get_name(object_def->object.model.index);
+	model = lt_object_model_get(definition_index);
+	is_wreck = lt_path_contains_ci(obj_name, "crashed") || lt_path_contains_ci(obj_name, "wreck") ||
+		lt_path_contains_ci(obj_name, "destroyed") || lt_path_contains_ci(model_name, "crashed") ||
+		lt_path_contains_ci(model_name, "wreck") || lt_path_contains_ci(model_name, "destroyed");
+	for (i = 0; i < LT_ATTACHED_EMITTER_COUNT && entry->match_count < LT_ATTACHED_DEF_MAX_MATCHES; i++)
+	{
+		struct lt_attached_emitter const *em = &lt_attached_emitters[i];
+		boolean matched = FALSE;
+
+		if ((em->flags & LT_ATTACHED_FLAG_EXCLUDE_CRASHED) && is_wreck)
+			continue;
+		if (model_name && lt_path_contains_ci(model_name, em->model_match))
+			matched = TRUE;
+		else if (!model_name && obj_name && lt_path_contains_ci(obj_name, em->model_match))
+			matched = TRUE;
+		if (!matched)
+			continue;
+		entry->emitter_indices[entry->match_count] = (unsigned char)i;
+		entry->node_indices[entry->match_count] = lt_attached_resolve_node(model, em->node_name);
+		entry->match_count++;
+	}
+	return entry->match_count;
+}
+
+/* Scan the loaded scenario's vehicle & scenery tags once per map load so maps
+with zero matching definitions (Blood Gulch, Pillar of Autumn, etc.) early-out
+in O(1) without walking object_header_data on every 120 Hz frame. */
+static void lt_attached_prepare_scenario(void)
+{
+	void const *scenario = global_scenario_try_and_get();
+	long tag_i;
+
+	if (lt_attached_cache.scanned &&
+		lt_attached_cache.scenario == scenario &&
+		lt_attached_cache.tag_instances == (void const *)global_tag_instances &&
+		lt_attached_cache.tag_count == global_tag_count)
+		return;
+	lt_attached_cache_invalidate();
+	lt_attached_cache.scenario = scenario;
+	lt_attached_cache.tag_instances = (void const *)global_tag_instances;
+	lt_attached_cache.tag_count = global_tag_count;
+	lt_attached_cache.scanned = 1;
+	if (!scenario || !global_tag_instances || global_tag_count <= 0)
+		return;
+	for (tag_i = 0; tag_i < global_tag_count && lt_attached_cache.count < LT_ATTACHED_DEF_CACHE_SIZE; tag_i++)
+	{
+		struct cache_file_tag_instance const *ti = &global_tag_instances[tag_i];
+		struct lt_attached_def_entry candidate;
+
+		if (!ti->base_address)
+			continue;
+		if (ti->group_tag != 'vehi' && ti->group_tag != 'scen' && ti->group_tag != 'bipd')
+			continue;
+		if (lt_attached_match_def(ti->tag_index, &candidate) > 0)
+		{
+			lt_attached_cache.entries[lt_attached_cache.count++] = candidate;
+			lt_attached_cache.has_any_def = 1;
+			if (ti->group_tag == 'vehi')
+				lt_attached_cache.matched_mask |= _object_mask_vehicle;
+			else if (ti->group_tag == 'bipd')
+				lt_attached_cache.matched_mask |= _object_mask_biped;
+			else
+				lt_attached_cache.matched_mask |= _object_mask_scenery;
+		}
+	}
+}
+
+static int lt_attached_find_matched_def(long definition_index)
+{
+	int i;
+
+	for (i = 0; i < lt_attached_cache.count; i++)
+	{
+		if (lt_attached_cache.entries[i].definition_index == definition_index)
+			return i;
+	}
+	return -1;
+}
+
+static int lt_attached_emitters_append(int count)
+{
+	static int on = -1, log = -1;
+	unsigned int sky;
+	int emitted = 0, objects_matched = 0, a_idx;
+	real_point3d cam = render.camera.position;
+
+	if (on < 0)
+	{
+		on = lt_switch("HALO_LT_ATTACHED_EMITTERS") != 0;
+		log = lt_switch("HALO_LT_ATTACHED_EMITTERS_LOG") > 0;
+	}
+	if (!on || LT_ATTACHED_EMITTER_COUNT <= 0)
+		return count;
+	lt_attached_prepare_scenario();
+	if (!lt_attached_cache.has_any_def || !object_header_data || !object_header_data->valid)
+	{
+		if (log)
+		{
+			double seconds = ((double)game_time_get() + (double)game_time_get_tick_fraction()) / (double)TICKS_PER_SECOND;
+
+			if (seconds < lt_attached_cache.said || seconds - lt_attached_cache.said >= 1.0)
+			{
+				platform_log("lt lights: attached emitters: 0 objects, 0 lights emitted");
+				lt_attached_cache.said = seconds;
+			}
+		}
+		return count;
+	}
+	/* Refresh active matching object handles only when object_header_data changes
+	(at most once per 30 Hz tick); live node matrices still evaluate at full 120+ Hz. */
+	{
+		long now_ticks = game_time_get();
+
+		if (!lt_attached_cache.active_valid ||
+			now_ticks < lt_attached_cache.active_tick ||
+			lt_attached_cache.active_obj_count != object_header_data->count ||
+			lt_attached_cache.active_obj_actual != object_header_data->actual_count ||
+			lt_attached_cache.active_obj_next_id != object_header_data->next_identifier ||
+			lt_attached_cache.active_obj_free != object_header_data->first_free_absolute_index)
+		{
+			struct object_iterator iterator;
+			struct object_datum *obj;
+
+			lt_attached_cache.active_count = 0;
+			object_iterator_new(&iterator, lt_attached_cache.matched_mask, 0);
+			while ((obj = object_iterator_next(&iterator)) != NULL)
+			{
+				int def_idx = lt_attached_find_matched_def(obj->definition_index);
+
+				if (def_idx < 0)
+					continue;
+				if (lt_attached_cache.active_count < LT_ATTACHED_ACTIVE_MAX)
+				{
+					lt_attached_cache.active_objects[lt_attached_cache.active_count] = iterator.index;
+					lt_attached_cache.active_def_indices[lt_attached_cache.active_count] = (short)def_idx;
+					lt_attached_cache.active_count++;
+				}
+			}
+			lt_attached_cache.active_valid = 1;
+			lt_attached_cache.active_tick = now_ticks;
+			lt_attached_cache.active_obj_count = object_header_data->count;
+			lt_attached_cache.active_obj_actual = object_header_data->actual_count;
+			lt_attached_cache.active_obj_next_id = object_header_data->next_identifier;
+			lt_attached_cache.active_obj_free = object_header_data->first_free_absolute_index;
+		}
+	}
+	if (lt_attached_cache.active_count <= 0)
+	{
+		if (log)
+		{
+			double seconds = ((double)game_time_get() + (double)game_time_get_tick_fraction()) / (double)TICKS_PER_SECOND;
+
+			if (seconds < lt_attached_cache.said || seconds - lt_attached_cache.said >= 1.0)
+			{
+				platform_log("lt lights: attached emitters: 0 objects, 0 lights emitted");
+				lt_attached_cache.said = seconds;
+			}
+		}
+		return count;
+	}
+	sky = lt_lights_real_sky() ? XGPU_LT_LIGHT_REAL_SKY : 0u;
+	for (a_idx = 0; a_idx < lt_attached_cache.active_count; a_idx++)
+	{
+		long object_index = lt_attached_cache.active_objects[a_idx];
+		struct object_datum *object = (struct object_datum *)object_try_and_get(object_index);
+		struct lt_attached_def_entry const *def_entry =
+			&lt_attached_cache.entries[lt_attached_cache.active_def_indices[a_idx]];
+		struct model const *model;
+		boolean is_scenery, is_dead, is_invisible, is_mirrored;
+		float dx, dy, dz, max_d;
+		short cached_node = NONE;
+		real_matrix4x3 world_from_model;
+		int m;
+
+		if (!object || object->object.node_matrices.size <= 0)
+			continue;
+		if (TEST_FLAG(object->object.flags, _object_outside_of_map_bit))
+			continue;
+		dx = object->object.bounding_sphere_center.x - cam.x;
+		dy = object->object.bounding_sphere_center.y - cam.y;
+		dz = object->object.bounding_sphere_center.z - cam.z;
+		max_d = LT_ATTACHED_CAMERA_RANGE + object->object.bounding_sphere_radius;
+		if (dx * dx + dy * dy + dz * dz > max_d * max_d)
+			continue;
+		model = lt_object_model_get(object->definition_index);
+		if (!model || !model->nodes.address || model->nodes.count <= 0)
+			continue;
+		is_scenery = (object->object.type == _object_type_scenery);
+		is_dead = TEST_FLAG(object->object.damage_flags, _object_dead_bit);
+		is_invisible = TEST_FLAG(object->object.flags, _object_invisible_bit);
+		is_mirrored = TEST_FLAG(object->object.flags, _object_mirrored_bit);
+		if (!lt_records_room(count + def_entry->match_count))
+			break;
+		objects_matched++;
+		for (m = 0; m < def_entry->match_count; m++)
+		{
+			unsigned int table_idx = (unsigned int)def_entry->emitter_indices[m];
+			struct lt_attached_emitter const *em = &lt_attached_emitters[table_idx];
+			short node_index = def_entry->node_indices[m];
+			real_point3d local_pos, world_pos;
+			real_vector3d local_dir, world_dir, local_long, world_long, left, up;
+			float scale, dir_len2, long_len2, dot_ld, peak_power, inv_peak;
+			boolean has_dir;
+			struct xgpu_stream_lt_light *out;
+
+			if (is_scenery && !(em->flags & LT_ATTACHED_FLAG_ALLOW_SCENERY))
+				continue;
+			if ((em->flags & LT_ATTACHED_FLAG_SKIP_DEAD) && is_dead)
+				continue;
+			if ((em->flags & LT_ATTACHED_FLAG_SKIP_INVISIBLE) && is_invisible)
+				continue;
+			if (node_index != cached_node)
+			{
+				struct model_node const *node;
+				real_matrix4x3 const *node_matrix;
+				real_matrix4x3 node_copy;
+
+				if (!VALID_INDEX(node_index, model->nodes.count) || !object_has_node(object_index, node_index))
+					continue;
+				node = TAG_BLOCK_GET_ELEMENT(&model->nodes, node_index, struct model_node);
+				node_matrix = object_get_node_matrix(object_index, node_index);
+				if (!node || !node_matrix)
+					continue;
+				node_copy = *node_matrix;
+				if (is_mirrored)
+					negate_vector3d(&node_copy.left, &node_copy.left);
+				matrix4x3_multiply(&node_copy, &node->runtime_default_inverse_matrix, &world_from_model);
+				cached_node = node_index;
+			}
+			local_pos.x = em->local_pos[0];
+			local_pos.y = em->local_pos[1];
+			local_pos.z = em->local_pos[2];
+			matrix4x3_transform_point(&world_from_model, &local_pos, &world_pos);
+			scale = world_from_model.scale > 0.0f ? world_from_model.scale : 1.0f;
+			if (scale < 0.1f)
+				scale = 0.1f;
+			else if (scale > 4.0f)
+				scale = 4.0f;
+
+			dir_len2 = em->emission_normal[0] * em->emission_normal[0] +
+				em->emission_normal[1] * em->emission_normal[1] +
+				em->emission_normal[2] * em->emission_normal[2];
+			long_len2 = em->long_axis[0] * em->long_axis[0] +
+				em->long_axis[1] * em->long_axis[1] +
+				em->long_axis[2] * em->long_axis[2];
+			has_dir = FALSE;
+			world_dir.i = world_dir.j = world_dir.k = 0.0f;
+			left.i = 1.0f; left.j = 0.0f; left.k = 0.0f;
+			up.i = 0.0f; up.j = 1.0f; up.k = 0.0f;
+
+			if (dir_len2 > 1.0e-6f)
+			{
+				local_dir.i = em->emission_normal[0];
+				local_dir.j = em->emission_normal[1];
+				local_dir.k = em->emission_normal[2];
+				matrix4x3_transform_vector(&world_from_model, &local_dir, &world_dir);
+				if (normalize3d(&world_dir) > 1.0e-5f)
+					has_dir = TRUE;
+			}
+			if (em->shape == LT_ATTACHED_SHAPE_CAPSULE)
+			{
+				/* Capsule: long_axis (left) is primary; emission_normal (forward) is optional. */
+				if (!(long_len2 > 1.0e-6f))
+					continue;
+				local_long.i = em->long_axis[0];
+				local_long.j = em->long_axis[1];
+				local_long.k = em->long_axis[2];
+				matrix4x3_transform_vector(&world_from_model, &local_long, &left);
+				if (!(normalize3d(&left) > 1.0e-5f))
+					continue;
+				if (has_dir)
+				{
+					dot_ld = dot_product3d(&world_dir, &left);
+					world_dir.i -= left.i * dot_ld;
+					world_dir.j -= left.j * dot_ld;
+					world_dir.k -= left.k * dot_ld;
+					if (!(normalize3d(&world_dir) > 1.0e-5f))
+					{
+						world_dir.i = world_dir.j = world_dir.k = 0.0f;
+						has_dir = FALSE;
+					}
+				}
+				if (has_dir)
+				{
+					cross_product3d(&left, &world_dir, &up);
+					if (!(normalize3d(&up) > 1.0e-5f))
+						continue;
+				}
+				else
+				{
+					real_vector3d ref;
+
+					if (fabsf(left.k) < 0.9f)
+					{
+						ref.i = 0.0f;
+						ref.j = 0.0f;
+						ref.k = 1.0f;
+					}
+					else
+					{
+						ref.i = 1.0f;
+						ref.j = 0.0f;
+						ref.k = 0.0f;
+					}
+					cross_product3d(&left, &ref, &up);
+					if (!(normalize3d(&up) > 1.0e-5f))
+						continue;
+				}
+			}
+			else if (em->shape == LT_ATTACHED_SHAPE_DISK || em->shape == LT_ATTACHED_SHAPE_RECTANGLE)
+			{
+				/* Directional finite-area emitters (disk / rectangle): emission_normal (forward)
+				and long_axis (left) are orthonormalized with up = left x forward. */
+				if (!has_dir)
+					continue;
+				if (long_len2 > 1.0e-6f)
+				{
+					local_long.i = em->long_axis[0];
+					local_long.j = em->long_axis[1];
+					local_long.k = em->long_axis[2];
+					matrix4x3_transform_vector(&world_from_model, &local_long, &world_long);
+					dot_ld = dot_product3d(&world_long, &world_dir);
+					left.i = world_long.i - world_dir.i * dot_ld;
+					left.j = world_long.j - world_dir.j * dot_ld;
+					left.k = world_long.k - world_dir.k * dot_ld;
+				}
+				else
+				{
+					left.i = left.j = left.k = 0.0f;
+				}
+				if (!(normalize3d(&left) > 1.0e-5f))
+				{
+					real_vector3d ref;
+
+					if (fabsf(world_dir.k) < 0.9f)
+					{
+						ref.i = 0.0f;
+						ref.j = 0.0f;
+						ref.k = 1.0f;
+					}
+					else
+					{
+						ref.i = 1.0f;
+						ref.j = 0.0f;
+						ref.k = 0.0f;
+					}
+					cross_product3d(&world_dir, &ref, &left);
+					if (!(normalize3d(&left) > 1.0e-5f))
+						continue;
+				}
+				cross_product3d(&left, &world_dir, &up);
+				if (!(normalize3d(&up) > 1.0e-5f))
+					continue;
+			}
+
+			if (em->hull_clear_offset > 0.0f && has_dir)
+			{
+				float lift = em->hull_clear_offset * scale;
+
+				world_pos.x += world_dir.i * lift;
+				world_pos.y += world_dir.j * lift;
+				world_pos.z += world_dir.k * lift;
+			}
+			if (!lt_attached_finite(world_pos.x) || !lt_attached_finite(world_pos.y) ||
+				!lt_attached_finite(world_pos.z) || !lt_attached_finite(world_dir.i) ||
+				!lt_attached_finite(world_dir.j) || !lt_attached_finite(world_dir.k) ||
+				!lt_attached_finite(left.i) || !lt_attached_finite(left.j) || !lt_attached_finite(left.k) ||
+				!lt_attached_finite(up.i) || !lt_attached_finite(up.j) || !lt_attached_finite(up.k))
+				continue;
+
+			out = &lt.lights[count++];
+			memset(out, 0, sizeof(*out));
+			out->id[0] = (unsigned int)object_index;
+			out->id[1] = ((unsigned int)XGPU_LT_LIGHT_SOURCE_ATTACHED << 24) | (table_idx & 0xffffffu);
+			out->flags = sky |
+				((em->flags & LT_ATTACHED_FLAG_NO_SPECULAR) ? XGPU_LT_LIGHT_NO_SPECULAR : 0u) |
+				((em->flags & LT_ATTACHED_FLAG_NO_VOLUME) ? XGPU_LT_LIGHT_NO_VOLUME : 0u);
+			/* Keep object/owner unset so the vehicle's own interior surfaces receive light
+			and its opaque hull, bulkheads, and benches cast watertight physical shadows. */
+			out->object = 0xffffffffu;
+			out->owner = 0u;
+			out->gel_slot = -1;
+			out->gel_tag = -1;
+			out->position[0] = out->emitter[0] = world_pos.x;
+			out->position[1] = out->emitter[1] = world_pos.y;
+			out->position[2] = out->emitter[2] = world_pos.z;
+			out->forward[0] = world_dir.i;
+			out->forward[1] = world_dir.j;
+			out->forward[2] = world_dir.k;
+			out->up[0] = up.i;
+			out->up[1] = up.j;
+			out->up[2] = up.k;
+			out->left[0] = left.i;
+			out->left[1] = left.j;
+			out->left[2] = left.k;
+			out->range = em->reach * scale;
+
+			/* Convert full dimensions (WU) to half-extents once here. */
+			if (em->shape == LT_ATTACHED_SHAPE_RECTANGLE)
+			{
+				out->kind = XGPU_LT_LIGHT_RECTANGLE;
+				out->emitter_radius = 0.5f * em->full_width * scale;
+				out->gel_width = 0.5f * em->full_length * scale;
+				out->cone_inner = em->cone_cos_inner;
+				out->cone_outer = em->cone_cos_outer;
+			}
+			else if (em->shape == LT_ATTACHED_SHAPE_CAPSULE)
+			{
+				out->kind = XGPU_LT_LIGHT_CAPSULE;
+				out->emitter_radius = em->radius * scale;
+				out->gel_width = 0.5f * em->full_length * scale;
+				out->cone_inner = has_dir ? em->cone_cos_inner : -1.0f;
+				out->cone_outer = has_dir ? em->cone_cos_outer : -1.0f;
+			}
+			else if (em->shape == LT_ATTACHED_SHAPE_DISK)
+			{
+				out->kind = XGPU_LT_LIGHT_SPOT;
+				out->emitter_radius = em->radius * scale;
+				out->gel_width = 0.0f;
+				out->cone_inner = em->cone_cos_inner;
+				out->cone_outer = em->cone_cos_outer;
+			}
+			else
+			{
+				out->kind = XGPU_LT_LIGHT_POINT;
+				out->emitter_radius = em->radius * scale;
+				out->gel_width = 0.0f;
+				out->cone_inner = -1.0f;
+				out->cone_outer = -1.0f;
+			}
+
+			out->power_scale = 0.0f;
+			out->power[0] = em->power_rgb[0];
+			out->power[1] = em->power_rgb[1];
+			out->power[2] = em->power_rgb[2];
+			peak_power = em->power_rgb[0];
+			if (em->power_rgb[1] > peak_power)
+				peak_power = em->power_rgb[1];
+			if (em->power_rgb[2] > peak_power)
+				peak_power = em->power_rgb[2];
+			inv_peak = peak_power > 0.0f ? 1.0f / peak_power : 0.0f;
+			out->color[0] = em->power_rgb[0] * inv_peak;
+			out->color[1] = em->power_rgb[1] * inv_peak;
+			out->color[2] = em->power_rgb[2] * inv_peak;
+			emitted++;
+		}
+	}
+	if (log)
+	{
+		double seconds = ((double)game_time_get() + (double)game_time_get_tick_fraction()) / (double)TICKS_PER_SECOND;
+
+		if (seconds < lt_attached_cache.said || seconds - lt_attached_cache.said >= 1.0)
+		{
+			platform_log("lt lights: attached emitters: %d objects, %d lights emitted", objects_matched, emitted);
+			lt_attached_cache.said = seconds;
+		}
+	}
+	return count;
+}
+
 
 
 /* whether the inputs ride in the stream (xgpu_stream.h's LT_INPUTS): while
@@ -3073,9 +4689,14 @@ static void lt_lights_frame_timed(struct halo_dynamic_light const *lights, unsig
 	in->has_falloff = halo_dynamic_lights_falloff(in->falloff, LT_INPUTS_FALLOFF);
 	lt_gather_default(in);
 	in->bytes = (unsigned int)(sizeof(*in) + in->light_count * sizeof(*in_lights) + in->lamp_count * sizeof(*in_lamps));
-	if (!lt_records_room(LT_LIGHTS_BUILD_MOST(in)))
-		return;
-	written = lt_lights_build_list(in, in_lights, lt.lights, LT_LIGHTS_BUILD_MOST(in));
+	{
+		int build_most = lt_lights_build_most(in, in_lights);
+
+		if (!lt_records_room(build_most))
+			return;
+		written = lt_lights_build_cached(in, in_lights, lt.lights, build_most, &lt.falloff_cache);
+		lt_orthonormalize_spot_frames(lt.lights, written);
+	}
 	lt.frame++;
 	if (lt_inputs_sent())
 		xgpu_backend_lt_inputs(in, in->bytes, window, lt.frame);
@@ -3106,6 +4727,7 @@ static void lt_lights_frame_timed(struct halo_dynamic_light const *lights, unsig
 			total = lt_still_append(lt.lights, total, total + still_room);
 	}
 	total = lt_glows_append(total, in_lights, in->light_count);
+	total = lt_attached_emitters_append(total);
 	if (lt_records_room(total + in->lamp_count))
 		total = lt_lights_build_lamps(in, in_lamps, lt.lights, total, total + in->lamp_count);
 	xgpu_backend_lt_lights(lt.lights, total, window, lt.frame);

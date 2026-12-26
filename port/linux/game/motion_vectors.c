@@ -45,6 +45,7 @@ feed's, or a multisampled view (the front end's).
 #include "lt_lights.h"
 #include "motion_vectors.h"
 #include "photo_mode.h"
+#include "theater_cinema.h"
 
 #include <math.h>
 #include <stdlib.h>
@@ -52,6 +53,7 @@ feed's, or a multisampled view (the front end's).
 
 const char *config_string(const char *name);
 unsigned long halo_gpu_settings_taken(void);
+int halo_temporal_upscale_drawn(void);
 int halo_temporal_dlss_drawn(void);
 
 /* an object's nodes as the vertex shader has them (three registers each) */
@@ -68,6 +70,7 @@ struct motion_object
 	where it has them */
 	unsigned long frame;
 	boolean history;
+	boolean moved;
 	motion_node *current, *previous;
 };
 
@@ -75,6 +78,9 @@ struct motion_window
 {
 	/* the frame its camera is of (0 none) */
 	unsigned long frame;
+	unsigned long settings_gen;
+	int jitter_phases;
+	int technique;
 	real world_to_view[4][3];
 	real projection[4][4];
 	real_point3d position;
@@ -118,7 +124,7 @@ int motion_vectors_technique(void)
 {
 	unsigned long changes = halo_gpu_settings_taken();
 
-	if (photo_mode_pt_native())
+	if (photo_mode_pt_native() || theater_cinema_pt_native())
 		return 0;
 
 	if (!motion_vectors.read || motion_vectors.read_at != changes)
@@ -130,9 +136,10 @@ int motion_vectors_technique(void)
 		motion_vectors.technique = !setting ? 0 : !strcmp(setting, "fsr") ? 1 : !strcmp(setting, "dlss") ? 2 :
 			!strcmp(setting, "metalfx") ? 3 : 0;
 	}
-	/* ("dlss" where the renderer has no DLSS, "metalfx" where it has no
-	MetalFX: off, no motion or jitter) */
-	if ((motion_vectors.technique == 2 && !halo_temporal_dlss_drawn()) ||
+	/* ("fsr" where the renderer has no AMD FSR 4, "dlss" where it has no
+	DLSS, "metalfx" where it has no MetalFX: off, no motion or jitter) */
+	if ((motion_vectors.technique == 1 && !halo_temporal_upscale_drawn()) ||
+		(motion_vectors.technique == 2 && !halo_temporal_dlss_drawn()) ||
 		(motion_vectors.technique == 3 && !halo_temporal_metalfx_drawn()))
 		return 0;
 	return motion_vectors.technique;
@@ -300,6 +307,8 @@ boolean motion_vectors_window_begin(short local_player_index, boolean eligible, 
 	technique, at the technique's place or else the tone map's, so its
 	draws jittered and its objects' motion drawn as a technique's) */
 	int reconstructed = halo_motion_ray_reconstructed();
+	unsigned long settings_gen = halo_gpu_settings_taken();
+	int jitter_phases = halo_motion_jitter_phases();
 
 	motion_vectors.active = FALSE;
 	motion_vectors.drawing = NULL;
@@ -313,12 +322,18 @@ boolean motion_vectors_window_begin(short local_player_index, boolean eligible, 
 	}
 	if (technique || reconstructed)
 		motion_vectors_jitter(motion_vectors.frame, &jitter_x, &jitter_y);
+	else if (!photo_mode_dof_jitter(&jitter_x, &jitter_y))
+		theater_cinema_dof_jitter(&jitter_x, &jitter_y);
 	if (!halo_motion_window(technique || reconstructed ? TRUE : HALO_MOTION_PREVIOUS, jitter_x, jitter_y))
 		return FALSE;
 	slot = &motion_vectors.windows[local_player_index];
 	window_camera(&motion_vectors.now, camera, frustum);
+	motion_vectors.now.settings_gen = settings_gen;
+	motion_vectors.now.jitter_phases = jitter_phases;
+	motion_vectors.now.technique = technique;
 	motion_vectors.history = slot->frame && slot->frame + 1 == motion_vectors.frame &&
-		!camera_cut(slot, &motion_vectors.now);
+		slot->settings_gen == settings_gen && slot->jitter_phases == jitter_phases &&
+		slot->technique == technique && !camera_cut(slot, &motion_vectors.now);
 	/* (none before: the frame before's camera this frame's) */
 	motion_vectors.before = motion_vectors.history ? *slot : motion_vectors.now;
 	*slot = motion_vectors.now;
@@ -377,6 +392,8 @@ void motion_vectors_projection(real const (*constants)[4])
 			previous[column][row] = (float)sum;
 		}
 	}
+	if (!memcmp(previous, constants, sizeof(previous)))
+		return;
 	halo_motion_previous_constants(-96, (float const (*)[4])previous, 4);
 }
 
@@ -614,6 +631,7 @@ void motion_vectors_model_nodes_packed(real_matrix4x3 const *nodes, short count,
 	{
 		entry->history = FALSE;
 	}
+	entry->moved = FALSE;
 	entry->id = id;
 	entry->kind = motion_vectors.named_kind;
 	entry->count = count;
@@ -633,6 +651,8 @@ void motion_vectors_model_nodes_packed(real_matrix4x3 const *nodes, short count,
 
 		if (dx * dx + dy * dy + dz * dz > MOTION_TELEPORT_DISTANCE * MOTION_TELEPORT_DISTANCE)
 			entry->history = FALSE;
+		else
+			entry->moved = memcmp(entry->current, entry->previous, (size_t)count * sizeof(motion_node)) != 0;
 	}
 	motion_vectors.drawing = entry;
 	motion_vectors.drawing_nodes = nodes;
@@ -645,17 +665,34 @@ void motion_vectors_skinning(real_matrix4x3 const *nodes, unsigned char const *p
 	float previous[MOTION_NODES * 3][4];
 	short node;
 
-	/* (an object of no history moves with the camera: its registers this
-	frame's, as the front end keeps them) */
-	if (!motion_vectors.active || !entry || !entry->history || nodes != motion_vectors.drawing_nodes || count <= 0)
+	/* (an object of no history or whose nodes did not change since the frame
+	before moves with the camera: its previous registers already match this
+	frame's, mirrored by the backend on SetVertexShaderConstant) */
+	if (!motion_vectors.active || !entry || !entry->history || !entry->moved ||
+		nodes != motion_vectors.drawing_nodes || count <= 0)
 		return;
 	if (count > MOTION_NODES)
 		count = MOTION_NODES;
+	if (!palette)
+	{
+		short first = 0, last = count;
+
+		if (count > entry->count)
+			return;
+		while (first < last && !memcmp(entry->current[first], entry->previous[first], sizeof(motion_node)))
+			first++;
+		while (last > first && !memcmp(entry->current[last - 1], entry->previous[last - 1], sizeof(motion_node)))
+			last--;
+		if (first < last)
+			halo_motion_previous_constants(-36 + first * 3, (float const (*)[4])entry->previous[first],
+				(unsigned long)(last - first) * 3);
+		return;
+	}
 	for (node = 0; node < count; node++)
 	{
-		short index = palette ? (short)palette[node] : node;
+		short index = (short)palette[node];
 
-		if (palette && index > palette_most)
+		if (index > palette_most)
 			index = palette_most;
 		if (index < 0 || index >= entry->count)
 			return;

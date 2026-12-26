@@ -1,0 +1,32 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "lifepod_bake.glsl"
+layout(local_size_x=8,local_size_y=8) in;
+layout(set=0,binding=0,rgba16f) uniform writeonly image2D out_normal;
+layout(set=0,binding=1,rgba8) uniform writeonly image2D out_orm;
+layout(set=0,binding=2) uniform sampler2D src_base;
+layout(set=0,binding=3) uniform sampler2D src_multi;
+layout(push_constant) uniform Push { uvec4 params; } pc;
+vec4 read_clamped(sampler2D src, vec2 uv)
+{
+    vec2 inset=.5/vec2(textureSize(src,0));
+    return textureLod(src,clamp(uv,inset,1.-inset),0.);
+}
+void main(){
+    ivec2 xy=ivec2(gl_GlobalInvocationID.xy),dim=ivec2(pc.params.xy);
+    if(any(greaterThanEqual(xy,dim))) return;
+    uint p=pc.params.z;
+    ivec2 dst=xy+ivec2(int(p&1u),int((p>>1u)&1u))*dim;
+    if(pc.params.w==0u){
+        imageStore(out_normal,dst,vec4(128./255.,128./255.,1.,0.));
+        imageStore(out_orm,dst,vec4(1.,.65,0.,0.));
+        return;
+    }
+    vec2 uv=(vec2(xy)+.5)/vec2(dim);
+    vec2 step_uv=1./vec2(textureSize(src_base,0));
+    vec4 n,o;
+    lp6_bake(p,uv,read_clamped(src_base,uv),(false)?vec3(0.):read_clamped(src_multi,uv).rgb,read_clamped(src_base,uv-vec2(step_uv.x,0.)),read_clamped(src_base,uv+vec2(step_uv.x,0.)),
+            read_clamped(src_base,uv-vec2(0.,step_uv.y)),read_clamped(src_base,uv+vec2(0.,step_uv.y)),n,o);
+    imageStore(out_normal,dst,n);
+    imageStore(out_orm,dst,o);
+}

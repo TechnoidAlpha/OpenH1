@@ -391,10 +391,12 @@ symbols in this file:
 #include "matchmaking.h" /* port: port/linux/game/matchmaking.c */
 #include "perf_overlay.h" /* port: port/linux/game/perf_overlay.c */
 #include "photo_mode.h" /* port: photo mode */
+#include "theater.h" /* port: theater */
 #include "benchmark.h" /* port: port/linux/game/benchmark.c */
 #include "visual_setup.h" /* port: port/linux/game/visual_setup.c */
 #include "network_aim_assist.h" /* port: port/linux/game/network_aim_assist.c */
 #include "network_shield_effects.h" /* port: port/linux/game/network_shield_effects.c */
+#include "network_time_of_day.h" /* port: port/linux/game/network_time_of_day.c */
 #include "network_riding_map.h" /* port: port/linux/game/network_riding_map.c */
 #include "map_share.h" /* port: port/linux/game/map_share.c */
 #include "profile_sections.h" /* port: port/linux/include/profile_sections.h */
@@ -1416,6 +1418,8 @@ void set_window_camera_values(
 	/* port: photo mode */
 	if (photo_mode_active() && window->local_player_index != NONE)
 		photo_mode_apply_camera(window);
+	else if (theater_active() && window->local_player_index != NONE)
+		theater_apply_camera(window);
 	if (!debug_render_freeze)
 		window->render_camera = window->rasterizer_camera;
 
@@ -4645,6 +4649,8 @@ void main_loop(
 			/* port: a demo asked for played, and the end of one
 			(port/linux/game/demo.c) */
 			demo_frame(main_globals.main_menu_scenario_loaded, main_globals.seconds_elapsed);
+			/* port: Theater mode playback controller and menu reopen */
+			theater_update(main_globals.main_menu_scenario_loaded);
 			/* port: the built-in benchmark, begun, measured and its results
 			shown (port/linux/game/benchmark.c) */
 			benchmark_frame(main_globals.main_menu_scenario_loaded);
@@ -4682,6 +4688,8 @@ void main_loop(
 			network_aim_assist_update();
 			/* port: the host's shield effects, for every machine (port/linux/game/network_shield_effects.c) */
 			network_shield_effects_update();
+			/* port: the host's Time of Day lighting preset, for every machine (port/linux/game/network_time_of_day.c) */
+			network_time_of_day_update();
 			/* port: the map's riding choice, for every machine (port/linux/game/network_riding_map.c) */
 			network_riding_map_update();
 			/* port: map sharing, in the lobby and in game (port/linux/game/map_share.c) */
@@ -4867,9 +4875,29 @@ void main_loop(
 						short substep_before = sim_substep_next();
 						unsigned long long step_time;
 
-						profile_scope(main_game_time_update_section,
-							game_time_update(lt2_bake_hold_seconds((real)main_globals.halt_time_scale*
-								main_globals.seconds_elapsed));) /* port: (lt2_bake_hold.c) */
+						if (demo_playback_seeking())
+						{
+							int ff_ticks = demo_playback_fast_forward_ticks();
+
+							while (ff_ticks-- > 0 && demo_playback_seeking())
+							{
+								game_time_set_speed(1.0f);
+								game_time_update(1.001f / TICKS_PER_SECOND);
+							}
+						}
+						else if (demo_playback_stepping())
+						{
+							/* Advance a paused single-tick step or offline clip export tick
+							immediately in 1 frame regardless of render framerate (e.g. 400+ fps). */
+							game_time_set_speed(1.0f);
+							game_time_update(1.001f / TICKS_PER_SECOND);
+						}
+						else
+						{
+							profile_scope(main_game_time_update_section,
+								game_time_update(lt2_bake_hold_seconds((real)main_globals.halt_time_scale*
+									main_globals.seconds_elapsed));) /* port: (lt2_bake_hold.c) */
+						}
 						step_time = SDL_GetTicksNS() - step_began;
 
 						/* port: (a frame that ran a step, drawn or not: the step's

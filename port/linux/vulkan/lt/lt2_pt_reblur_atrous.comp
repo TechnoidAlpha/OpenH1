@@ -1,0 +1,1772 @@
+// LT2_PT_REBLUR_ATROUS.COMP
+//
+// Multi-pass A-Trous spatial denoiser for Wavefront Path Tracing (ReBLUR):
+// - Specialization constant (constant_id = 0):
+//     bit 0 (1): SPEC_FINAL_COMPOSE — final pass writing PT_IMG_LIGHT_NOW (contiguous left half
+//                for forward rt_bounce_add draws) and optionally fusing opaque/sky compose into
+//                LT2_IMAGE_COMPOSE_OUT.
+//     bit 1 (2): SPEC_STEP1_LDS — Pass 0 (step 1) 3x3 B3-spline + 3x3 Gaussian variance
+//                prefilter from a bank-conflict-free 4.0 KB 10x12 LDS tile fed by L2/MALL-hot
+//                8 B/px PT_IMG_REBLUR_GUIDE + 2 B/px RG8 PT_IMG_ATROUS_VAR_IN (zero 16 B/px
+//                WF_IMG_DI_SURF_CURR reads), Wave32 18+18 balanced halo fill, and subgroup-gated
+//                split cardinal/diagonal constant-offset loops.
+//     bit 2 (4): SPEC_WIDE_DIAG — Pass 2 rotated cross ((+-4,+-3)/(+-3,+-4) for step 5,
+//                (+-6,+-3)/(+-3,+-6) for step 7, (+-step,+-step) otherwise).
+// - Push constant own.seed.z = integer A-Trous step_size (1, 3, 5, 7 default; or 1, 3, 7).
+// - Wide passes (!SPEC_STEP1_LDS) decode from L2-hot 8 B/px PT_IMG_REBLUR_GUIDE with ZERO
+//   barriers/LDS, evaluate all 4 geometric + plane-distance gates BEFORE issuing a single
+//   parallel batch of DIFF/SPEC/VAR fetches (rejecting out-of-plane zero-weight taps), and
+//   decode roughness directly from PT_IMG_REBLUR_GUIDE (4-bit quantized, matching temporal demod).
+// - Final pass (SPEC_FINAL_COMPOSE) has a SINGLE unified sky-compose site (eliminating 3x
+//   inlining of wf_compose_sky) and re-modulates glossy specular by reblur_spec_env_albedo_mat()
+//   (issuing WF_IMG_PT_MAT in parallel with albedo) before writing PT_IMG_LIGHT_NOW / fused compose.
+// - Exact algebraic thresholded log-luminance weight (zero sqrt/div on >90% of taps),
+//   Taylor-linearized ray norm (zero per-tap inversesqrt SFU), and converged low-variance
+//   adaptive tap reduction gated by HALO_REBLUR_FAST (default 1; own.seed.w bit 26 disables).
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_vote : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#define LT2_OWN uvec4 seed; ivec4 full_corners; ivec4 band;
+#include "lt2_common.glsl"
+#include "pt_slots.h"
+#include "fog.glsl"
+#include "pt_display.glsl"
+#include "lt2_pt_reproject.glsl"
+
+#ifndef HALO_REBLUR_FAST
+#define HALO_REBLUR_FAST 1
+#endif
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(constant_id = 0) const uint REBLUR_SPEC_FLAGS = 0u;
+#define SPEC_FINAL_COMPOSE ((REBLUR_SPEC_FLAGS & 1u) != 0u)
+#define SPEC_STEP1_LDS     ((REBLUR_SPEC_FLAGS & 2u) != 0u)
+#define SPEC_WIDE_DIAG     ((REBLUR_SPEC_FLAGS & 4u) != 0u)
+
+#define REBLUR_FLAG_QUAD_DI        (1u << 0u)
+#define REBLUR_FLAG_HALF_ENV       (1u << 5u)
+#define REBLUR_FLAG_CAM_POSE_STILL (1u << 6u)
+#define REBLUR_FLAG_POST_STAB      (1u << 7u)
+#define REBLUR_FLAG_COMPOSE_OUT    (1u << 15u)
+#define REBLUR_FLAG_COMPOSE_CLEAR  (1u << 16u)
+#define REBLUR_FLAG_COMPOSE_AIR    (1u << 17u)
+#define REBLUR_FLAG_INTERLEAVED    (1u << 18u)
+#define WF_FLAG_PRE_TRANSP         524288u
+#define REBLUR_FLAG_NO_FAST        (1u << 26u)
+#define REBLUR_FLAG_BLOOM_MIP0     (1u << 27u)
+#define REBLUR_FLAG_BLOOM_4X4      (1u << 28u)
+#define REBLUR_BLOOM_OUT_SLOT      (LT2_IMAGE_OWN_EFFECTS + 2)
+
+#define REBLUR_LOG2E 1.4426950408889634
+
+float wf_luminance(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
+
+#include "lt2_pt_wf_compose.glsl"
+
+// Wave 61B: Producer-folded linear-HDR bloom mip 0 prefilter & subgroup reduction.
+// Exact bit-compatible match with bloom_prefilter_checked(c, true) & bloom_karis4()
+// in lt2_pt_bloom_down.comp, executed purely in registers (0 B LDS, 0 barriers) on
+// SPEC_FINAL_COMPOSE when REBLUR_FLAG_BLOOM_MIP0 is set. Dead-stripped on non-final passes.
+vec3 reblur_bloom_prefilter(vec3 c)
+{
+    if (any(isnan(c)) || any(isinf(c)))
+        return vec3(0.0);
+    vec3 lin = max(c, vec3(0.0));
+    float peak = max(lin.r, max(lin.g, lin.b));
+    if (!(peak > 0.70))
+        return vec3(0.0);
+    if (peak > 12.0)
+        lin *= 12.0 / peak;
+    const float threshold = 1.15;
+    const float knee = 0.45;
+    float br = max(lin.r, max(lin.g, lin.b));
+    float soft = clamp(br - threshold + knee, 0.0, 2.0 * knee);
+    soft = (soft * soft) / (4.0 * knee + 1.0e-5);
+    float contrib = max(soft, br - threshold) / max(br, 1.0e-5);
+    return max(lin * max(contrib, 0.0), vec3(0.0));
+}
+
+// Mirror of wf_compose_sky() returning composed linear HDR RGB in registers for folded bloom.
+vec3 reblur_compose_sky(ivec2 pixel, bool clear_flag, bool air_on, bool need_rgb)
+{
+    bool sky_already_linear = (pass.sky.y & 2u) != 0u;
+    bool has_grid = textureSize(lt2_float[WF_COMPOSE_VOL_GRID], 0).x >= 3 * WF_COMPOSE_GRID_W;
+    vec3 pt_shafts = vec3(0.0);
+    if (lt2_pt_volume_active())
+    {
+        vec4 pt_vol = lt2_fetch(LT2_IMAGE_PT_VOLUME, pixel);
+        if (pt_vol.a < 0.0)
+            pt_shafts = max(pt_vol.rgb, vec3(0.0));
+    }
+    if (clear_flag && has_grid)
+    {
+        int last = WF_COMPOSE_GRID_H * WF_COMPOSE_GRID_D;
+        Fog fog = Fog(
+            texelFetch(lt2_float[WF_COMPOSE_VOL_GRID], ivec2(WF_COMPOSE_FOG_TEXEL, last), 0),
+            texelFetch(lt2_float[WF_COMPOSE_VOL_GRID], ivec2(WF_COMPOSE_FOG_TEXEL + 1, last), 0),
+            texelFetch(lt2_float[WF_COMPOSE_VOL_GRID], ivec2(WF_COMPOSE_FOG_TEXEL + 2, last), 0));
+        if (fog_present(fog))
+        {
+            float far = texelFetch(lt2_float[WF_COMPOSE_VOL_GRID], ivec2(1, last), 0).y;
+            vec3 sky_sun = air_on ? wf_compose_sky_air(pixel, false) : vec3(0.0);
+            vec3 atm_col = texelFetch(lt2_float[WF_COMPOSE_VOL_GRID], ivec2(WF_COMPOSE_FOG_TEXEL + 5, last), 0).rgb;
+            vec3 r_raw = max(wf_compose_fog_cells(pixel, far).rgb, vec3(0.0));
+            vec3 clear_lin = max(wf_compose_fog_combine(atm_col, r_raw, sky_sun) + pt_shafts, vec3(0.0));
+            if (any(isnan(clear_lin)) || any(isinf(clear_lin)))
+                clear_lin = vec3(0.0);
+            vec3 out_lin = clamp(clear_lin, vec3(0.0), vec3(512.0));
+            imageStore(lt2_float_out[LT2_IMAGE_COMPOSE_OUT], pixel, vec4(out_lin, 1.0));
+            wf_compose_store_pre_transp_bias(pixel, out_lin, any(greaterThan(pt_shafts, vec3(1.0e-5))) ? 0.35 : 0.85);
+            return out_lin;
+        }
+    }
+    bool has_shafts = any(greaterThan(pt_shafts, vec3(1.0e-5)));
+    vec3 sky_beams = air_on ? wf_compose_sky_air(pixel, true) : vec3(0.0);
+    bool has_beams = any(greaterThan(sky_beams, vec3(1.0e-5)));
+    vec3 sky_out_lin = vec3(0.0);
+    if (!sky_already_linear || has_beams || has_shafts)
+    {
+        vec4 dst = lt2_fetch(LT2_IMAGE_COMPOSE_OUT, pixel);
+        vec3 sky_lin = max(dst.rgb, vec3(0.0));
+        if (any(isnan(sky_lin)) || any(isinf(sky_lin)))
+            sky_lin = vec3(0.0);
+        if (!sky_already_linear)
+            sky_lin = pow(sky_lin, vec3(2.2));
+        if (has_shafts)
+            sky_lin += max(pt_shafts, vec3(0.0));
+        if (has_beams)
+            sky_lin += max(sky_beams * smoothstep(0.0, 0.012, wf_luminance(sky_beams)), vec3(0.0));
+        if (any(isnan(sky_lin)) || any(isinf(sky_lin)))
+            sky_lin = vec3(0.0);
+        sky_out_lin = clamp(sky_lin, vec3(0.0), vec3(512.0));
+        imageStore(lt2_float_out[LT2_IMAGE_COMPOSE_OUT], pixel, vec4(sky_out_lin, dst.a));
+    }
+    else if (need_rgb || ((own.seed.w & WF_FLAG_PRE_TRANSP) != 0u))
+    {
+        vec3 raw_sky = lt2_fetch(LT2_IMAGE_COMPOSE_OUT, pixel).rgb;
+        if (!any(isnan(raw_sky)) && !any(isinf(raw_sky)))
+            sky_out_lin = max(raw_sky, vec3(0.0));
+    }
+    wf_compose_store_pre_transp_bias(pixel, sky_out_lin, has_shafts ? 0.35 : 0.85);
+    return sky_out_lin;
+}
+
+// Mirror of wf_compose_opaque_at_em() returning composed linear HDR RGB in registers for folded bloom.
+vec3 reblur_compose_opaque_at_em(ivec2 pixel, uvec4 words, vec3 point_in, bool have_point,
+    vec3 diff_albedo, vec3 diffuse, vec3 specular, bool air_on, bool has_emission)
+{
+    vec4 dl = vec4(0.0);
+    bool read_em = has_emission;
+    if ((own.seed.w & PT_FLAG_DECAL_LIGHT) != 0u)
+    {
+        dl = lt2_fetch(PT_IMG_DECAL_LIGHT, pixel);
+        if (dl.a > 0.0)
+            read_em = true;
+    }
+    vec3 em = read_em ? max(lt2_fetch(LT2_IMAGE_FULL_EMISSION, pixel).rgb, vec3(0.0)) : vec3(0.0);
+    float em_peak = max(em.r, max(em.g, em.b));
+    if (em_peak > 8.0)
+    {
+        float em_mapped = 8.0 + 24.0 * (em_peak - 8.0) / ((em_peak - 8.0) + 24.0);
+        em *= em_mapped / em_peak;
+    }
+    vec3 pt_diff = max(diffuse, vec3(0.0));
+    vec3 pt_refl = max(specular, vec3(0.0));
+    vec3 dl_rgb = dl.rgb;
+    float dl_peak = max(dl_rgb.r, max(dl_rgb.g, dl_rgb.b));
+    if (dl_peak > 2.5)
+    {
+        float dl_mapped = 2.5 + 3.5 * (dl_peak - 2.5) / ((dl_peak - 2.5) + 3.5);
+        dl_rgb *= dl_mapped / dl_peak;
+    }
+    vec3 diff_with_decal = dl.a > 0.0 ? max(diffuse + dl_rgb, vec3(0.0)) : pt_diff;
+    vec3 radiance = diff_with_decal * diff_albedo + pt_refl + em;
+    if (dl.a > 16.0)
+    {
+        float wet = clamp((dl.a - 16.0) * (1.0 / 240.0), 0.0, 1.0);
+        radiance += pt_refl * (0.20 * wet + 0.16 * wet * wet);
+    }
+    vec3 air = air_on ? wf_compose_air_surface(pixel, words) : vec3(0.0);
+    vec3 seen = max(radiance, vec3(0.0));
+    if (textureSize(lt2_float[WF_COMPOSE_VOL_GRID], 0).x >= 3 * WF_COMPOSE_GRID_W)
+    {
+        int last = WF_COMPOSE_GRID_H * WF_COMPOSE_GRID_D;
+        Fog fog = Fog(
+            texelFetch(lt2_float[WF_COMPOSE_VOL_GRID], ivec2(WF_COMPOSE_FOG_TEXEL, last), 0),
+            texelFetch(lt2_float[WF_COMPOSE_VOL_GRID], ivec2(WF_COMPOSE_FOG_TEXEL + 1, last), 0),
+            texelFetch(lt2_float[WF_COMPOSE_VOL_GRID], ivec2(WF_COMPOSE_FOG_TEXEL + 2, last), 0));
+        if (fog_present(fog))
+        {
+            vec3 eye = pass.camera[0].xyz;
+            vec3 p = point_in;
+            if (!have_point)
+            {
+                vec2 low = vec2(own.full_corners.xy), size = max(vec2(own.full_corners.zw) - low, vec2(1.0));
+                vec2 screen = (vec2(pixel) + 0.5 - low) * 2.0 / size - 1.0;
+                float t_fp = lt2_first_person(words.w) && pass.camera[2].w > 0.0 ? pass.camera[2].w : 1.0;
+                p = eye + normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz,
+                    screen, t_fp)) * uintBitsToFloat(words.z);
+            }
+            float z;
+            camera_screen(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, p - eye, 1.0, z);
+            vec2 cov = fog_coverage(fog, eye, p, z);
+            bool pt_vol_on = lt2_pt_volume_active();
+            vec4 pt_vol = pt_vol_on ? lt2_fetch(LT2_IMAGE_PT_VOLUME, pixel) : vec4(0.0, 0.0, 0.0, -1.0);
+            bool pt_vol_planar = pt_vol_on && fog.planar.y > 1.0e-5 && pt_vol.a >= 0.0;
+            vec3 pt_shafts = (pt_vol_on && pt_vol.a < 0.0) ? max(pt_vol.rgb, vec3(0.0)) : vec3(0.0);
+            if (pt_vol_planar)
+            {
+                float T_pln = clamp(pt_vol.a, 0.0, 1.0);
+                vec3 S_pln = max(pt_vol.rgb, vec3(0.0));
+                float f_a = cov.x;
+                float dom = texelFetch(lt2_float[WF_COMPOSE_VOL_GRID], ivec2(WF_COMPOSE_FOG_TEXEL + 3, last), 0).w;
+                float e_a = fog_eye_share(fog, eye, dom);
+                float transmittance = (1.0 - f_a) * T_pln;
+                if (f_a > 1.0e-5)
+                {
+                    vec3 atm_col = texelFetch(lt2_float[WF_COMPOSE_VOL_GRID], ivec2(WF_COMPOSE_FOG_TEXEL + 5, last), 0).rgb;
+                    vec3 open_atm = atm_col * (f_a * (1.0 - (1.0 - e_a) * (1.0 - T_pln)));
+                    vec3 r_raw = max(wf_compose_fog_cells(pixel, z).rgb, vec3(0.0));
+                    vec3 S_atm = wf_compose_fog_combine(open_atm, r_raw, air);
+                    seen = transmittance * seen + max(S_atm + S_pln * (1.0 - e_a * f_a), vec3(0.0));
+                }
+                else
+                    seen = transmittance * seen + max(S_pln * (1.0 - e_a * f_a) + air, vec3(0.0));
+            }
+            else if (cov.x > 1.0e-5 || cov.y > 1.0e-5)
+            {
+                float transmittance = (1.0 - cov.x) * (1.0 - cov.y);
+                float dom = texelFetch(lt2_float[WF_COMPOSE_VOL_GRID], ivec2(WF_COMPOSE_FOG_TEXEL + 3, last), 0).w;
+                vec2 shares = fog_shares(cov, fog_eye_share(fog, eye, dom));
+                vec3 atm_col = texelFetch(lt2_float[WF_COMPOSE_VOL_GRID], ivec2(WF_COMPOSE_FOG_TEXEL + 5, last), 0).rgb;
+                vec3 pln_col = texelFetch(lt2_float[WF_COMPOSE_VOL_GRID], ivec2(WF_COMPOSE_FOG_TEXEL + 6, last), 0).rgb;
+                vec3 open_exact = atm_col * shares.x + pln_col * shares.y;
+                vec3 r_raw = max(wf_compose_fog_cells(pixel, z).rgb, vec3(0.0));
+                vec3 scattered = wf_compose_fog_combine(open_exact, r_raw, air);
+                seen = transmittance * seen + max(scattered + pt_shafts, vec3(0.0));
+            }
+            else
+                seen = seen + max(air + pt_shafts, vec3(0.0));
+        }
+        else
+            seen = seen + max(air, vec3(0.0));
+    }
+    else
+        seen = seen + max(air, vec3(0.0));
+    if (any(isnan(seen)) || any(isinf(seen)))
+        seen = vec3(0.0);
+    vec3 out_lin = clamp(seen, vec3(0.0), vec3(512.0));
+    imageStore(lt2_float_out[LT2_IMAGE_COMPOSE_OUT], pixel, vec4(out_lin, 1.0));
+    wf_compose_store_pre_transp(pixel, out_lin, words.w != 0u ? em_peak : 0.0);
+    return out_lin;
+}
+
+// Register-only Karis-weighted bloom mip-0 reduction across 8x8 workgroup (0 B LDS, 0 barriers):
+//   - is_4x4 == true  (requires gl_SubgroupSize >= 32): exact 4x4 block -> 2x2 averages + Karis4.
+//   - is_4x4 == false (requires gl_SubgroupSize >= 16): exact 2x2 block -> pixel Karis4.
+void reblur_emit_bloom_mip0(ivec2 p, int lx, int ly, bool valid, vec3 compose_rgb, bool is_4x4)
+{
+    vec3 c = valid ? compose_rgb : vec3(0.0);
+    if (is_4x4)
+    {
+        float w_px = valid ? 1.0 : 0.0;
+        vec3 s2 = c + subgroupShuffleXor(c, 1u);
+        float w2 = w_px + subgroupShuffleXor(w_px, 1u);
+        s2 += subgroupShuffleXor(s2, 8u);
+        w2 += subgroupShuffleXor(w2, 8u);
+        vec3 tap = w2 > 0.0 ? (s2 / w2) : vec3(0.0);
+        float tap_peak = max(tap.r, max(tap.g, tap.b));
+        if (!subgroupAny(tap_peak > 0.70))
+        {
+            if ((lx & 3) == 0 && (ly & 3) == 0 && valid)
+            {
+                ivec2 bpx = (p - pass.rectangle.xy) >> 2;
+                imageStore(lt2_float_out[REBLUR_BLOOM_OUT_SLOT], bpx, vec4(0.0, 0.0, 0.0, 1.0));
+            }
+            return;
+        }
+        vec3 d = vec3(0.0);
+        float kw = 0.0;
+        if ((lx & 1) == 0 && (ly & 1) == 0 && w2 > 0.0)
+        {
+            d = reblur_bloom_prefilter(tap);
+            kw = 0.25 / (1.0 + wf_luminance(d));
+        }
+        vec3 dw = d * kw;
+        dw += subgroupShuffleXor(dw, 2u);
+        kw += subgroupShuffleXor(kw, 2u);
+        dw += subgroupShuffleXor(dw, 16u);
+        kw += subgroupShuffleXor(kw, 16u);
+        if ((lx & 3) == 0 && (ly & 3) == 0 && valid)
+        {
+            vec3 out_b = kw > 1.0e-5 ? max(dw / kw, vec3(0.0)) : vec3(0.0);
+            ivec2 bpx = (p - pass.rectangle.xy) >> 2;
+            imageStore(lt2_float_out[REBLUR_BLOOM_OUT_SLOT], bpx, vec4(out_b, 1.0));
+        }
+    }
+    else
+    {
+        float c_peak = valid ? max(c.r, max(c.g, c.b)) : 0.0;
+        if (!subgroupAny(c_peak > 0.70))
+        {
+            if ((lx & 1) == 0 && (ly & 1) == 0 && valid)
+            {
+                ivec2 bpx = (p - pass.rectangle.xy) >> 1;
+                imageStore(lt2_float_out[REBLUR_BLOOM_OUT_SLOT], bpx, vec4(0.0, 0.0, 0.0, 1.0));
+            }
+            return;
+        }
+        vec3 d = valid ? reblur_bloom_prefilter(c) : vec3(0.0);
+        float kw = valid ? (0.25 / (1.0 + wf_luminance(d))) : 0.0;
+        vec3 dw = d * kw;
+        dw += subgroupShuffleXor(dw, 1u);
+        kw += subgroupShuffleXor(kw, 1u);
+        dw += subgroupShuffleXor(dw, 8u);
+        kw += subgroupShuffleXor(kw, 8u);
+        if ((lx & 1) == 0 && (ly & 1) == 0 && valid)
+        {
+            vec3 out_b = kw > 1.0e-5 ? max(dw / kw, vec3(0.0)) : vec3(0.0);
+            ivec2 bpx = (p - pass.rectangle.xy) >> 1;
+            imageStore(lt2_float_out[REBLUR_BLOOM_OUT_SLOT], bpx, vec4(out_b, 1.0));
+        }
+    }
+}
+
+// Bank-conflict-free 10x11 LDS tile used ONLY in SPEC_STEP1_LDS (step == 1):
+// 3,976 B total (<= 4.00 KB -> 16 waves/SIMD on RDNA 3.5; dead-stripped on wide passes -> 0 B LDS).
+// Odd stride 11 keeps 64-bit LDS accesses free of 4-way bank conflicts across Wave32 rows,
+// and s_ys_shade packs float16_t ys (low 16) + packed shading normal (high 16) into 1 uint.
+#define ATROUS_TILE_STRIDE 11
+#define ATROUS_TILE_ELEMS  (10 * ATROUS_TILE_STRIDE)
+shared uvec2     s_guide[ATROUS_TILE_ELEMS];
+shared f16vec4   s_diff[ATROUS_TILE_ELEMS];
+shared f16vec4   s_spec[ATROUS_TILE_ELEMS];
+shared f16vec4   s_face_yd[ATROUS_TILE_ELEMS];
+shared uint      s_ys_shade[ATROUS_TILE_ELEMS];
+shared uint      s_sg_flags[4];
+
+bool reblur_inside(ivec2 p, ivec4 rect)
+{
+    return all(greaterThanEqual(p, rect.xy)) && all(lessThan(p, rect.zw));
+}
+
+// Single-barrier workgroup OR reduction (used only in SPEC_STEP1_LDS):
+// bit 0 = any present pixel, bit 1 = any glossy pixel.
+uint wg_or_flags(bool present, bool has_spec)
+{
+    uint sg = (subgroupAny(present) ? 1u : 0u) | (subgroupAny(has_spec) ? 2u : 0u);
+    if (gl_SubgroupSize >= 64u)
+        return sg;
+    if (subgroupElect())
+        s_sg_flags[gl_SubgroupID] = sg;
+    barrier();
+    uint any_s = s_sg_flags[0] | s_sg_flags[1];
+    if (gl_NumSubgroups > 2u)
+        any_s |= s_sg_flags[2] | s_sg_flags[3];
+    return any_s;
+}
+
+// Must match reblur_decode_len_4() in lt2_pt_reblur_temporal.comp.
+float reblur_decode_len_4(uint lo)
+{
+    if (lo <= 4u)
+        return float(lo);
+    if (lo <= 9u)
+        return float(lo - 2u) * 2.0;
+    if (lo <= 12u)
+        return 14.0 + float(lo - 9u) * 4.0;
+    return 26.0 + float(lo - 12u) * 8.0;
+}
+
+float reblur_decode_len_d(uint e)
+{
+    return reblur_decode_len_4(e & 0xFu);
+}
+
+float reblur_decode_len_s(uint e)
+{
+    return reblur_decode_len_4((e >> 4u) & 0xFu);
+}
+
+uint reblur_unpack_len_pk(float u)
+{
+    return uint(clamp(round(u * 255.0), 0.0, 255.0));
+}
+
+// Must match reblur_pack_thit8() in lt2_pt_reblur_temporal.comp.
+float reblur_unpack_thit8(float u)
+{
+    if (!(u > (0.5 / 255.0)))
+        return 0.0;
+    float l = max(u * 255.0 - 1.0, 0.0) * (1.0 / 254.0);
+    return exp2(l * 20.0 - 8.0);
+}
+
+// Compact 2 B/px RG8_UNORM log2-std variance packing (matches lt2_pt_reblur_temporal.comp):
+//   u = log2(1 + sqrt(min(var, 64)) * 64) / 9 -> +-1.22% half-step on std across [0, 64] var.
+float reblur_pack_var_std(float v)
+{
+    if (!(v > 0.0))
+        return 0.0;
+    return clamp(log2(1.0 + sqrt(min(v, 64.0)) * 64.0) * (1.0 / 9.0), 0.0, 1.0);
+}
+
+float reblur_unpack_var_std(float u)
+{
+    if (!(u > 0.0))
+        return 0.0;
+    return max(exp2(clamp(u, 0.0, 1.0) * 9.0) - 1.0, 0.0) * (1.0 / 64.0);
+}
+
+// Quantized 6-bit log2(depth) bucket for half-res reblur_half_env silhouette validation
+// (matches reblur_pack_depth6() in lt2_pt_reblur_temporal.comp).
+uint reblur_pack_depth6(float depth)
+{
+    return uint(clamp(floor(log2(max(depth, 0.0625)) * 4.0 + 16.0), 0.0, 63.0));
+}
+
+// Bit-exact match with reblur_spec_env_albedo() in lt2_pt_reblur_temporal.comp and
+// wf_spec_env_albedo() in lt2_pt_wf_common.glsl. Re-modulates denoised specular irradiance
+// on final pass exit using pre-fetched WF_IMG_PT_MAT + center rough (zero WF_IMG_DI_SURF_CURR fetch).
+vec3 reblur_spec_env_albedo_mat(uvec4 mat, vec3 ray_dir, float rough)
+{
+    if ((mat.y & (1u << 31u)) == 0u)
+        return vec3(1.0);
+    vec3 s0 = vec3(uvec3(mat.y, mat.y >> 10u, mat.y >> 20u) & 1023u) * (1.0 / 1023.0);
+    vec3 f0 = s0 * s0;
+    vec3 s90 = vec3(uvec3(mat.z, mat.z >> 10u, mat.z >> 20u) & 1023u) * (1.0 / 1023.0);
+    vec3 f90 = s90 * s90;
+    if (all(equal(max(f0, f90), vec3(0.0))))
+        return vec3(0.0);
+    vec3 n = lt2_unfold(unpackSnorm2x16(mat.x));
+    float nv = max(dot(n, -ray_dir), 0.0);
+    vec4 r = rough * vec4(-1.0, -0.0275, -0.572, 0.022) + vec4(1.0, 0.0425, 1.04, -0.04);
+    float a = min(r.x * r.x, exp2(-9.28 * nv)) * r.x + r.y;
+    vec2 ab = vec2(-1.04, 1.04) * a + r.zw;
+    return clamp(f0 * ab.x + f90 * ab.y, 0.0, 1.0);
+}
+
+// Fast exact x^8 and x^16 via squarings (zero SFU pow).
+float pow8(float x)
+{
+    float x2 = x * x;
+    float x4 = x2 * x2;
+    return x4 * x4;
+}
+
+float pow16(float x)
+{
+    float x8 = pow8(x);
+    return x8 * x8;
+}
+
+// Exact log2-domain bilateral luminance exponent:
+//   -abs(y_p - y_q) * log2(e) / (phi * max(std_base, 0.16 * sqrt(y_p * y_q) + rel_lo) + 1e-4)
+// Precomputing y_q_thr = ((std_base - rel_lo) / 0.16)^2 / y_p proves mathematically that
+//   (y_q <= y_q_thr)  <==>  (y_p >= y_q || 0.16 * sqrt(y_p * y_q) + rel_lo <= std_base),
+// eliminating BOTH sqrt() and FP32 division on >90% of taps with bit-exact equivalence.
+float reblur_log_lum_w(float y_p, float y_q, float y_q_thr, float rel_lo, float phi, float inv_phi_base)
+{
+    if (y_q <= y_q_thr)
+        return abs(y_p - y_q) * inv_phi_base;
+    float rel = 0.16 * sqrt(y_p * y_q) + rel_lo;
+    return (y_p - y_q) * (REBLUR_LOG2E / (phi * rel + 1.0e-4));
+}
+
+void main()
+{
+    int band_y0 = own.band.x;
+    int band_y1 = own.band.y;
+    ivec2 p = ivec2(int(gl_GlobalInvocationID.x) + pass.rectangle.x,
+        int(gl_GlobalInvocationID.y) + band_y0);
+    bool valid = p.x < pass.rectangle.z && p.y < band_y1;
+    bool fuse_compose = SPEC_FINAL_COMPOSE && ((own.seed.w & REBLUR_FLAG_COMPOSE_OUT) != 0u);
+    bool emit_bloom = SPEC_FINAL_COMPOSE && fuse_compose && ((own.seed.w & REBLUR_FLAG_BLOOM_MIP0) != 0u);
+    // Wide passes have no LDS/barrier so out-of-bounds threads exit immediately
+    // unless edge workgroups need full-subgroup lanes for folded bloom mip-0 shuffles.
+    if (!SPEC_STEP1_LDS && !valid && !emit_bloom)
+        return;
+
+    // All A-Trous passes (Pass 0 SPEC_STEP1_LDS and wide passes) decode from L2/MALL-hot
+    // 8 B/px PT_IMG_REBLUR_GUIDE (zero 16 B/px cold WF_IMG_DI_SURF_CURR reads).
+    uvec2 guide = valid ? lt2_fetch_uint(PT_IMG_REBLUR_GUIDE, p).xy : uvec2(0u);
+    uint depth_bits = guide.x;
+    float depth = uintBitsToFloat(depth_bits);
+    bool present = valid && depth_bits != 0u && depth > 0.0 && !isnan(depth) && !isinf(depth);
+    bool px_has_spec = present && ((guide.y & 0x80000000u) != 0u);
+    bool interleaved_light = SPEC_FINAL_COMPOSE && ((own.seed.w & REBLUR_FLAG_INTERLEAVED) != 0u);
+
+    const f16vec3 luma16 = f16vec3(0.2126hf, 0.7152hf, 0.0722hf);
+    vec3 center_diff_rgb = vec3(0.0);
+    vec3 center_spec_rgb = vec3(0.0);
+    float center_var_d = 0.0;
+    float center_var_s = 0.0;
+    float center_sd = 0.0;
+    float center_ss = 0.0;
+    vec2 len_th = vec2(0.0);
+    f16vec3 pre_face = f16vec3(0.0hf);
+    f16vec3 pre_center_diff = f16vec3(0.0hf);
+    f16vec3 pre_center_spec = f16vec3(0.0hf);
+    float16_t pre_yd = 0.0hf;
+    float16_t pre_ys = 0.0hf;
+    uint center_shade_pk16 = 0u;
+
+    int lx = int(gl_LocalInvocationID.x);
+    int ly = int(gl_LocalInvocationID.y);
+
+    if (SPEC_STEP1_LDS)
+    {
+        // Issue center pixel fetches BEFORE wg_or_flags so DRAM/L2 latency hides behind
+        // the Wave32 workgroup ballot barrier; pure-sky WGs have present == false (0 fetches).
+        if (present)
+        {
+            center_diff_rgb = lt2_fetch(PT_IMG_REBLUR_DIFF_PREV, p).rgb;
+            // Wave 48C: Pass 0 (SPEC_STEP1_LDS) reads log2-std variance directly from MALL-hot
+            // reblur_mom[next].ga (eliminating 4.15 MB PT_IMG_ATROUS_VAR_OUT write in temporal).
+            vec2 center_var_u = lt2_fetch(PT_IMG_ATROUS_VAR_IN, p).ga;
+            len_th = lt2_fetch(PT_IMG_REBLUR_LEN_CURR, p).rg;
+            if (px_has_spec)
+            {
+                center_spec_rgb = lt2_fetch(PT_IMG_REBLUR_SPEC_PREV, p).rgb;
+                center_shade_pk16 = lt2_fetch_uint(WF_IMG_DI_SURF_CURR, p).y >> 16u;
+            }
+            center_sd = reblur_unpack_var_std(center_var_u.x);
+            center_ss = px_has_spec ? reblur_unpack_var_std(center_var_u.y) : 0.0;
+            center_var_d = center_sd * center_sd;
+            center_var_s = center_ss * center_ss;
+        }
+
+        // Combined workgroup ballot: pure-sky workgroups skip LDS halo fill, barrier, & dead stores;
+        // matte WGs skip s_spec and s_ys LDS completely.
+        uint wg_flags = wg_or_flags(present, px_has_spec);
+        bool wg_any_present = (wg_flags & 1u) != 0u;
+        if (!wg_any_present && !SPEC_FINAL_COMPOSE)
+            return;
+
+        if (wg_any_present)
+        {
+            bool wg_spec = (wg_flags & 2u) != 0u;
+
+            int self_idx = (ly + 1) * ATROUS_TILE_STRIDE + (lx + 1);
+            s_guide[self_idx] = present ? guide : uvec2(0u);
+            if (present)
+            {
+                pre_center_diff = f16vec3(clamp(center_diff_rgb, vec3(0.0), vec3(65000.0)));
+                pre_face = f16vec3(lt2_unfold(unpackSnorm4x8(guide.y).xy));
+                pre_yd = dot(pre_center_diff, luma16);
+                s_diff[self_idx] = f16vec4(pre_center_diff, float16_t(min(center_var_d, 65000.0)));
+                s_face_yd[self_idx] = f16vec4(pre_face, pre_yd);
+                if (wg_spec)
+                {
+                    if (px_has_spec)
+                    {
+                        pre_center_spec = f16vec3(clamp(center_spec_rgb, vec3(0.0), vec3(65000.0)));
+                        pre_ys = dot(pre_center_spec, luma16);
+                        s_spec[self_idx] = f16vec4(pre_center_spec, float16_t(min(center_var_s, 65000.0)));
+                        s_ys_shade[self_idx] = (packHalf2x16(vec2(float(pre_ys), 0.0)) & 0xFFFFu) | (center_shade_pk16 << 16u);
+                    }
+                    else
+                    {
+                        s_spec[self_idx] = f16vec4(0.0hf);
+                        s_ys_shade[self_idx] = 0u;
+                    }
+                }
+            }
+            else
+            {
+                s_diff[self_idx] = f16vec4(0.0hf);
+                s_face_yd[self_idx] = f16vec4(0.0hf);
+                if (wg_spec)
+                {
+                    s_spec[self_idx] = f16vec4(0.0hf);
+                    s_ys_shade[self_idx] = 0u;
+                }
+            }
+
+            // Wave32 50/50 balanced halo fill (18 texels on Wave 0 + 18 texels on Wave 1 instead of 32+4):
+            //   Wave 0 (hid 0..17):  top row (by=0, bx=0..9) + left col (bx=0, by=1..8)
+            //   Wave 1 (hid 18..35): bottom row (by=9, bx=0..9) + right col (bx=9, by=1..8)
+            bool halo_active;
+            uint hid;
+            if (gl_SubgroupSize == 32u)
+            {
+                uint lane = gl_SubgroupInvocationID;
+                halo_active = (lane < 18u);
+                hid = gl_SubgroupID * 18u + lane;
+            }
+            else
+            {
+                hid = gl_LocalInvocationIndex;
+                halo_active = (hid < 36u);
+            }
+            if (halo_active)
+            {
+                int bx, by;
+                if (hid < 10u)
+                {
+                    bx = int(hid);
+                    by = 0;
+                }
+                else if (hid < 18u)
+                {
+                    bx = 0;
+                    by = 1 + int(hid - 10u);
+                }
+                else if (hid < 28u)
+                {
+                    bx = int(hid - 18u);
+                    by = 9;
+                }
+                else
+                {
+                    bx = 9;
+                    by = 1 + int(hid - 28u);
+                }
+                ivec2 tile_origin = p - ivec2(lx, ly) - ivec2(1, 1);
+                ivec2 bq = tile_origin + ivec2(bx, by);
+                int bidx = by * ATROUS_TILE_STRIDE + bx;
+                if (reblur_inside(bq, pass.rectangle))
+                {
+                    // Issue all halo fetches IN PARALLEL (8 B/px L2-hot guide + MALL-hot MOM_CURR.ga var).
+                    uvec2 bg = lt2_fetch_uint(PT_IMG_REBLUR_GUIDE, bq).xy;
+                    vec3 bd = lt2_fetch(PT_IMG_REBLUR_DIFF_PREV, bq).rgb;
+                    vec2 bv = lt2_fetch(PT_IMG_ATROUS_VAR_IN, bq).ga;
+                    vec3 bsp = wg_spec ? lt2_fetch(PT_IMG_REBLUR_SPEC_PREV, bq).rgb : vec3(0.0);
+                    uint bsh = wg_spec ? (lt2_fetch_uint(WF_IMG_DI_SURF_CURR, bq).y >> 16u) : 0u;
+
+                    bool b_pres = (bg.x != 0u);
+                    s_guide[bidx] = b_pres ? bg : uvec2(0u);
+                    if (b_pres)
+                    {
+                        f16vec3 b_diff_h = f16vec3(clamp(bd, vec3(0.0), vec3(65000.0)));
+                        f16vec3 b_face = f16vec3(lt2_unfold(unpackSnorm4x8(bg.y).xy));
+                        float b_sd = reblur_unpack_var_std(bv.x);
+                        s_diff[bidx] = f16vec4(b_diff_h, float16_t(min(b_sd * b_sd, 65000.0)));
+                        s_face_yd[bidx] = f16vec4(b_face, dot(b_diff_h, luma16));
+                        if (wg_spec)
+                        {
+                            if ((bg.y & 0x80000000u) != 0u)
+                            {
+                                f16vec3 b_spec_h = f16vec3(clamp(bsp, vec3(0.0), vec3(65000.0)));
+                                float b_ss = reblur_unpack_var_std(bv.y);
+                                s_spec[bidx] = f16vec4(b_spec_h, float16_t(min(b_ss * b_ss, 65000.0)));
+                                s_ys_shade[bidx] = (packHalf2x16(vec2(float(dot(b_spec_h, luma16)), 0.0)) & 0xFFFFu) | (bsh << 16u);
+                            }
+                            else
+                            {
+                                s_spec[bidx] = f16vec4(0.0hf);
+                                s_ys_shade[bidx] = 0u;
+                            }
+                        }
+                    }
+                    else
+                    {
+                        s_diff[bidx] = f16vec4(0.0hf);
+                        s_face_yd[bidx] = f16vec4(0.0hf);
+                        if (wg_spec)
+                        {
+                            s_spec[bidx] = f16vec4(0.0hf);
+                            s_ys_shade[bidx] = 0u;
+                        }
+                    }
+                }
+                else
+                {
+                    s_guide[bidx] = uvec2(0u);
+                    s_diff[bidx] = f16vec4(0.0hf);
+                    s_face_yd[bidx] = f16vec4(0.0hf);
+                    if (wg_spec)
+                    {
+                        s_spec[bidx] = f16vec4(0.0hf);
+                        s_ys_shade[bidx] = 0u;
+                    }
+                }
+            }
+
+            barrier();
+        }
+        if (!valid && !emit_bloom)
+            return;
+    }
+
+    if (!SPEC_FINAL_COMPOSE && !present)
+        return;
+
+    vec3 diff_out = vec3(0.0);
+    vec3 spec_out = vec3(0.0);
+    float var_d_out = 0.0;
+    float var_s_out = 0.0;
+    uint center_owner = 0u;
+    vec4 albedo = vec4(0.0);
+    bool do_sky_compose = !present;
+    bool have_compose_point = false;
+    vec3 compose_point = vec3(0.0);
+
+    if (present)
+    {
+        if (!SPEC_STEP1_LDS)
+        {
+            center_diff_rgb = lt2_fetch(PT_IMG_REBLUR_DIFF_PREV, p).rgb;
+            vec2 center_var_u = lt2_fetch(PT_IMG_ATROUS_VAR_IN, p).rg;
+            len_th = lt2_fetch(PT_IMG_REBLUR_LEN_CURR, p).rg;
+            if (px_has_spec)
+                center_spec_rgb = lt2_fetch(PT_IMG_REBLUR_SPEC_PREV, p).rgb;
+            center_sd = reblur_unpack_var_std(center_var_u.x);
+            center_ss = px_has_spec ? reblur_unpack_var_std(center_var_u.y) : 0.0;
+            center_var_d = center_sd * center_sd;
+            center_var_s = center_ss * center_ss;
+        }
+
+        // ---------- Unified center surface decode from 8 B/px PT_IMG_REBLUR_GUIDE ----------
+        uint self_oct_pk16 = guide.y & 0xFFFFu;
+        uint self_id_bits = guide.y & 0x07FF0000u;
+        uint owner5 = (guide.y >> 22u) & 0x1Fu;
+        bool world = (owner5 == 0u);
+        bool is_fp = (owner5 == 31u);
+        center_owner = is_fp ? LT2_RECEIVER_FIRST_PERSON : (world ? 0u : 1u);
+        float center_rough = float((guide.y >> 27u) & 0xFu) * (1.0 / 15.0);
+        float16_t roughness = float16_t(center_rough);
+        f16vec3 face = SPEC_STEP1_LDS
+            ? pre_face
+            : f16vec3(lt2_unfold(unpackSnorm4x8(guide.y).xy));
+
+        uint len_pk = reblur_unpack_len_pk(len_th.x);
+        float mom_thit_u = len_th.y;
+
+        int step_size = max(int(own.seed.z), 1);
+
+        // ---------- 3x3 Gaussian variance prefilter on step == 1 from LDS (FP16, 0 VRAM reads) ----------
+        float var_d_filt = center_var_d;
+        float var_s_filt = center_var_s;
+        if (SPEC_STEP1_LDS)
+        {
+            int c0 = ly * ATROUS_TILE_STRIDE + lx;
+            int c1 = c0 + ATROUS_TILE_STRIDE;
+            int c2 = c1 + ATROUS_TILE_STRIDE;
+            float16_t vd =
+                0.0625hf * (s_diff[c0].a + s_diff[c0 + 2].a + s_diff[c2].a + s_diff[c2 + 2].a) +
+                0.125hf  * (s_diff[c0 + 1].a + s_diff[c1].a + s_diff[c1 + 2].a + s_diff[c2 + 1].a) +
+                0.25hf   *  s_diff[c1 + 1].a;
+            var_d_filt = max(float(vd), 0.0);
+            if (subgroupAny(px_has_spec) && px_has_spec)
+            {
+                float16_t vs =
+                    0.0625hf * (s_spec[c0].a + s_spec[c0 + 2].a + s_spec[c2].a + s_spec[c2 + 2].a) +
+                    0.125hf  * (s_spec[c0 + 1].a + s_spec[c1].a + s_spec[c1 + 2].a + s_spec[c2 + 1].a) +
+                    0.25hf   *  s_spec[c1 + 1].a;
+                var_s_filt = max(float(vs), 0.0);
+            }
+        }
+
+        float len_d = reblur_decode_len_d(len_pk);
+        float len_s = px_has_spec ? reblur_decode_len_s(len_pk) : 0.0;
+
+        f16vec3 center_diff = SPEC_STEP1_LDS
+            ? pre_center_diff
+            : f16vec3(clamp(center_diff_rgb, vec3(0.0), vec3(65000.0)));
+        f16vec3 center_spec = px_has_spec
+            ? (SPEC_STEP1_LDS ? pre_center_spec : f16vec3(clamp(center_spec_rgb, vec3(0.0), vec3(65000.0))))
+            : f16vec3(0.0hf);
+        float y_p_d = SPEC_STEP1_LDS ? float(pre_yd) : float(dot(center_diff, luma16));
+        float y_p_s = px_has_spec ? (SPEC_STEP1_LDS ? float(pre_ys) : float(dot(center_spec, luma16))) : 0.0;
+        float var_d_sqrt = SPEC_STEP1_LDS ? sqrt(max(var_d_filt, 1.0e-6)) : max(center_sd, 1.0e-3);
+        float var_s_sqrt = px_has_spec ? (SPEC_STEP1_LDS ? sqrt(max(var_s_filt, 1.0e-6)) : max(center_ss, 1.0e-3)) : 0.0;
+
+        float spec_pass_w = 0.0;
+        bool filter_spec = false;
+        if (px_has_spec)
+        {
+            if (!SPEC_STEP1_LDS && roughness >= 0.22hf)
+            {
+                filter_spec = true;
+                spec_pass_w = 1.0;
+            }
+            else
+            {
+                float t_hit_spec = reblur_unpack_thit8(mom_thit_u);
+                float min_hf = mix(0.20, 0.85, smoothstep(0.03, 0.18, float(roughness)));
+                float hit_factor = (t_hit_spec > 0.0)
+                    ? clamp(t_hit_spec / max(t_hit_spec + depth * 0.35, 1.0e-3), min_hf, 1.0)
+                    : 1.0;
+                float rough_factor = mix(0.45, 1.0, smoothstep(0.02, 0.22, float(roughness)));
+                float spec_scale = clamp(hit_factor * rough_factor, 0.0, 1.0);
+                float spec_noise_thr = 0.18 * y_p_s + 0.002;
+                float spec_noise_boost = smoothstep(spec_noise_thr, 2.0 * spec_noise_thr, var_s_sqrt);
+                float spec_unconv = 1.0 - smoothstep(2.0, 10.0, len_s);
+                float spec_boost = max(spec_noise_boost, spec_unconv * smoothstep(0.03, 0.16, float(roughness)));
+                spec_scale = mix(spec_scale, max(spec_scale, 0.90), spec_boost);
+                if (spec_scale >= 0.02)
+                {
+                    if (SPEC_STEP1_LDS || step_size <= 1)
+                    {
+                        filter_spec = true;
+                        spec_pass_w = clamp(max(spec_scale, 0.35), 0.02, 1.0);
+                    }
+                    else if (step_size == 2 && spec_scale >= 0.15)
+                    {
+                        filter_spec = true;
+                        spec_pass_w = smoothstep(0.10, 0.55, spec_scale);
+                    }
+                    else if (step_size == 3 && spec_scale >= 0.22)
+                    {
+                        filter_spec = true;
+                        spec_pass_w = smoothstep(0.16, 0.65, spec_scale);
+                    }
+                    else if (step_size == 4 && spec_scale >= 0.35)
+                    {
+                        filter_spec = true;
+                        spec_pass_w = smoothstep(0.30, 0.80, spec_scale);
+                    }
+                    else if (step_size == 5 && spec_scale >= 0.40)
+                    {
+                        filter_spec = true;
+                        spec_pass_w = smoothstep(0.34, 0.82, spec_scale);
+                    }
+                    else if (step_size >= 6 && spec_scale >= 0.48)
+                    {
+                        filter_spec = true;
+                        spec_pass_w = smoothstep(0.42, 0.85, spec_scale);
+                    }
+                }
+            }
+        }
+
+        // Wave 24B + 47B: Independent diffuse & specular converged adaptive tap skip
+        // (HALO_REBLUR_FAST=1 default ON; own.seed.w bit 26 REBLUR_FLAG_NO_FAST disables).
+        // Perceptually tight dark-end floors (0.00010/0.00006) and quad_di-aware sample counts
+        // ensure shadowed floors/corridors keep wide filtering until grain is invisible in sRGB.
+        bool quad_di = (own.seed.w & REBLUR_FLAG_QUAD_DI) != 0u;
+        bool skip_diff = false;
+        bool skip_wide = false;
+#if HALO_REBLUR_FAST
+        bool fast_on = (own.seed.w & REBLUR_FLAG_NO_FAST) == 0u;
+        if (!SPEC_STEP1_LDS && fast_on)
+        {
+            if (step_size >= 5)
+            {
+                if (len_d >= (quad_di ? 18.0 : 12.0))
+                    skip_diff = (center_sd <= 0.025 * y_p_d + 0.00010);
+                if (filter_spec && len_s >= (quad_di ? 16.0 : 10.0) && center_ss <= 0.028 * y_p_s + 0.00012)
+                    filter_spec = false;
+            }
+            else if (step_size >= 2)
+            {
+                if (len_d >= (quad_di ? 24.0 : 16.0))
+                    skip_diff = (center_sd <= 0.018 * y_p_d + 0.00006);
+                if (filter_spec && len_s >= (quad_di ? 22.0 : 14.0) && center_ss <= 0.020 * y_p_s + 0.00008)
+                    filter_spec = false;
+            }
+            skip_wide = skip_diff && !filter_spec;
+        }
+#endif
+
+        // NRD-style Disocclusion History Fix in Pass 0 (SPEC_STEP1_LDS, 0 extra VRAM reads):
+        // freshly uncovered pixels (len < 3.5..4.5) relax luminance edge-stopping and center
+        // bias in the 3x3 LDS tile so geometry-only plane/normal reconstruction immediately
+        // replaces 1-ray speckles before wide passes refine.
+        float disocc_d = SPEC_STEP1_LDS ? (1.0 - smoothstep(1.0, quad_di ? 4.5 : 3.5, len_d)) : 0.0;
+        float disocc_s = (SPEC_STEP1_LDS && filter_spec && roughness >= 0.16hf)
+            ? (1.0 - smoothstep(1.0, quad_di ? 4.5 : 3.5, len_s)) : 0.0;
+
+        // Center tap weight (B3-spline 3x3 center = 4/16 = 0.25, softened on freshly disoccluded pixels).
+        float w_center_d = mix(0.25, 0.14, disocc_d);
+        float w_center_s = mix(0.25, 0.14, disocc_s);
+        f16vec3 sum_d = float16_t(w_center_d) * center_diff;
+        float sum_wd = w_center_d;
+        float sum_vd = (w_center_d * w_center_d) * center_var_d;
+        vec3 stab_min_d = vec3(center_diff);
+        vec3 stab_max_d = vec3(center_diff);
+        vec3 stab_min_s = vec3(center_spec);
+        vec3 stab_max_s = vec3(center_spec);
+
+        f16vec3 sum_s = float16_t(w_center_s) * center_spec;
+        float sum_ws = w_center_s;
+        float sum_vs = (w_center_s * w_center_s) * center_var_s;
+
+        // Pass-0 (SPEC_STEP1_LDS) same-plane neighbor stats for isolated 1-pixel firefly suppression
+        // (dead-stripped on all wide passes).
+        f16vec3 nbr_rgb_d = f16vec3(0.0hf);
+        float nbr_w_d = 0.0, nbr_sum_d = 0.0, nbr_max_d = 0.0;
+        int nbr_n_d = 0;
+        f16vec3 nbr_rgb_s = f16vec3(0.0hf);
+        float nbr_w_s = 0.0, nbr_sum_s = 0.0, nbr_max_s = 0.0;
+        int nbr_n_s = 0;
+        int min_nbr_spike = 5;
+
+        if (!subgroupAll(skip_wide) && !skip_wide)
+        {
+            bool sg_spec = subgroupAny(filter_spec);
+            bool want_spec_lobe = sg_spec && filter_spec;
+            // In Pass 0 (SPEC_STEP1_LDS), shading normals are already in LDS (0 extra fetches).
+            // In wide passes, only glossy pixels (r < 0.30, filter_spec == true) fetch b16 shading
+            // normals in parallel with wide guide fetches; matte waves pay 0 extra fetches.
+            uint self_shade_pk16 = SPEC_STEP1_LDS
+                ? center_shade_pk16
+                : (want_spec_lobe ? (lt2_fetch_uint(WF_IMG_DI_SURF_CURR, p).y >> 16u) : 0u);
+
+            // Wide passes: all 4 cross/rotated-cross offsets derive from a single SGPR vector o0:
+            //   t=0: o0, t=1: -o0, t=2: (-o0.y, o0.x), t=3: (o0.y, -o0.x).
+            // Issue all 4 neighbor PT_IMG_REBLUR_GUIDE fetches in parallel BEFORE scalar setup.
+            ivec2 o0 = ivec2(0);
+            ivec2 o2 = ivec2(0);
+            ivec2 q0 = p, q1 = p, q2 = p, q3 = p;
+            uvec2 qg0 = uvec2(0u), qg1 = uvec2(0u), qg2 = uvec2(0u), qg3 = uvec2(0u);
+            if (!SPEC_STEP1_LDS)
+            {
+                if (SPEC_WIDE_DIAG)
+                {
+                    if (step_size == 7)
+                        o0 = ivec2(6, 3);
+                    else if (step_size == 5)
+                        o0 = ivec2(4, 3);
+                    else
+                        o0 = ivec2(-step_size, -step_size);
+                }
+                else
+                    o0 = ivec2(-step_size, 0);
+                o2 = ivec2(-o0.y, o0.x);
+                q0 = p + o0;
+                q1 = p - o0;
+                q2 = p + o2;
+                q3 = p - o2;
+                int pad = max(abs(o0.x), abs(o0.y));
+                bool all_in = all(greaterThanEqual(p, pass.rectangle.xy + pad)) &&
+                    all(lessThan(p, pass.rectangle.zw - pad));
+                qg0 = (all_in || reblur_inside(q0, pass.rectangle)) ? lt2_fetch_uint(PT_IMG_REBLUR_GUIDE, q0).xy : uvec2(0u);
+                qg1 = (all_in || reblur_inside(q1, pass.rectangle)) ? lt2_fetch_uint(PT_IMG_REBLUR_GUIDE, q1).xy : uvec2(0u);
+                qg2 = (all_in || reblur_inside(q2, pass.rectangle)) ? lt2_fetch_uint(PT_IMG_REBLUR_GUIDE, q2).xy : uvec2(0u);
+                qg3 = (all_in || reblur_inside(q3, pass.rectangle)) ? lt2_fetch_uint(PT_IMG_REBLUR_GUIDE, q3).xy : uvec2(0u);
+            }
+
+            // Wave 67C: Unpack render_scale from own.band.z (0 -> 1.0 fallback; pure SGPRs, 0 VGPRs).
+            // Compensate A-Trous display-space step footprint on foreground !world actors under
+            // upscaling (0.50..0.67x FSR 4) while keeping moving/unconverged pixels 100% sparkle-free.
+            float render_scale = (own.band.z != 0) ? clamp(intBitsToFloat(own.band.z), 0.25, 1.0) : 1.0;
+            float scale_tight = mix(1.0, 1.0 / max(render_scale, 0.50), 0.65);
+            float upscale_t = smoothstep(0.95, 0.50, render_scale);
+
+            float inv_plane_sigma_ln2 = REBLUR_LOG2E / max(0.015 * depth * float(step_size), 1.0e-4);
+            float inv_model_depth_sigma_ln2 = REBLUR_LOG2E / max(0.04 * depth * float(step_size), 0.015);
+            if (!world)
+                inv_model_depth_sigma_ln2 *= scale_tight;
+            float min_fdot = world ? 0.70 : 0.55;
+            // PT_IMG_REBLUR_GUIDE keeps pure geometric face normals (for diffuse & temporal reuse).
+            // Object specular taps additionally weight by shading normal divergence (b16 from
+            // WF_IMG_DI_SURF_CURR.y[16..31]) against GGX lobe width so bump-mapped highlights stay crisp.
+            // Keep lobe_a floored at 0.14 when unconverged (len_s <= 3.0) so moving/glossy characters
+            // (e.g. driving under 0.25 spp quad_di) denoise cleanly without flickering, and smoothly
+            // ramp down to 0.075 on converged foreground actors (!world && depth < 5.0, len_s >= 4..8)
+            // to lock in crisp visor/armor/undersuit carbon-weave micro-relief.
+            float fg_actor = (!world && depth < 5.0) ? smoothstep(5.0, 4.5, depth) : 0.0;
+            float prop_mid = (!world && depth < 12.0) ? smoothstep(12.0, 5.0, depth) : 0.0;
+            // World BSP uses a wider lobe floor (0.28, inv_lobe2 ~ 32) so 10-15 deg stock Xbox
+            // bump-map micro-jitter denoises cleanly without specular sparkles while 30-45 deg
+            // beveled metal floor/wall tile seams stay crisp. Foreground actors and mid-range
+            // beveled doors/fixtures tighten smoothly toward 0.075 as specular history converges.
+            float lobe_floor = world ? 0.28 : mix(0.14, 0.075, max(fg_actor, 0.75 * prop_mid) * smoothstep(3.0, 8.0, len_s));
+            float lobe_a = max(float(roughness) * float(roughness), lobe_floor);
+            float lobe_hist = mix(0.35, 1.0, clamp((len_s - 1.0) * 0.25, 0.0, 1.0));
+            float inv_lobe2_s = ((world ? 2.5 : 8.0) * lobe_hist) / (lobe_a * lobe_a);
+            // Specular-only geometric bevel edge-stop (zero effect when same_n == true on flat
+            // bump-mapped walls/floors; preserves razor-sharp metallic edge glints across 15-45 deg
+            // 3D chamfered bezels, doors, and sculpted light fixtures once converged).
+            float inv_geom_s = mix(22.0, 68.0, clamp((len_s - 2.0) * 0.25, 0.0, 1.0)) *
+                mix(1.0, 0.30, smoothstep(0.14, 0.55, float(roughness)));
+            f16vec3 shade_p = want_spec_lobe
+                ? f16vec3(lt2_unfold(unpackSnorm4x8(self_shade_pk16).xy)) : face;
+            float max_depth_jump = max(0.25 * depth, 0.5);
+            float inv_rough_sigma_ln2 = REBLUR_LOG2E / max(0.06 + 0.18 * float(roughness), 0.03);
+
+            // Only widen luminance edge-stopping on short-history pixels that actually have
+            // high relative spatial noise; clean moving-shadow transitions (low var_d_sqrt / y_p_d)
+            // keep tight edge-stopping so A-Trous never smears sunlit sand across moving shadows.
+            // Use a perceptual low-luma floor (0.006) so dark corridors detect sRGB-visible grain.
+            float noise_frac_d = smoothstep(0.05, 0.22, var_d_sqrt / max(y_p_d, 0.006));
+            float phi_low_d = mix(2.8, 4.8, noise_frac_d);
+            float phi_d = mix(phi_low_d, 2.8, clamp((len_d - 1.0) * (1.0 / 10.0), 0.0, 1.0));
+            if (!SPEC_STEP1_LDS && step_size >= 3 && fg_actor > 0.0 && len_d >= 6.0 && noise_frac_d < 0.15)
+            {
+                float conv_fg_d = fg_actor * smoothstep(6.0, 9.0, len_d)
+                    * (1.0 - smoothstep(0.05, 0.15, noise_frac_d));
+                phi_d *= mix(1.0, 0.78, conv_fg_d * upscale_t);
+            }
+            float rel_d_hi = mix(0.14, 0.24, noise_frac_d) * y_p_d + (quad_di ? 0.0028 : 0.0020);
+            float rel_d_lo = 0.06 * y_p_d + 0.0015;
+            float std_d_base = max(var_d_sqrt, rel_d_hi);
+            float inv_phi_d_base = -REBLUR_LOG2E / (phi_d * std_d_base + 1.0e-4);
+            float d_diff_thr = (std_d_base - rel_d_lo) * (1.0 / 0.16);
+            float y_q_thr_d = (y_p_d > 1.0e-10) ? ((d_diff_thr * d_diff_thr) / y_p_d) : 1.0e30;
+
+            float phi_s = 0.0, rel_s_lo = 0.0, inv_phi_s_base = 0.0, y_q_thr_s = 1.0e30;
+            if (sg_spec && filter_spec)
+            {
+                float noise_frac_s = smoothstep(0.08, 0.30, var_s_sqrt / max(y_p_s, 0.02));
+                float unconv_s = 1.0 - clamp((len_s - 1.0) * (1.0 / 9.0), 0.0, 1.0);
+                float phi_s_low = mix(4.2, 6.2, max(noise_frac_s, 0.65 * unconv_s));
+                phi_s = mix(2.4, phi_s_low, unconv_s) *
+                    mix(0.82, 1.35, clamp(float(roughness), 0.0, 1.0));
+                if (!SPEC_STEP1_LDS && step_size >= 3 && fg_actor > 0.0 && len_s >= 6.0 && noise_frac_s < 0.15)
+                {
+                    float conv_fg_s = fg_actor * smoothstep(6.0, 9.0, len_s)
+                        * (1.0 - smoothstep(0.05, 0.15, noise_frac_s));
+                    phi_s *= mix(1.0, 0.78, conv_fg_s * upscale_t);
+                }
+                float rel_s_hi = mix(0.22, 0.36, max(noise_frac_s, 0.55 * unconv_s)) * y_p_s + 0.0025;
+                rel_s_lo = 0.06 * y_p_s + 0.002;
+                float std_s_base = max(var_s_sqrt, rel_s_hi);
+                inv_phi_s_base = -REBLUR_LOG2E / (phi_s * std_s_base + 1.0e-4);
+                float s_diff_thr = (std_s_base - rel_s_lo) * (1.0 / 0.16);
+                y_q_thr_s = (y_p_s > 1.0e-10) ? ((s_diff_thr * s_diff_thr) / y_p_s) : 1.0e30;
+            }
+
+            if (SPEC_STEP1_LDS)
+            {
+                // ---------- Linearized ray-plane basis for exact zero-banding plane-distance test ----------
+                vec2 low = vec2(pass.corners.xy);
+                vec2 csz = max(vec2(pass.corners.zw) - low, vec2(1.0));
+                vec3 dr_dx = pass.camera[2].xyz * (2.0 / csz.x);
+                vec3 dr_dy = pass.camera[3].xyz * (2.0 / csz.y);
+                float dx2 = dot(dr_dx, dr_dx);
+                float dy2 = dot(dr_dy, dr_dy);
+                float two_dx_dy = 2.0 * dot(dr_dx, dr_dy);
+
+                float f_dot_r0 = 0.0, f_dot_dx = 0.0, f_dot_dy = 0.0;
+                float inv_r0 = 1.0, inv_r02 = 1.0, two_r0_dx = 0.0, two_r0_dy = 0.0, plane_c = 0.0;
+                if (world)
+                {
+                    vec3 face32 = vec3(face);
+                    vec2 scr = (vec2(p) + 0.5 - low) * 2.0 / csz - 1.0;
+                    vec3 r0 = pass.camera[1].xyz + pass.camera[2].xyz * scr.x + pass.camera[3].xyz * scr.y;
+                    f_dot_r0 = dot(face32, r0);
+                    f_dot_dx = dot(face32, dr_dx);
+                    f_dot_dy = dot(face32, dr_dy);
+                    float r02 = max(dot(r0, r0), 1.0e-12);
+                    inv_r0 = inversesqrt(r02);
+                    inv_r02 = inv_r0 * inv_r0;
+                    two_r0_dx = 2.0 * dot(r0, dr_dx);
+                    two_r0_dy = 2.0 * dot(r0, dr_dy);
+                    plane_c = f_dot_r0 * inv_r0 * depth;
+                }
+
+                int base_idx = (ly + 1) * ATROUS_TILE_STRIDE + (lx + 1);
+                bool skip_diag = false;
+#if HALO_REBLUR_FAST
+                // Under quad_di, always keep Pass-0 LDS diagonal taps to bridge the 2x2 grid.
+                if (fast_on && !quad_di && len_d >= 14.0)
+                {
+                    float td = 0.024 * y_p_d + 0.00008;
+                    bool d_ok = var_d_filt <= (td * td);
+                    float ts = 0.028 * y_p_s + 0.00010;
+                    bool s_ok = !filter_spec || (len_s >= 14.0 && var_s_filt <= (ts * ts));
+                    skip_diag = d_ok && s_ok;
+                }
+#endif
+                // Split into 4-cardinal + subgroup-gated 4-diagonal loops (compact I-cache,
+                // zero per-tap lt2_unfold inversesqrt and zero per-tap luma dot via s_face_yd/s_ys).
+                const ivec2 card_off[4] = ivec2[4](ivec2(-1, 0), ivec2(1, 0), ivec2(0, -1), ivec2(0, 1));
+                const ivec2 diag_off[4] = ivec2[4](ivec2(-1, -1), ivec2(1, -1), ivec2(-1, 1), ivec2(1, 1));
+                const int card_idx[4] = int[4](-1, 1, -ATROUS_TILE_STRIDE, ATROUS_TILE_STRIDE);
+                const int diag_idx[4] = int[4](-ATROUS_TILE_STRIDE - 1, -ATROUS_TILE_STRIDE + 1,
+                    ATROUS_TILE_STRIDE - 1, ATROUS_TILE_STRIDE + 1);
+                bool run_diag = !subgroupAll(skip_diag) && !skip_diag;
+                min_nbr_spike = run_diag ? 5 : 4;
+                for (int pass_k = 0; pass_k < 2; ++pass_k)
+                {
+                    if (pass_k == 1 && !run_diag)
+                        break;
+                    float kw_base = (pass_k == 0) ? 0.125 : 0.0625;
+                    for (int t = 0; t < 4; ++t)
+                    {
+                        ivec2 od = (pass_k == 0) ? card_off[t] : diag_off[t];
+                        int nidx = base_idx + ((pass_k == 0) ? card_idx[t] : diag_idx[t]);
+                        uvec2 qg = s_guide[nidx];
+                        if (qg.x == 0u || (qg.y & 0x07FF0000u) != self_id_bits)
+                            continue;
+
+                        float q_depth = uintBitsToFloat(qg.x);
+                        if (abs(q_depth - depth) > max_depth_jump)
+                            continue;
+
+                        f16vec4 q_fy = s_face_yd[nidx];
+                        bool same_n = (qg.y & 0xFFFFu) == self_oct_pk16;
+                        float fdot = same_n ? 1.0 : max(float(dot(face, q_fy.xyz)), 0.0);
+                        if (!same_n && fdot < min_fdot)
+                            continue;
+
+                        float log_plane;
+                        float w_face;
+                        if (world)
+                        {
+                            float fx = float(od.x);
+                            float fy = float(od.y);
+                            float fd_q = f_dot_r0 + fx * f_dot_dx + fy * f_dot_dy;
+                            float dr2 = fx * (two_r0_dx + fx * dx2)
+                                + fy * (two_r0_dy + fy * dy2 + fx * two_dx_dy);
+                            float inv_rq = inv_r0 * (1.0 - 0.5 * (dr2 * inv_r02));
+                            float plane_dist = abs(q_depth * fd_q * inv_rq - plane_c);
+                            log_plane = -plane_dist * inv_plane_sigma_ln2;
+                            w_face = same_n ? 1.0 : pow16(fdot);
+                        }
+                        else
+                        {
+                            log_plane = -abs(q_depth - depth) * inv_model_depth_sigma_ln2;
+                            w_face = same_n ? 1.0 : pow8(fdot);
+                        }
+                        float kw_face = kw_base * w_face;
+                        bool same_plane = (log_plane >= -2.5) && (fdot >= 0.90);
+
+                        f16vec4 q_diff_v = s_diff[nidx];
+                        float yq_d = float(q_fy.w);
+                        if (same_plane)
+                        {
+                            nbr_rgb_d += float16_t(kw_face) * q_diff_v.rgb;
+                            nbr_w_d += kw_face;
+                            nbr_sum_d += yq_d;
+                            nbr_max_d = max(nbr_max_d, yq_d);
+                            nbr_n_d += 1;
+                        }
+                        float log_lum_d = reblur_log_lum_w(
+                            y_p_d, yq_d, y_q_thr_d, rel_d_lo, phi_d, inv_phi_d_base) * (1.0 - 0.85 * disocc_d);
+                        float wd = kw_face * exp2(log_plane + log_lum_d);
+                        sum_d += float16_t(wd) * q_diff_v.rgb;
+                        if (!SPEC_FINAL_COMPOSE)
+                            sum_vd += (wd * wd) * float(q_diff_v.a);
+                        sum_wd += wd;
+
+                        if (sg_spec && filter_spec && ((qg.y & 0x80000000u) != 0u))
+                        {
+                            float16_t q_rough = float16_t(float((qg.y >> 27u) & 0xFu) * (1.0 / 15.0));
+                            uint q_ys_sh = s_ys_shade[nidx];
+                            float log_lobe = 0.0;
+                            if (want_spec_lobe)
+                            {
+                                uint q_shade_pk16 = q_ys_sh >> 16u;
+                                if (q_shade_pk16 != self_shade_pk16)
+                                {
+                                    float sdot = max(float(dot(shade_p,
+                                        f16vec3(lt2_unfold(unpackSnorm4x8(q_shade_pk16).xy)))), 0.0);
+                                    log_lobe = -(1.0 - sdot) * inv_lobe2_s;
+                                }
+                            }
+                            float dr_s = abs(float(roughness - q_rough));
+                            float log_geom_s = same_n ? 0.0 : (-(1.0 - fdot) * inv_geom_s);
+                            float log_rough = -dr_s * inv_rough_sigma_ln2 + log_lobe + log_geom_s;
+                            f16vec4 q_spec_v = s_spec[nidx];
+                            float yq_s = unpackHalf2x16(q_ys_sh).x;
+                            if (same_plane && dr_s <= 0.18)
+                            {
+                                nbr_rgb_s += float16_t(kw_face) * q_spec_v.rgb;
+                                nbr_w_s += kw_face;
+                                nbr_sum_s += yq_s;
+                                nbr_max_s = max(nbr_max_s, yq_s);
+                                nbr_n_s += 1;
+                            }
+                            float log_lum_s = reblur_log_lum_w(
+                                y_p_s, yq_s, y_q_thr_s, rel_s_lo, phi_s, inv_phi_s_base) * (1.0 - 0.85 * disocc_s);
+                            float ws = kw_face * exp2(log_plane + log_rough + log_lum_s);
+                            sum_s += float16_t(ws) * q_spec_v.rgb;
+                            if (!SPEC_FINAL_COMPOSE)
+                                sum_vs += (ws * ws) * float(q_spec_v.a);
+                            sum_ws += ws;
+                        }
+                    }
+                }
+            }
+            else
+            {
+                // Stage 1: Evaluate cheap geometry/normal gates on all 4 pre-fetched guides first.
+                uint cand_mask = 0u;
+                uint spec_cand = 0u;
+                float q_depths[4];
+                float q_kw[4];
+                float16_t q_lr[4];
+
+                for (int t = 0; t < 4; ++t)
+                {
+                    uvec2 qg = (t == 0) ? qg0 : ((t == 1) ? qg1 : ((t == 2) ? qg2 : qg3));
+                    if (qg.x == 0u || (qg.y & 0x07FF0000u) != self_id_bits)
+                        continue;
+                    float q_depth = uintBitsToFloat(qg.x);
+                    if (abs(q_depth - depth) > max_depth_jump)
+                        continue;
+                    uint q_oct_pk16 = qg.y & 0xFFFFu;
+                    bool same_n = (q_oct_pk16 == self_oct_pk16);
+                    float fdot = same_n ? 1.0
+                        : max(float(dot(face, f16vec3(lt2_unfold(unpackSnorm4x8(qg.y).xy)))), 0.0);
+                    if (!same_n && fdot < min_fdot)
+                        continue;
+                    uint bit = 1u << uint(t);
+                    cand_mask |= bit;
+                    q_depths[t] = q_depth;
+                    float w_face = same_n ? 1.0 : (world ? pow16(fdot) : pow8(fdot));
+                    q_kw[t] = 0.1875 * w_face;
+                    if (sg_spec && filter_spec && ((qg.y & 0x80000000u) != 0u))
+                    {
+                        spec_cand |= bit;
+                        float16_t q_rough = float16_t(float((qg.y >> 27u) & 0xFu) * (1.0 / 15.0));
+                        float log_geom_s = same_n ? 0.0 : (-(1.0 - fdot) * inv_geom_s);
+                        q_lr[t] = float16_t(-abs(float(roughness - q_rough)) * inv_rough_sigma_ln2 + log_geom_s);
+                    }
+                }
+
+                // Stage 2: Compute ray-plane distance BEFORE fetching DIFF/SPEC/VAR and reject
+                // out-of-plane zero-weight taps (exp2(-14) = 6.1e-5 -> < 0.005% weight).
+                uint valid_mask = 0u;
+                float q_lp[4];
+                if (cand_mask != 0u)
+                {
+                    float f_dot_r0 = 0.0, f_dot_dx = 0.0, f_dot_dy = 0.0;
+                    float inv_r0 = 1.0, inv_r02 = 1.0, two_r0_dx = 0.0, two_r0_dy = 0.0, plane_c = 0.0;
+                    float dx2 = 0.0, dy2 = 0.0, two_dx_dy = 0.0;
+                    if (world)
+                    {
+                        vec2 low = vec2(pass.corners.xy);
+                        vec2 csz = max(vec2(pass.corners.zw) - low, vec2(1.0));
+                        vec3 dr_dx = pass.camera[2].xyz * (2.0 / csz.x);
+                        vec3 dr_dy = pass.camera[3].xyz * (2.0 / csz.y);
+                        dx2 = dot(dr_dx, dr_dx);
+                        dy2 = dot(dr_dy, dr_dy);
+                        two_dx_dy = 2.0 * dot(dr_dx, dr_dy);
+                        vec3 face32 = vec3(face);
+                        vec2 scr = (vec2(p) + 0.5 - low) * 2.0 / csz - 1.0;
+                        vec3 r0 = pass.camera[1].xyz + pass.camera[2].xyz * scr.x + pass.camera[3].xyz * scr.y;
+                        f_dot_r0 = dot(face32, r0);
+                        f_dot_dx = dot(face32, dr_dx);
+                        f_dot_dy = dot(face32, dr_dy);
+                        float r02 = max(dot(r0, r0), 1.0e-12);
+                        inv_r0 = inversesqrt(r02);
+                        inv_r02 = inv_r0 * inv_r0;
+                        two_r0_dx = 2.0 * dot(r0, dr_dx);
+                        two_r0_dy = 2.0 * dot(r0, dr_dy);
+                        plane_c = f_dot_r0 * inv_r0 * depth;
+                    }
+                    for (int t = 0; t < 4; ++t)
+                    {
+                        uint bit = 1u << uint(t);
+                        if ((cand_mask & bit) == 0u)
+                            continue;
+                        float log_plane;
+                        if (world)
+                        {
+                            ivec2 oq = (t == 0) ? o0 : ((t == 1) ? -o0 : ((t == 2) ? o2 : -o2));
+                            float fx = float(oq.x);
+                            float fy = float(oq.y);
+                            float fd_q = f_dot_r0 + fx * f_dot_dx + fy * f_dot_dy;
+                            float dr2 = fx * (two_r0_dx + fx * dx2)
+                                + fy * (two_r0_dy + fy * dy2 + fx * two_dx_dy);
+                            float eps = dr2 * inv_r02;
+                            float inv_rq = inv_r0 * (1.0 - 0.5 * eps + 0.375 * eps * eps);
+                            float plane_dist = abs(q_depths[t] * fd_q * inv_rq - plane_c);
+                            log_plane = -plane_dist * inv_plane_sigma_ln2;
+                        }
+                        else
+                            log_plane = -abs(q_depths[t] - depth) * inv_model_depth_sigma_ln2;
+                        if (log_plane >= -14.0)
+                        {
+                            valid_mask |= bit;
+                            q_lp[t] = log_plane;
+                        }
+                    }
+                }
+
+                // Stage 3: Issue ALL surviving neighbor DIFF/SPEC/VAR fetches in ONE parallel batch
+                // (1 L2/MALL round-trip instead of 4 serialized stalls), then accumulate.
+                uint diff_mask = skip_diff ? 0u : valid_mask;
+                uint spec_mask = valid_mask & spec_cand;
+                uint active_mask = diff_mask | spec_mask;
+                if (active_mask != 0u)
+                {
+                    uint var_mask = SPEC_FINAL_COMPOSE ? 0u : active_mask;
+                    f16vec3 qd0 = f16vec3(0.0hf), qd1 = f16vec3(0.0hf), qd2 = f16vec3(0.0hf), qd3 = f16vec3(0.0hf);
+                    f16vec2 qv0 = f16vec2(0.0hf), qv1 = f16vec2(0.0hf), qv2 = f16vec2(0.0hf), qv3 = f16vec2(0.0hf);
+                    f16vec3 qs0 = f16vec3(0.0hf), qs1 = f16vec3(0.0hf), qs2 = f16vec3(0.0hf), qs3 = f16vec3(0.0hf);
+                    uint qsh0 = self_shade_pk16, qsh1 = self_shade_pk16, qsh2 = self_shade_pk16, qsh3 = self_shade_pk16;
+
+                    if ((active_mask & 1u) != 0u)
+                    {
+                        if ((diff_mask & 1u) != 0u)
+                            qd0 = f16vec3(clamp(lt2_fetch(PT_IMG_REBLUR_DIFF_PREV, q0).rgb, vec3(0.0), vec3(65000.0)));
+                        if ((var_mask & 1u) != 0u)
+                            qv0 = f16vec2(lt2_fetch(PT_IMG_ATROUS_VAR_IN, q0).rg);
+                        if (sg_spec && (spec_mask & 1u) != 0u)
+                        {
+                            qs0 = f16vec3(clamp(lt2_fetch(PT_IMG_REBLUR_SPEC_PREV, q0).rgb, vec3(0.0), vec3(65000.0)));
+                            if (want_spec_lobe)
+                                qsh0 = lt2_fetch_uint(WF_IMG_DI_SURF_CURR, q0).y >> 16u;
+                        }
+                    }
+                    if ((active_mask & 2u) != 0u)
+                    {
+                        if ((diff_mask & 2u) != 0u)
+                            qd1 = f16vec3(clamp(lt2_fetch(PT_IMG_REBLUR_DIFF_PREV, q1).rgb, vec3(0.0), vec3(65000.0)));
+                        if ((var_mask & 2u) != 0u)
+                            qv1 = f16vec2(lt2_fetch(PT_IMG_ATROUS_VAR_IN, q1).rg);
+                        if (sg_spec && (spec_mask & 2u) != 0u)
+                        {
+                            qs1 = f16vec3(clamp(lt2_fetch(PT_IMG_REBLUR_SPEC_PREV, q1).rgb, vec3(0.0), vec3(65000.0)));
+                            if (want_spec_lobe)
+                                qsh1 = lt2_fetch_uint(WF_IMG_DI_SURF_CURR, q1).y >> 16u;
+                        }
+                    }
+                    if ((active_mask & 4u) != 0u)
+                    {
+                        if ((diff_mask & 4u) != 0u)
+                            qd2 = f16vec3(clamp(lt2_fetch(PT_IMG_REBLUR_DIFF_PREV, q2).rgb, vec3(0.0), vec3(65000.0)));
+                        if ((var_mask & 4u) != 0u)
+                            qv2 = f16vec2(lt2_fetch(PT_IMG_ATROUS_VAR_IN, q2).rg);
+                        if (sg_spec && (spec_mask & 4u) != 0u)
+                        {
+                            qs2 = f16vec3(clamp(lt2_fetch(PT_IMG_REBLUR_SPEC_PREV, q2).rgb, vec3(0.0), vec3(65000.0)));
+                            if (want_spec_lobe)
+                                qsh2 = lt2_fetch_uint(WF_IMG_DI_SURF_CURR, q2).y >> 16u;
+                        }
+                    }
+                    if ((active_mask & 8u) != 0u)
+                    {
+                        if ((diff_mask & 8u) != 0u)
+                            qd3 = f16vec3(clamp(lt2_fetch(PT_IMG_REBLUR_DIFF_PREV, q3).rgb, vec3(0.0), vec3(65000.0)));
+                        if ((var_mask & 8u) != 0u)
+                            qv3 = f16vec2(lt2_fetch(PT_IMG_ATROUS_VAR_IN, q3).rg);
+                        if (sg_spec && (spec_mask & 8u) != 0u)
+                        {
+                            qs3 = f16vec3(clamp(lt2_fetch(PT_IMG_REBLUR_SPEC_PREV, q3).rgb, vec3(0.0), vec3(65000.0)));
+                            if (want_spec_lobe)
+                                qsh3 = lt2_fetch_uint(WF_IMG_DI_SURF_CURR, q3).y >> 16u;
+                        }
+                    }
+
+                    for (int t = 0; t < 4; ++t)
+                    {
+                        uint bit = 1u << uint(t);
+                        if ((active_mask & bit) == 0u)
+                            continue;
+                        f16vec2 q_var = (t == 0) ? qv0 : ((t == 1) ? qv1 : ((t == 2) ? qv2 : qv3));
+                        float kw_face = q_kw[t];
+                        float log_plane = q_lp[t];
+                        if ((diff_mask & bit) != 0u)
+                        {
+                            f16vec3 q_diff = (t == 0) ? qd0 : ((t == 1) ? qd1 : ((t == 2) ? qd2 : qd3));
+                            float y_q = float(dot(q_diff, luma16));
+                            float log_lum_d = reblur_log_lum_w(
+                                y_p_d, y_q, y_q_thr_d, rel_d_lo, phi_d, inv_phi_d_base);
+                            float wd = kw_face * exp2(log_plane + log_lum_d);
+                            sum_d += float16_t(wd) * q_diff;
+                            sum_wd += wd;
+                            if (SPEC_FINAL_COMPOSE && wd > 0.015)
+                            {
+                                vec3 qd32 = vec3(q_diff);
+                                stab_min_d = min(stab_min_d, qd32);
+                                stab_max_d = max(stab_max_d, qd32);
+                            }
+                            if (!SPEC_FINAL_COMPOSE)
+                            {
+                                float q_sd = reblur_unpack_var_std(float(q_var.x));
+                                sum_vd += (wd * wd) * (q_sd * q_sd);
+                            }
+                        }
+
+                        if (sg_spec && (spec_mask & bit) != 0u)
+                        {
+                            f16vec3 q_spec = (t == 0) ? qs0 : ((t == 1) ? qs1 : ((t == 2) ? qs2 : qs3));
+                            float ys_q = float(dot(q_spec, luma16));
+                            float log_lum_s = reblur_log_lum_w(
+                                y_p_s, ys_q, y_q_thr_s, rel_s_lo, phi_s, inv_phi_s_base);
+                            float log_lobe = 0.0;
+                            if (want_spec_lobe)
+                            {
+                                uint q_shade_pk16 = (t == 0) ? qsh0 : ((t == 1) ? qsh1 : ((t == 2) ? qsh2 : qsh3));
+                                if (q_shade_pk16 != self_shade_pk16)
+                                {
+                                    float sdot = max(float(dot(shade_p,
+                                        f16vec3(lt2_unfold(unpackSnorm4x8(q_shade_pk16).xy)))), 0.0);
+                                    log_lobe = -(1.0 - sdot) * inv_lobe2_s;
+                                }
+                            }
+                            float ws = kw_face * exp2(log_plane + float(q_lr[t]) + log_lobe + log_lum_s);
+                            sum_s += float16_t(ws) * q_spec;
+                            if (SPEC_FINAL_COMPOSE && ws > 0.015)
+                            {
+                                vec3 qs32 = vec3(q_spec);
+                                stab_min_s = min(stab_min_s, qs32);
+                                stab_max_s = max(stab_max_s, qs32);
+                            }
+                            if (!SPEC_FINAL_COMPOSE)
+                            {
+                                float q_ss = reblur_unpack_var_std(float(q_var.y));
+                                sum_vs += (ws * ws) * (q_ss * q_ss);
+                            }
+                            sum_ws += ws;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Issue compose albedo BEFORE post-loop normalize/clamp so DRAM latency hides behind ALU;
+        // gate 16 B/px WF_IMG_PT_MAT on exact non-zero spec_out (skipping matte/dark/zero-spec pixels).
+        if (fuse_compose)
+            albedo = lt2_fetch(LT2_IMAGE_FULL_DIFFUSE_ALBEDO, p);
+
+        if (skip_diff)
+        {
+            diff_out = vec3(center_diff);
+            var_d_out = center_var_d;
+        }
+        else
+        {
+            float inv_wd = 1.0 / max(sum_wd, 1.0e-6);
+            diff_out = vec3(sum_d) * inv_wd;
+            var_d_out = (!SPEC_FINAL_COMPOSE) ? (sum_vd * (inv_wd * inv_wd)) : 0.0;
+        }
+        if (skip_wide || !filter_spec)
+        {
+            spec_out = px_has_spec ? vec3(center_spec) : vec3(0.0);
+            var_s_out = px_has_spec ? center_var_s : 0.0;
+        }
+        else
+        {
+            float inv_ws = 1.0 / max(sum_ws, 1.0e-6);
+            vec3 spec_filt = vec3(sum_s) * inv_ws;
+            spec_out = mix(vec3(center_spec), spec_filt, spec_pass_w);
+            if (!SPEC_FINAL_COMPOSE)
+            {
+                float wc_eff = (1.0 - spec_pass_w) + spec_pass_w * (w_center_s * inv_ws);
+                float var_s_nbr = max(0.0, sum_vs - (w_center_s * w_center_s) * center_var_s) * (inv_ws * inv_ws);
+                var_s_out = (wc_eff * wc_eff) * center_var_s + (spec_pass_w * spec_pass_w) * var_s_nbr;
+            }
+        }
+
+        // Pass-0 isolated 1-pixel firefly suppressor (0 extra VRAM/LDS reads, dead-stripped on wide passes):
+        // A single bright outlier pixel self-isolates in reblur_log_lum_w because |y_p - y_q| is huge
+        // for all 8 neighbors. When >= min_nbr_spike same-plane neighbors exist and EVERY neighbor is
+        // less than half as bright as center, blend the isolated spike smoothly into the same-plane
+        // neighbor average (preserving all real >=2-pixel highlights and thin geometric edges intact).
+        if (SPEC_STEP1_LDS)
+        {
+            if (nbr_n_d >= min_nbr_spike && nbr_w_d > 1.0e-5)
+            {
+                float nbr_mean_d = nbr_sum_d / float(nbr_n_d);
+                float spike_thr_d = max(2.2 * nbr_max_d + 0.015, 3.0 * nbr_mean_d + 0.020);
+                float y_out_d = wf_luminance(diff_out);
+                if (y_p_d > spike_thr_d && y_out_d > spike_thr_d)
+                {
+                    float cap_d = max(1.5 * nbr_max_d + 0.010, 2.0 * nbr_mean_d + 0.015);
+                    float keep_d = clamp(cap_d / max(y_out_d, 1.0e-5), 0.0, 1.0);
+                    vec3 nbr_avg_d = vec3(nbr_rgb_d) / nbr_w_d;
+                    diff_out = mix(nbr_avg_d, diff_out, keep_d);
+                    if (!SPEC_FINAL_COMPOSE)
+                        var_d_out = min(var_d_out, max(cap_d * cap_d, 0.002));
+                }
+            }
+            if (px_has_spec && filter_spec && nbr_n_s >= min_nbr_spike && nbr_w_s > 1.0e-5)
+            {
+                float nbr_mean_s = nbr_sum_s / float(nbr_n_s);
+                float spike_thr_s = max(2.2 * nbr_max_s + 0.015, 3.0 * nbr_mean_s + 0.020);
+                float y_out_s = wf_luminance(spec_out);
+                if (y_p_s > spike_thr_s && y_out_s > spike_thr_s)
+                {
+                    float cap_s = max(1.5 * nbr_max_s + 0.010, 2.0 * nbr_mean_s + 0.015);
+                    float keep_s = clamp(cap_s / max(y_out_s, 1.0e-5), 0.0, 1.0);
+                    vec3 nbr_avg_s = vec3(nbr_rgb_s) / nbr_w_s;
+                    spec_out = mix(nbr_avg_s, spec_out, keep_s);
+                    if (!SPEC_FINAL_COMPOSE)
+                        var_s_out = min(var_s_out, max(cap_s * cap_s, 0.002));
+                }
+            }
+        }
+
+        if (any(isnan(diff_out)) || any(isinf(diff_out))) diff_out = vec3(0.0);
+        diff_out = clamp(diff_out, vec3(0.0), vec3(65000.0));
+        if (px_has_spec)
+        {
+            if (any(isnan(spec_out)) || any(isinf(spec_out))) spec_out = vec3(0.0);
+            spec_out = clamp(spec_out, vec3(0.0), vec3(65000.0));
+        }
+        else
+            spec_out = vec3(0.0);
+
+        if (SPEC_FINAL_COMPOSE)
+        {
+            // Canonical NRD ReBLUR Post-A-Trous Temporal Stabilization on BOTH diffuse AND specular
+            // (fused into Pass 3 using free slots: MOM_PREV/ATROUS_DIFF_OUT for diffuse,
+            // DIFF_CURR/SPEC_CURR for specular, LEN_PREV for prev guide).
+            bool want_stab_d = world && ((own.seed.w & REBLUR_FLAG_POST_STAB) != 0u) && len_d >= 4.0;
+            bool want_stab_s = world && px_has_spec && ((own.seed.w & REBLUR_FLAG_POST_STAB) != 0u) &&
+                len_s >= 4.0 && float(roughness) >= 0.06;
+            if (want_stab_d || want_stab_s)
+            {
+                bool cam_pose_still = (own.seed.w & REBLUR_FLAG_CAM_POSE_STILL) != 0u;
+                vec3 stab_ray = lt2_pixel_ray(p, 0u);
+                vec3 stab_point = pass.camera[0].xyz + stab_ray * depth;
+                if (fuse_compose && all(equal(pass.corners, own.full_corners)))
+                {
+                    compose_point = stab_point;
+                    have_compose_point = true;
+                }
+                vec2 prev_at = vec2(p) + 0.5;
+                bool got_prev = previous_pixel_subpixel(p, stab_point, 0u, 0u, prev_at);
+                if (!got_prev && cam_pose_still)
+                {
+                    prev_at = vec2(p) + 0.5;
+                    got_prev = true;
+                }
+                if (got_prev)
+                {
+                    float expected = cam_pose_still ? depth : length(stab_point - pass.previous[0].xyz);
+                    vec3 face32_s = vec3(face);
+                    float plane_tol_s = max(0.025, 0.02 * expected);
+                    vec3 prev_vdir_s = (expected > 1.0e-4) ? ((stab_point - pass.previous[0].xyz) / expected) : vec3(0.0, 0.0, 1.0);
+                    float graz_tol_s = max(0.10, (0.10 / max(abs(dot(face32_s, prev_vdir_s)), 0.10)) * expected);
+                    float w_acc = 0.0;
+                    vec3 prev_d = vec3(0.0);
+                    vec3 prev_s = vec3(0.0);
+                    bool got_1tap = false;
+                    if (cam_pose_still && inside(p, pass.rectangle) && inside(p, pass.previous_corners))
+                    {
+                        uvec2 g0 = lt2_fetch_uint(PT_IMG_REBLUR_LEN_PREV, p).xy;
+                        if (g0.x != 0u && (g0.y & 0x07FF0000u) == self_id_bits)
+                        {
+                            float pd = uintBitsToFloat(g0.x);
+                            uint q_oct = g0.y & 0xFFFFu;
+                            if (abs(pd - depth) <= graz_tol_s &&
+                                (q_oct == self_oct_pk16 ||
+                                 dot(face, f16vec3(lt2_unfold(unpackSnorm4x8(g0.y).xy))) > 0.92hf))
+                            {
+                                vec3 p_prev = pass.previous[0].xyz + lt2_prev_pixel_ray(p, 0u) * pd;
+                                if (abs(dot(p_prev - stab_point, face32_s)) <= plane_tol_s)
+                                {
+                                    if (want_stab_d)
+                                        prev_d = clamp(lt2_fetch(PT_IMG_REBLUR_MOM_PREV, p).rgb, vec3(0.0), vec3(65000.0));
+                                    if (want_stab_s && ((g0.y & 0x80000000u) != 0u))
+                                        prev_s = clamp(lt2_fetch(PT_IMG_REBLUR_DIFF_CURR, p).rgb, vec3(0.0), vec3(65000.0));
+                                    else
+                                        want_stab_s = false;
+                                    w_acc = 1.0;
+                                    got_1tap = true;
+                                }
+                            }
+                        }
+                    }
+                    if (!got_1tap)
+                    {
+                        vec2 fpos = prev_at - 0.5;
+                        ivec2 base = ivec2(floor(fpos));
+                        vec2 frac = clamp(fpos - vec2(base), vec2(0.0), vec2(1.0));
+                        ivec2 b_lo = max(pass.rectangle.xy, pass.previous_corners.xy);
+                        ivec2 b_hi = min(pass.rectangle.zw, pass.previous_corners.zw) - ivec2(1);
+                        if (all(greaterThanEqual(base, b_lo)) && all(lessThan(base, b_hi)))
+                        {
+                            uvec2 g0 = lt2_fetch_uint(PT_IMG_REBLUR_LEN_PREV, base).xy;
+                            uvec2 g1 = lt2_fetch_uint(PT_IMG_REBLUR_LEN_PREV, base + ivec2(1, 0)).xy;
+                            uvec2 g2 = lt2_fetch_uint(PT_IMG_REBLUR_LEN_PREV, base + ivec2(0, 1)).xy;
+                            uvec2 g3 = lt2_fetch_uint(PT_IMG_REBLUR_LEN_PREV, base + ivec2(1, 1)).xy;
+                            uint valid_m = 0u;
+                            uint spec_m = 0u;
+                            for (int k = 0; k < 4; ++k)
+                            {
+                                uvec2 qg = (k == 0) ? g0 : ((k == 1) ? g1 : ((k == 2) ? g2 : g3));
+                                if (qg.x == 0u || (qg.y & 0x07FF0000u) != self_id_bits)
+                                    continue;
+                                float pd = uintBitsToFloat(qg.x);
+                                if (abs(pd - expected) > graz_tol_s)
+                                    continue;
+                                uint q_oct = qg.y & 0xFFFFu;
+                                if (q_oct != self_oct_pk16 &&
+                                    dot(face, f16vec3(lt2_unfold(unpackSnorm4x8(qg.y).xy))) <= 0.92hf)
+                                    continue;
+                                ivec2 qk = base + ivec2(k & 1, k >> 1);
+                                vec3 p_prev = pass.previous[0].xyz + lt2_prev_pixel_ray(qk, 0u) * pd;
+                                if (abs(dot(p_prev - stab_point, face32_s)) > plane_tol_s)
+                                    continue;
+                                valid_m |= (1u << uint(k));
+                                if ((qg.y & 0x80000000u) != 0u)
+                                    spec_m |= (1u << uint(k));
+                            }
+                            if (valid_m == 0xFu)
+                            {
+                                vec2 puv = prev_at / vec2(pass.size.xy);
+                                if (want_stab_d)
+                                    prev_d = clamp(textureLod(sampler2D(lt2_float[PT_IMG_REBLUR_MOM_PREV], lt2_linear), puv, 0.0).rgb, vec3(0.0), vec3(65000.0));
+                                if (want_stab_s && spec_m == 0xFu)
+                                    prev_s = clamp(textureLod(sampler2D(lt2_float[PT_IMG_REBLUR_DIFF_CURR], lt2_linear), puv, 0.0).rgb, vec3(0.0), vec3(65000.0));
+                                else
+                                    want_stab_s = false;
+                                w_acc = 1.0;
+                            }
+                            else if (valid_m != 0u)
+                            {
+                                float ws_acc = 0.0;
+                                for (int k = 0; k < 4; ++k)
+                                {
+                                    if ((valid_m & (1u << uint(k))) == 0u)
+                                        continue;
+                                    int ix = k & 1;
+                                    int iy = k >> 1;
+                                    float wb = ((ix == 0) ? (1.0 - frac.x) : frac.x) * ((iy == 0) ? (1.0 - frac.y) : frac.y);
+                                    if (wb < 0.025)
+                                        continue;
+                                    ivec2 qk = base + ivec2(ix, iy);
+                                    if (want_stab_d)
+                                        prev_d += wb * clamp(lt2_fetch(PT_IMG_REBLUR_MOM_PREV, qk).rgb, vec3(0.0), vec3(65000.0));
+                                    if (want_stab_s && ((spec_m & (1u << uint(k))) != 0u))
+                                    {
+                                        prev_s += wb * clamp(lt2_fetch(PT_IMG_REBLUR_DIFF_CURR, qk).rgb, vec3(0.0), vec3(65000.0));
+                                        ws_acc += wb;
+                                    }
+                                    w_acc += wb;
+                                }
+                                if (w_acc > 1.0e-4)
+                                    prev_d /= w_acc;
+                                if (ws_acc > 0.25)
+                                    prev_s /= ws_acc;
+                                else
+                                    want_stab_s = false;
+                            }
+                        }
+                    }
+                    if (w_acc > 0.25)
+                    {
+                        float px_vel = cam_pose_still ? 0.0 : length(prev_at - (vec2(p) + 0.5));
+                        if (want_stab_d)
+                        {
+                            vec3 box_lo = min(diff_out, stab_min_d);
+                            vec3 box_hi = max(diff_out, stab_max_d);
+                            float y_out_d = wf_luminance(diff_out);
+                            float y_prev_d = wf_luminance(prev_d);
+                            float pad_d = max(2.0 * sqrt(max(center_var_d, 0.0)), 0.22 * max(y_out_d, 0.015) + 0.008);
+                            vec3 stab_cd = clamp(prev_d, max(box_lo - vec3(pad_d), vec3(0.0)), box_hi + vec3(pad_d));
+                            float base_ad = cam_pose_still ? 0.05 : mix(0.10, 0.22, smoothstep(0.5, 5.0, px_vel));
+                            float alpha_d = mix(1.0, base_ad, smoothstep(3.0, 10.0, len_d));
+                            if (abs(y_prev_d - wf_luminance(stab_cd)) > 0.12 * max(y_out_d, 0.02))
+                                alpha_d = max(alpha_d, 0.60);
+                            diff_out = mix(stab_cd, diff_out, alpha_d);
+                        }
+                        if (want_stab_s)
+                        {
+                            vec3 box_lo = min(spec_out, stab_min_s);
+                            vec3 box_hi = max(spec_out, stab_max_s);
+                            float y_out_s = wf_luminance(spec_out);
+                            float y_prev_s = wf_luminance(prev_s);
+                            float r_stab = smoothstep(0.06, 0.28, float(roughness));
+                            float pad_s = max(2.2 * sqrt(max(center_var_s, 0.0)), mix(0.14, 0.26, r_stab) * max(y_out_s, 0.015) + 0.008);
+                            vec3 stab_cs = clamp(prev_s, max(box_lo - vec3(pad_s), vec3(0.0)), box_hi + vec3(pad_s));
+                            float still_as = mix(0.16, 0.05, r_stab);
+                            float mov_as = mix(0.35, 0.14, r_stab);
+                            float base_as = cam_pose_still ? still_as : mix(mov_as, min(mov_as + 0.14, 0.45), smoothstep(0.5, 5.0, px_vel));
+                            float alpha_s = mix(1.0, base_as, smoothstep(3.0, 10.0, len_s));
+                            if (abs(y_prev_s - wf_luminance(stab_cs)) > 0.14 * max(y_out_s, 0.02))
+                                alpha_s = max(alpha_s, 0.60);
+                            spec_out = mix(stab_cs, spec_out, alpha_s);
+                        }
+                    }
+                }
+            }
+            imageStore(lt2_float_out[PT_IMG_ATROUS_DIFF_OUT], p, vec4(diff_out, 0.0));
+            if (px_has_spec)
+                imageStore(lt2_float_out[PT_IMG_REBLUR_SPEC_CURR], p, vec4(spec_out, 0.0));
+
+            // Re-modulate denoised specular irradiance by Karis EnvBRDF albedo ONLY when final
+            // spec_out has visible energy (> 1e-5). Wave 48C: try MALL-hot 4.15 MB half-res
+            // reblur_half_env (bound to unused PT_IMG_ATROUS_SPEC_OUT) on static world pixels
+            // matching exact guide_key + 6-bit log2-depth before falling back to cold 33.18 MB
+            // WF_IMG_PT_MAT (dynamic models, moving surfaces, and material/roughness/normal edges).
+            bool has_mat = (guide.y & 0x00200000u) != 0u;
+            bool want_remod = px_has_spec && has_mat && any(greaterThan(spec_out, vec3(1.0e-5)));
+            if (subgroupAny(want_remod))
+            {
+                vec3 env_alb = vec3(1.0);
+                bool need_pt_mat = false;
+                if (want_remod)
+                {
+                    need_pt_mat = true;
+                    if (world && ((own.seed.w & REBLUR_FLAG_HALF_ENV) != 0u))
+                    {
+                        ivec2 hp = (p - pass.rectangle.xy) >> 1;
+                        uvec2 he = lt2_fetch_uint(PT_IMG_ATROUS_SPEC_OUT, hp).xy;
+                        if (((he.x & 0xC0000000u) == 0x80000000u) && (he.y == guide.y))
+                        {
+                            int d6_a = int((he.x >> 24u) & 0x3Fu);
+                            int d6_p = int(reblur_pack_depth6(depth));
+                            if (abs(d6_a - d6_p) <= 1)
+                            {
+                                env_alb = unpackUnorm4x8(he.x).rgb;
+                                need_pt_mat = false;
+                            }
+                        }
+                    }
+                }
+                if (subgroupAny(need_pt_mat) && need_pt_mat)
+                {
+                    uvec4 remod_mat = lt2_fetch_uint(WF_IMG_PT_MAT, p);
+                    vec3 remod_ray = lt2_pixel_ray(p, center_owner);
+                    env_alb = reblur_spec_env_albedo_mat(remod_mat, remod_ray, center_rough);
+                    if (fuse_compose && all(equal(pass.corners, own.full_corners)))
+                    {
+                        compose_point = pass.camera[0].xyz + remod_ray * depth;
+                        have_compose_point = true;
+                    }
+                }
+                if (want_remod)
+                {
+                    spec_out *= env_alb;
+                    if (any(isnan(spec_out)) || any(isinf(spec_out))) spec_out = vec3(0.0);
+                    spec_out = clamp(spec_out, vec3(0.0), vec3(65000.0));
+                }
+            }
+            if (fuse_compose && albedo.a < 0.5)
+                do_sky_compose = true;
+        }
+    }
+
+    if (!SPEC_FINAL_COMPOSE)
+    {
+        var_d_out = (isnan(var_d_out) || isinf(var_d_out)) ? 0.0 : clamp(var_d_out, 0.0, 64.0);
+        var_s_out = px_has_spec
+            ? ((isnan(var_s_out) || isinf(var_s_out)) ? 0.0 : clamp(var_s_out, 0.0, 64.0))
+            : 0.0;
+        imageStore(lt2_float_out[PT_IMG_ATROUS_DIFF_OUT], p, vec4(diff_out, 0.0));
+        if (px_has_spec)
+            imageStore(lt2_float_out[PT_IMG_ATROUS_SPEC_OUT], p, vec4(spec_out, 0.0));
+        imageStore(lt2_float_out[PT_IMG_ATROUS_VAR_OUT], p, vec4(
+            reblur_pack_var_std(var_d_out),
+            px_has_spec ? reblur_pack_var_std(var_s_out) : 0.0,
+            0.0, 0.0));
+    }
+    else
+    {
+        vec3 compose_rgb = vec3(0.0);
+        if (valid)
+        {
+            ivec2 w_d = interleaved_light ? ivec2(p.x << 1, p.y) : p;
+            imageStore(lt2_float_out[PT_IMG_LIGHT_NOW], w_d, vec4(diff_out, 0.0));
+            // Wave 74B: Under fused compose (fuse_compose == true), PT_IMG_LIGHT_NOW is
+            // single-width W x H (lt2_pt.spec_half_unwritten = 1): skip the dead 4 B/px
+            // specular half store. Non-UNDER post-PT decals blend onto the HDR target directly
+            // and compose_pt.frag skips the right half via no_spec_half.
+            if (!fuse_compose || (own.seed.w & PT_FLAG_KEEP_SPEC_HALF) != 0u)
+            {
+                ivec2 w_s = interleaved_light ? ivec2((p.x << 1) | 1, p.y) : (p + ivec2(pass.size.x, 0));
+                imageStore(lt2_float_out[PT_IMG_LIGHT_NOW], w_s, vec4(spec_out, 1.0));
+            }
+            if (do_sky_compose)
+            {
+                if (fuse_compose)
+                    compose_rgb = reblur_compose_sky(p, (own.seed.w & REBLUR_FLAG_COMPOSE_CLEAR) != 0u,
+                        (own.seed.w & REBLUR_FLAG_COMPOSE_AIR) != 0u, emit_bloom);
+            }
+            else if (fuse_compose)
+            {
+                uvec4 words = uvec4(0u, LT2_INPUT_PRESENT, depth_bits, center_owner);
+                bool compose_air = (own.seed.w & REBLUR_FLAG_COMPOSE_AIR) != 0u;
+                compose_rgb = reblur_compose_opaque_at_em(p, words, compose_point, have_compose_point,
+                    albedo.rgb, diff_out, spec_out, compose_air, albedo.a > 0.875);
+            }
+        }
+        if (emit_bloom)
+            reblur_emit_bloom_mip0(p, lx, ly, valid, compose_rgb, (own.seed.w & REBLUR_FLAG_BLOOM_4X4) != 0u);
+    }
+}

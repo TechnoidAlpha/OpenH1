@@ -134,6 +134,9 @@ find their own as they draw), and ended, the occlusion found from it over
 the window's viewport (the game's screen's bounds) as the camera saw it
 (xgpu_stream.h's struct xgpu_world_ao_pass's camera) */
 int world_ao_prepass_begin(void);
+void world_ao_prepass_camera(float const camera[4][4]);
+int world_ao_prepass_begin_camera_get(float camera[4][4]);
+unsigned long world_ao_object_key(void);
 void world_ao_prepass_end(short x0, short y0, short x1, short y1, float const camera[4][4]);
 /* the pre-pass begun is the window's own walk of its opaque surfaces,
 which the renderer draws as the pre-pass's and then again as the
@@ -144,6 +147,7 @@ int world_ao_prepass_walked(void);
 it; -1 none, the structure); the first-person weapon drawn (TRUE) and done
 (FALSE: none drawn now), which the occlusion leaves as it is */
 void world_ao_object_begin(long object_index);
+void world_ao_object_begin_posed(long object_index, int custom_pose);
 void world_ao_first_person(int drawing);
 /* the window's transparent geometry drawn now (TRUE) and done (FALSE): a
 window draws it after its span ends (render_window), and a map's
@@ -367,6 +371,8 @@ each object of it traces as its pose skins it, its nodes' default
 inverses after; and the poses that changed this frame (struct
 world_rt_pose, sent before its instances, which name them by key) */
 void halo_world_rt_skinned_mesh(unsigned long id, void const *data, unsigned long size);
+void halo_world_rt_skinned_parts(unsigned long id, void const *parts, unsigned long count);
+unsigned long halo_world_rt_vb_id(void const *vb_data);
 struct world_rt_pose;
 void halo_world_rt_poses(struct world_rt_pose const *poses, unsigned long count);
 void halo_world_rt_textures(struct world_rt_texture const *textures, unsigned long count);

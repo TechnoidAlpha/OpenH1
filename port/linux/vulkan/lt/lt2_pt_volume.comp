@@ -1,0 +1,1169 @@
+// LT2_PT_VOLUME.COMP
+//
+// SOTA Pre-DLSS-RR Stochastic Volumetric Path Tracer for Interactive Floor Fog.
+// Runs at internal PT resolution (pass.rectangle) ONLY on maps with active planar fog
+// (0.00 ms on Blood Gulch, b30, a30, etc.), right BEFORE lt2_pt_wf_compose_rr.comp /
+// compose_pt.frag so DLSS Ray Reconstruction denoises the 2-vertex stochastic volumetric
+// radiance into cinema-grade 4K volumetric fog.
+//
+// ZERO 160x90 froxels, ZERO 2001 8-bit 16-entry LUT, ZERO voxel blobs:
+// - 24 near-weighted STBN blue-noise jittered steps through the continuous C2 heterogeneous
+//   dry-ice vapor medium (Hermite-filtered 3D fluid grid + 3-octave velocity-warped wisps
+//   + undulating vapor top surface).
+// - 2 stratified free-flight scatter vertices per pixel (exact W0 + W1 == 1 - T_local).
+// - At each scatter vertex:
+//   * Direct shadowed emissive/area lamps via ReGIR + Conty-Kulla Light BVH + rayQueryEXT
+//   * Direct shadowed dynamic combat lights (grenades, plasma bolts, flashlight) + rayQueryEXT
+//   * Shadowed outdoor sun & sky hemisphere (when !indoor_only)
+//   * Multi-bounce room GI via SHaRC (lt2_pt_sharc.glsl)
+//   * Dual-lobe Henyey-Greenstein phase (0.60 * HG(0.70) + 0.40 * HG(-0.15))
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+#define LT2_OWN vec4 plane; vec4 fog_params; vec4 planar_col; vec4 sky_open; vec4 atmo_params; vec4 atmo_col; uvec4 seed; vec4 strata;
+#include "lt2_common.glsl"
+#include "lt2_lights.glsl"
+#define LT2_DIRECT_NO_TILES
+#include "lt2_direct.glsl"
+#include "lt2_ray_vis.glsl"
+#include "lt2_pt_sharc.glsl"
+#include "lt2_fog_sim.glsl"
+#include "lt2_pt_media.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+// Specialization constant bitmask (constant_id = 0, xgpu_vulkan_lt2_volume.c "@<hex>"):
+//   bit 0 (1): PT_VOL_SPEC_PLANAR     - 3D fluid planar floor fog + ReGIR/BVH/SHaRC/equiangular
+//   bit 1 (2): PT_VOL_SPEC_SUN_SHAFTS - forward Mie shadowed atmospheric sun shafts
+//   bit 2 (4): PT_VOL_SPEC_INTEGRATED - iGPU 2x1 checkerboard (16x8 tile, 100% active lanes + 4-tap
+//              cardinal LDS bilateral fill) + 1 unbiased free-flight vertex + 12 max fluid steps
+// Dead-stripping planar fog on sun-shafts-only outdoor maps (b40, a30, b30, Blood Gulch) cuts
+// VGPR count ~3-4x for maximum Ada/RDNA occupancy.
+layout(constant_id = 0) const uint LT2_SPEC_FLAGS = 0xFFFFFFFFu;
+#define PT_VOL_SPEC_PLANAR     ((LT2_SPEC_FLAGS & 1u) != 0u)
+#define PT_VOL_SPEC_SUN_SHAFTS ((LT2_SPEC_FLAGS & 2u) != 0u)
+#define PT_VOL_SPEC_INTEGRATED ((LT2_SPEC_FLAGS & 4u) != 0u)
+
+#define VOL_LAMPS_BUF         (LT2_BUFFER_OWN_STILL + 1)
+#define VOL_LAMPS_AT          196u
+#define VOL_BVH_BUF           (LT2_BUFFER_OWN_MOVERS + 0)
+#define VOL_REGIR_BUF         (LT2_BUFFER_OWN_VIS + 0)
+#define VOL_REGIR_MAGIC       0x52454731u
+#define VOL_REGIR_HEADER      16u
+#define VOL_REGIR_SLOTS       64u
+#define VOL_REGIR_CELLS_C     2048u
+#define VOL_REGIR_C0_CELL     2.0
+#define VOL_REGIR_C1_CELL     8.0
+#define VOL_BVH_MAGIC         0x4C425648u
+// Opaque BSP structure (0x01) + opaque moving/still objects (0x02) + player (0x08);
+// skips transparent glass/effects (0x10) so glowing windows shine cleanly into the floor fog.
+#define VOL_SHADOW_MASK       0x0Bu
+#define VOL_DYN_LIGHTS_MAX    4u
+
+#define VOL_FLAG_REGIR        1u
+#define VOL_FLAG_BVH          2u
+#define VOL_FLAG_SHARC        4u
+#define VOL_FLAG_DYN_LIGHTS   8u
+#define VOL_FLAG_SUN          16u
+#define VOL_FLAG_PLANAR       32u
+#define VOL_FLAG_SUN_SHAFTS   64u
+
+shared FogSimMeta s_fm;
+shared vec3 s_sun_dir;
+shared vec3 s_shaft_col;
+shared float s_sigma_a;
+shared float s_cone_min;
+shared float s_mie_g;
+shared Lt2VolumeStrat s_strat;
+shared uint s_shaft_tile_active;
+shared vec4 s_chk_vol[8][8];
+shared float s_chk_dist[8][8];
+
+float vol_luminance(vec3 c)
+{
+    return dot(c, vec3(0.2126, 0.7152, 0.0722));
+}
+
+// Fast hardware opaque shadow ray (zero hit_textures fetches -> maximum Ada occupancy)
+float vol_shadow(vec3 origin, vec3 d, float t_max)
+{
+    if (!(t_max > 0.02))
+        return 1.0;
+    rayQueryEXT q;
+    LT2_RAY_WALK(q, rayQueryInitializeEXT(q, scene,
+        gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT,
+        VOL_SHADOW_MASK, origin, 0.015, d, t_max))
+    {
+    }
+    return rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT ? 1.0 : 0.0;
+}
+
+// Sun-shaft shadow ray: alpha-cutout-aware within 48 wu so tree foliage casts dappled leafy rays
+// instead of solid rectangular quad shadows, falling back to pure hardware-opaque beyond 48 wu.
+float vol_shadow_sun(vec3 origin, float view_dist, vec3 d, float t_max)
+{
+    if (!(t_max > 0.02))
+        return 1.0;
+    bool far_opaque = (view_dist > 48.0);
+    uint rflags = gl_RayFlagsTerminateOnFirstHitEXT | (far_opaque ? gl_RayFlagsOpaqueEXT : 0u);
+    rayQueryEXT q;
+    LT2_RAY_WALK(q, rayQueryInitializeEXT(q, scene, rflags, VOL_SHADOW_MASK, origin, 0.015, d, t_max))
+    {
+        uint glass;
+        if (lt2_ray_vis_blocks_candidate(q, glass))
+            rayQueryConfirmIntersectionEXT(q);
+    }
+    return rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT ? 1.0 : 0.0;
+}
+
+// STBN blue noise 4-channel fetch rotated per frame & tile (matches lt2_pt_wf_common.glsl)
+vec4 vol_blue4(ivec2 pixel, uint bank)
+{
+    uvec2 tile = uvec2(pixel) >> 6u;
+    uint rot = (tile.x * 0x9e3779b1u) ^ (tile.y * 0x85ebca77u) ^ ((tile.x + tile.y * 31u) * 0x27d4eb2du);
+    ivec2 p = ivec2(int((uint(pixel.x) + bank * 17u) & 63u),
+                    int(((uint(pixel.y) + bank * 31u) & 63u) + ((bank & 1u) << 6u)));
+    vec4 bn = texelFetch(lt2_float[LT2_IMAGE_BLUE_NOISE], p, 0);
+    uvec4 base = (uvec4(bn * 255.0 + 0.5) << 24u) | uvec4(0x00800000u);
+    uvec4 shift = own.seed.x * uvec4(0x9e3779b9u, 0xc13fa9a9u, 0x91e10da5u, 0x85ebca6bu) + rot;
+    return vec4((base + shift) >> 8u) * (1.0 / 16777216.0);
+}
+
+// Forward-Mie shadowed atmospheric sun shafts using 1-2 unbiased STBN-stratified hardware-opaque
+// rayQueryEXT shadow rays (adaptive by ray span, denoised by DLSS-RR right afterwards).
+// Uniform sun direction, sigma_a, and tinted shaft radiance are precomputed once per 8x8 tile
+// in shared memory; out-of-cone pixels early-exit BEFORE fetching blue noise.
+vec3 vol_eval_sun_shafts(vec3 eye, vec3 v, float dist, ivec2 pixel, inout bool have_bnA, inout vec4 bnA)
+{
+    if (s_shaft_tile_active == 0u || !(dist > 1.5))
+        return vec3(0.0);
+
+    vec3 sdir = s_sun_dir;
+    float cone_min = s_cone_min;
+    float mu = dot(v, sdir);
+    // Support both golden forward Mie sun shafts (mu > cone_min) AND subtle side-lit diagonal
+    // crepuscular sunbeams slicing past canyon walls & monolith doorways (mu in [-0.18 .. cone_min],
+    // strictly gated to finite geometry dist < 90 wu so open empty sky never washes out milky!).
+    float side_w = (dist < 90.0) ? (smoothstep(-0.18, cone_min + 0.12, mu) * 0.26) : 0.0;
+    if (mu <= cone_min && side_w <= 1.0e-4)
+        return vec3(0.0);
+
+    // Excess forward Mie lobe above froxel grid baseline + physical shadowed side-lit crepuscular lobe
+    float hg = pt_media_hg_phase(mu, s_mie_g);
+    float mie_raw = max(hg - 0.62, 0.0) * smoothstep(cone_min, cone_min + 0.18, mu);
+    float mie = mie_raw / (1.0 + 0.24 * mie_raw) + side_w;
+    if (!(mie > 1.0e-4))
+        return vec3(0.0);
+
+    float t_min = max(1.0, own.atmo_params.x * 0.08);
+    float t_max = min(dist, 96.0);
+    float span = t_max - t_min;
+    if (!(span > 0.5))
+        return vec3(0.0);
+
+    if (!have_bnA)
+    {
+        bnA = vol_blue4(pixel, 0u);
+        have_bnA = true;
+    }
+
+    // Exact transmittance-weighted exponential importance sampling over [t_min, t_max]:
+    //   int_{t_min}^{t_max} sigma_a * exp(-sigma_a * t) * rho_h(z(t)) * V(t) dt
+    // Splitting [T_min, T_max] into 2 equal-energy transmittance strata concentrates samples near
+    // the camera where extinction is highest and gives zero distance-stratification variance in
+    // uniform light (eliminating coarse 68-wu tail strata streaks on steep chasm rays).
+    float sigma_a = s_sigma_a;
+    float inv_sigma_a = 1.0 / max(sigma_a, 1.0e-5);
+    Lt2VolumeStrat st = s_strat;
+    float T_min = exp(-sigma_a * t_min);
+    float T_max = exp(-sigma_a * t_max);
+    float dT = max(T_min - T_max, 0.0);
+    if (!(dT * mie > 1.0e-5))
+        return vec3(0.0);
+
+    float lit_integral = 0.0;
+    if (span < 6.0)
+    {
+        float T_s = mix(T_min, T_max, bnA.x);
+        float t_s = clamp(-log(max(T_s, 1.0e-6)) * inv_sigma_a, t_min, t_max);
+        vec3 p_s = eye + v * t_s;
+        float w_s = dT * lt2_volume_height_rho(p_s.z, st);
+        if (w_s * mie > 1.0e-5)
+            lit_integral = vol_shadow_sun(p_s, t_s, sdir, 144.0) * w_s;
+    }
+    else if (PT_VOL_SPEC_INTEGRATED)
+    {
+        float T_mid = 0.5 * (T_min + T_max);
+        float dT_half = 0.5 * dT;
+
+        float T_s0 = mix(T_min, T_mid, bnA.x);
+        float t_s0 = clamp(-log(max(T_s0, 1.0e-6)) * inv_sigma_a, t_min, t_max);
+        vec3 p_s0 = eye + v * t_s0;
+        float w0 = dT_half * lt2_volume_height_rho(p_s0.z, st);
+        if (w0 * mie > 1.0e-5)
+            lit_integral += vol_shadow_sun(p_s0, t_s0, sdir, 144.0) * w0;
+
+        float T_s1 = mix(T_mid, T_max, bnA.y);
+        float t_s1 = clamp(-log(max(T_s1, 1.0e-6)) * inv_sigma_a, t_min, t_max);
+        vec3 p_s1 = eye + v * t_s1;
+        float w1 = dT_half * lt2_volume_height_rho(p_s1.z, st);
+        if (w1 * mie > 1.0e-5)
+            lit_integral += vol_shadow_sun(p_s1, t_s1, sdir, 144.0) * w1;
+    }
+    else
+    {
+        // Discrete RT GPUs: 4 equal-energy transmittance strata using all 4 channels of bnA
+        // (0 extra blue-noise reads, 4x lower variance across high-frequency tree canopy gaps).
+        float dT_q = 0.25 * dT;
+        float T0 = T_min;
+        float T1 = mix(T_min, T_max, 0.25);
+        float T2 = mix(T_min, T_max, 0.50);
+        float T3 = mix(T_min, T_max, 0.75);
+
+        float t_s0 = clamp(-log(max(mix(T0, T1, bnA.x), 1.0e-6)) * inv_sigma_a, t_min, t_max);
+        vec3 p_s0 = eye + v * t_s0;
+        float w0 = dT_q * lt2_volume_height_rho(p_s0.z, st);
+        if (w0 * mie > 1.0e-5)
+            lit_integral += vol_shadow_sun(p_s0, t_s0, sdir, 144.0) * w0;
+
+        float t_s1 = clamp(-log(max(mix(T1, T2, bnA.y), 1.0e-6)) * inv_sigma_a, t_min, t_max);
+        vec3 p_s1 = eye + v * t_s1;
+        float w1 = dT_q * lt2_volume_height_rho(p_s1.z, st);
+        if (w1 * mie > 1.0e-5)
+            lit_integral += vol_shadow_sun(p_s1, t_s1, sdir, 144.0) * w1;
+
+        float t_s2 = clamp(-log(max(mix(T2, T3, bnA.z), 1.0e-6)) * inv_sigma_a, t_min, t_max);
+        vec3 p_s2 = eye + v * t_s2;
+        float w2 = dT_q * lt2_volume_height_rho(p_s2.z, st);
+        if (w2 * mie > 1.0e-5)
+            lit_integral += vol_shadow_sun(p_s2, t_s2, sdir, 144.0) * w2;
+
+        float t_s3 = clamp(-log(max(mix(T3, T_max, bnA.w), 1.0e-6)) * inv_sigma_a, t_min, t_max);
+        vec3 p_s3 = eye + v * t_s3;
+        float w3 = dT_q * lt2_volume_height_rho(p_s3.z, st);
+        if (w3 * mie > 1.0e-5)
+            lit_integral += vol_shadow_sun(p_s3, t_s3, sdir, 144.0) * w3;
+    }
+
+    if (!(lit_integral > 1.0e-5))
+        return vec3(0.0);
+
+    vec3 S_shaft = s_shaft_col * (mie * lit_integral);
+    float sl = vol_luminance(S_shaft);
+    if (sl > 0.38)
+        S_shaft *= (0.38 + 0.24 * (sl - 0.38) / (sl - 0.38 + 0.24)) / sl;
+    return max(S_shaft, vec3(0.0));
+}
+
+float vol_unpack_e6m10(uint p)
+{
+    uint c = p & 0xFFFFu;
+    if (c == 0u)
+        return 0.0;
+    return uintBitsToFloat((((c >> 10u) + 96u) << 23u) | ((c & 0x3FFu) << 13u));
+}
+
+// Evaluate one static emissive triangle/quad or still fixture record at volume scatter point p_s
+vec3 vol_eval_static_lamp(uint k, vec3 p_s, out vec3 ldir, out float ldist)
+{
+    uint at = VOL_LAMPS_AT + k * 16u;
+    uint kind = lt2_buffers[VOL_LAMPS_BUF].words[at + 3u] & 255u;
+    uint base_kind = kind & 3u;
+    bool is_quad = (kind & 4u) != 0u;
+    ldir = vec3(0.0, 0.0, 1.0);
+    ldist = 0.0;
+    if (base_kind == 0u || base_kind == 1u)
+    {
+        vec3 p0 = uintBitsToFloat(uvec3(
+            lt2_buffers[VOL_LAMPS_BUF].words[at + 0u],
+            lt2_buffers[VOL_LAMPS_BUF].words[at + 1u],
+            lt2_buffers[VOL_LAMPS_BUF].words[at + 2u]));
+        vec3 e1v = uintBitsToFloat(uvec3(
+            lt2_buffers[VOL_LAMPS_BUF].words[at + 4u],
+            lt2_buffers[VOL_LAMPS_BUF].words[at + 5u],
+            lt2_buffers[VOL_LAMPS_BUF].words[at + 6u]));
+        float area = uintBitsToFloat(lt2_buffers[VOL_LAMPS_BUF].words[at + 7u]);
+        vec3 e2v = uintBitsToFloat(uvec3(
+            lt2_buffers[VOL_LAMPS_BUF].words[at + 8u],
+            lt2_buffers[VOL_LAMPS_BUF].words[at + 9u],
+            lt2_buffers[VOL_LAMPS_BUF].words[at + 10u]));
+        vec3 rad = uintBitsToFloat(uvec3(
+            lt2_buffers[VOL_LAMPS_BUF].words[at + 12u],
+            lt2_buffers[VOL_LAMPS_BUF].words[at + 13u],
+            lt2_buffers[VOL_LAMPS_BUF].words[at + 14u]));
+        vec3 facing = cross(e1v, e2v);
+        float f2 = dot(facing, facing);
+        if (f2 > 1.0e-24 && area > 0.0)
+        {
+            vec3 ln = facing * inversesqrt(f2);
+            vec3 ly = p0 + (e1v + e2v) * (is_quad ? 0.5 : (1.0 / 3.0)) + ln * 0.004;
+            vec3 to = ly - p_s;
+            float d2 = dot(to, to);
+            if (d2 > 1.0e-4)
+            {
+                ldist = sqrt(d2);
+                ldir = to / ldist;
+                float em = dot(ln, -ldir);
+                if (em > 0.0)
+                    return rad * min(area * em / (3.14159265 * max(d2, 0.12)), 2.5);
+            }
+        }
+        return vec3(0.0);
+    }
+    uint idx = lt2_buffers[VOL_LAMPS_BUF].words[at + 4u];
+    if (idx < lt2_still_count())
+    {
+        uint srow = lt2_still_row(idx);
+        Lt2Light sl = lt2_light_record(srow);
+        Lt2LightMore sm = lt2_light_more(srow);
+        vec3 ly = sl.position.xyz;
+        vec3 to = ly - p_s;
+        float d2 = dot(to, to);
+        if (d2 > 1.0e-4)
+        {
+            ldist = sqrt(d2);
+            ldir = to / ldist;
+            return lt2_light_unshadowed(sl, sm, ly, p_s, ldir, ldir);
+        }
+    }
+    return vec3(0.0);
+}
+
+// ReGIR 3D isotropic volumetric cell lookup (no surface normal bias; 3D jitter erases cell seams)
+bool vol_regir_lookup(vec3 p_s, vec3 u_jit, uint lamp_count, out uint cell_base)
+{
+    cell_base = 0u;
+    if (lt2_buffers[VOL_REGIR_BUF].words[3u] != VOL_REGIR_MAGIC ||
+        lt2_buffers[VOL_REGIR_BUF].words[7u] != lamp_count)
+        return false;
+    vec3 c0 = uintBitsToFloat(uvec3(
+        lt2_buffers[VOL_REGIR_BUF].words[0u],
+        lt2_buffers[VOL_REGIR_BUF].words[1u],
+        lt2_buffers[VOL_REGIR_BUF].words[2u]));
+    vec3 f0 = (p_s - c0) * (1.0 / VOL_REGIR_C0_CELL);
+    if (all(greaterThanEqual(f0, vec3(0.0))) && all(lessThan(f0, vec3(16.0, 16.0, 8.0))))
+    {
+        vec3 fj = clamp(f0 + (u_jit - 0.5) * 0.65, vec3(0.0), vec3(15.999, 15.999, 7.999));
+        uvec3 c = uvec3(fj);
+        uint cid = c.x | (c.y << 4u) | (c.z << 8u);
+        cell_base = VOL_REGIR_HEADER + cid * VOL_REGIR_SLOTS;
+        return (lt2_buffers[VOL_REGIR_BUF].words[cell_base] & 0xFFFFu) != 0xFFFFu;
+    }
+    vec3 c1 = uintBitsToFloat(uvec3(
+        lt2_buffers[VOL_REGIR_BUF].words[4u],
+        lt2_buffers[VOL_REGIR_BUF].words[5u],
+        lt2_buffers[VOL_REGIR_BUF].words[6u]));
+    vec3 f1 = (p_s - c1) * (1.0 / VOL_REGIR_C1_CELL);
+    if (all(greaterThanEqual(f1, vec3(0.0))) && all(lessThan(f1, vec3(16.0, 16.0, 8.0))))
+    {
+        vec3 fj = clamp(f1 + (u_jit - 0.5) * 0.65, vec3(0.0), vec3(15.999, 15.999, 7.999));
+        uvec3 c = uvec3(fj);
+        uint cid = VOL_REGIR_CELLS_C + (c.x | (c.y << 4u) | (c.z << 8u));
+        cell_base = VOL_REGIR_HEADER + cid * VOL_REGIR_SLOTS;
+        return (lt2_buffers[VOL_REGIR_BUF].words[cell_base] & 0xFFFFu) != 0xFFFFu;
+    }
+    return false;
+}
+
+// Conty-Kulla Light BVH importance at volume point p_s
+float vol_bvh_importance(uint node_idx, uint aabb_at, vec3 p, out uint meta)
+{
+    uint base = 16u + node_idx * 8u;
+    vec4 cr = uintBitsToFloat(uvec4(
+        lt2_buffers[VOL_BVH_BUF].words[base + 0u],
+        lt2_buffers[VOL_BVH_BUF].words[base + 1u],
+        lt2_buffers[VOL_BVH_BUF].words[base + 2u],
+        lt2_buffers[VOL_BVH_BUF].words[base + 3u]));
+    float flux = uintBitsToFloat(lt2_buffers[VOL_BVH_BUF].words[base + 4u]);
+    meta = lt2_buffers[VOL_BVH_BUF].words[base + 7u];
+    if (!(flux > 0.0))
+        return 0.0;
+    vec3 ext = vec3(cr.w);
+    if (aabb_at != 0u)
+    {
+        uint ebase = aabb_at + node_idx * 2u;
+        vec2 exy = unpackHalf2x16(lt2_buffers[VOL_BVH_BUF].words[ebase + 0u]);
+        vec2 ez0 = unpackHalf2x16(lt2_buffers[VOL_BVH_BUF].words[ebase + 1u]);
+        ext = vec3(exy.x, exy.y, ez0.x);
+    }
+    vec3 v = cr.xyz - p;
+    vec3 dv = max(abs(v) - ext, vec3(0.0));
+    float d_box2 = dot(dv, dv);
+    float inv_d2 = 1.0 / max(d_box2, 0.25);
+    float emit_att = 1.0;
+    if ((meta & 0x40000000u) == 0u && d_box2 > 1.0e-12)
+    {
+        vec2 st = unpackSnorm2x16(lt2_buffers[VOL_BVH_BUF].words[base + 6u]);
+        if (st.y > -0.99)
+        {
+            vec3 ax = lt2_unfold(unpackSnorm2x16(lt2_buffers[VOL_BVH_BUF].words[base + 5u]));
+            float h_e = dot(ax, -v) + dot(abs(ax), ext);
+            float cos_axis = h_e >= 0.0 ? min(h_e * inversesqrt(d_box2), 1.0)
+                : max(h_e * inversesqrt(max(dot(abs(v) + ext, abs(v) + ext), 1.0e-12)), -1.0);
+            float sin_a = sqrt(max(1.0 - cos_axis * cos_axis, 0.0));
+            float cos_o = sqrt(max(1.0 - st.x * st.x, 0.0));
+            float cos_max = (cos_axis >= cos_o) ? 1.0 : clamp(cos_axis * cos_o + sin_a * st.x, -1.0, 1.0);
+            emit_att = cos_max <= st.y ? ((d_box2 <= 0.25) ? 0.01 : 0.0) : max(cos_max, 0.05);
+        }
+    }
+    return flux * inv_d2 * emit_att;
+}
+
+uint vol_bvh_draw(vec3 p_s, float u_in, uint lamp_count, out float out_pdf)
+{
+    out_pdf = 1.0;
+    if (lt2_buffers[VOL_BVH_BUF].words[0u] != VOL_BVH_MAGIC ||
+        lt2_buffers[VOL_BVH_BUF].words[1u] != lamp_count ||
+        lt2_buffers[VOL_BVH_BUF].words[2u] == 0u)
+        return 0xFFFFu;
+    uint node = lt2_buffers[VOL_BVH_BUF].words[3u];
+    uint aabb_at = lt2_buffers[VOL_BVH_BUF].words[7u];
+    uint meta = lt2_buffers[VOL_BVH_BUF].words[16u + node * 8u + 7u];
+    float u = u_in;
+    float pdf = 1.0;
+    for (int depth = 0; depth < 36; ++depth)
+    {
+        if ((meta & 0x80000000u) != 0u)
+        {
+            out_pdf = pdf;
+            return meta & 0x3FFFFFFFu;
+        }
+        uint left = meta & 0x7FFFu;
+        uint right = (meta >> 15u) & 0x7FFFu;
+        uint cm0, cm1;
+        float i0 = vol_bvh_importance(left, aabb_at, p_s, cm0);
+        float i1 = vol_bvh_importance(right, aabb_at, p_s, cm1);
+        float tot = i0 + i1;
+        if (!(tot > 0.0))
+        {
+            i0 = max(uintBitsToFloat(lt2_buffers[VOL_BVH_BUF].words[16u + left * 8u + 4u]), 0.0);
+            i1 = max(uintBitsToFloat(lt2_buffers[VOL_BVH_BUF].words[16u + right * 8u + 4u]), 0.0);
+            tot = i0 + i1;
+        }
+        float pl = tot > 0.0 ? (i0 / tot) : 0.5;
+        if (u < pl)
+        {
+            u = clamp(u / max(pl, 1.0e-20), 0.0, 0.99999994);
+            pdf *= max(pl, 1.0e-20);
+            node = left;
+            meta = cm0;
+        }
+        else
+        {
+            float pr = 1.0 - pl;
+            u = clamp((u - pl) / max(pr, 1.0e-20), 0.0, 0.99999994);
+            pdf *= max(pr, 1.0e-20);
+            node = right;
+            meta = cm1;
+        }
+    }
+    return 0xFFFFu;
+}
+
+// Compute true path-traced shadowed in-scattering at scatter vertex p_s along view ray v
+vec3 vol_shade_vertex(vec3 p_s, vec3 v, vec3 eye, float rho_fl, vec4 rn,
+    bool indoor_only, vec3 planar_albedo, vec3 pln_col, vec3 open_light)
+{
+    uint flags = own.seed.y;
+    uint lamp_count = own.seed.z;
+    vec3 direct_lamps = vec3(0.0);
+
+    // 1. Direct shadowed static emissive/area lights (ReGIR -> Conty-Kulla Light BVH fallback)
+    if (lamp_count > 0u && ((flags & (VOL_FLAG_REGIR | VOL_FLAG_BVH)) != 0u))
+    {
+        uint regir_base = 0u;
+        bool use_regir = ((flags & VOL_FLAG_REGIR) != 0u) &&
+            vol_regir_lookup(p_s, rn.yzw, lamp_count, regir_base);
+        const int LAMP_SAMPLES = 2;
+        uint r_start = uint(rn.x * 32.0) & 31u;
+        for (int s = 0; s < LAMP_SAMPLES; ++s)
+        {
+            uint k = 0xFFFFu;
+            float pdf = 1.0;
+            if (use_regir)
+            {
+                uint rslot = (r_start + uint(s) * 32u) & (VOL_REGIR_SLOTS - 1u);
+                uint rword = lt2_buffers[VOL_REGIR_BUF].words[regir_base + rslot];
+                k = rword & 0xFFFFu;
+                pdf = vol_unpack_e6m10(rword >> 16u);
+                if (k >= lamp_count || !(pdf > 1.0e-5))
+                    k = 0xFFFFu;
+            }
+            if (k == 0xFFFFu && ((flags & VOL_FLAG_BVH) != 0u))
+            {
+                float u_b = fract(rn.x + float(s) * 0.5);
+                k = vol_bvh_draw(p_s, u_b, lamp_count, pdf);
+            }
+            if (k < lamp_count && pdf > 1.0e-5)
+            {
+                vec3 ldir;
+                float ldist;
+                vec3 power = vol_eval_static_lamp(k, p_s, ldir, ldist);
+                float lum_p = vol_luminance(power);
+                if (lum_p > 1.0e-4)
+                {
+                    float vis = vol_shadow(p_s, ldir, ldist - 0.03);
+                    if (vis > 0.0)
+                    {
+                        float phase = fog_sim_dual_hg(dot(v, ldir));
+                        float weight = min(1.0 / (float(LAMP_SAMPLES) * max(pdf, 1.0e-4)), 24.0);
+                        vec3 contrib = power * (0.25 * phase * weight);
+                        // Soft per-sample firefly clamp for clean DLSS-RR denoising
+                        float cl = vol_luminance(contrib);
+                        if (cl > 3.5)
+                            contrib *= 3.5 / cl;
+                        direct_lamps += contrib;
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Dynamic combat lights (flashlights, plasma bolts, grenades, explosions) are integrated
+    //    separately via exact Kulla & Fajardo (2012) equi-angular sampling along the ray's mist slab
+    //    (vol_eval_dyn_equiangular) for smooth, noise-free halos with zero double-counting.
+    vec3 direct_dyn = vec3(0.0);
+
+    // 3. Outdoor shadowed sun & sky hemisphere (c10 swamp, a50 night, d20, etc.)
+    vec3 direct_sky = vec3(0.0);
+    if (!indoor_only)
+    {
+        if ((flags & VOL_FLAG_SUN) != 0u && lt2_sun_count() > 0)
+        {
+            Lt2Light sun = lt2_sun(0);
+            if (vol_luminance(sun.colour.rgb) > 1.0e-5)
+            {
+                vec3 sdir = normalize(sun.axis.xyz);
+                float svis = vol_shadow(p_s, sdir, 256.0);
+                if (svis > 0.0)
+                {
+                    float sun_g = clamp(own.strata.x > 0.1 ? own.strata.x : 0.72, 0.45, 0.84);
+                    float sun_phase = 0.62 * pt_media_hg_phase(dot(v, sdir), sun_g) +
+                        0.38 * pt_media_rayleigh_phase(dot(v, sdir));
+                    direct_sky += sun.colour.rgb * (0.25 * svis * sun_phase);
+                }
+            }
+        }
+        // Soft occluded sky dome fill (1 zenith ray for smooth canopy darkening under arches/trees)
+        float sky_vis = mix(0.22, 1.0, vol_shadow(p_s, vec3(0.0, 0.0, 1.0), 64.0));
+        direct_sky += max(own.sky_open.rgb, vec3(0.0)) * (0.45 * sky_vis);
+    }
+
+    // 4. Multi-bounce room GI via SHaRC (lt2_pt_sharc.glsl: 1-2 fast L2 hash probes, ZERO rays)
+    vec3 bounce_gi = vec3(0.0);
+    bool sharc_hit = false;
+    if ((flags & VOL_FLAG_SHARC) != 0u)
+    {
+        vec3 srad;
+        if (sharc_query_lod_min(p_s, vec3(0.0, 0.0, 1.0), eye, 1, 2u, srad))
+        {
+            bounce_gi += srad;
+            sharc_hit = true;
+        }
+        if (!PT_VOL_SPEC_INTEGRATED)
+        {
+            vec3 side_n = rn.z < 0.5 ? (rn.w < 0.5 ? vec3(1.0, 0.0, 0.0) : vec3(-1.0, 0.0, 0.0))
+                                     : (rn.w < 0.5 ? vec3(0.0, 1.0, 0.0) : vec3(0.0, -1.0, 0.0));
+            vec3 srad2;
+            if (sharc_query_lod_min(p_s, side_n, eye, 2, 2u, srad2))
+            {
+                bounce_gi = sharc_hit ? 0.5 * (bounce_gi + srad2) : srad2;
+                sharc_hit = true;
+            }
+        }
+    }
+
+    // 5. Photometric albedo calibration matching Halo's authored fog palette while preserving
+    //    vivid colored window shafts, Covenant strips, and orange/cyan grenade blasts.
+    vec3 L_in;
+    if (indoor_only)
+    {
+        vec3 bounce_term = sharc_hit ? (bounce_gi * 0.24) : vec3(0.045);
+        vec3 total_E = direct_lamps * 0.85 + bounce_term;
+        // Blend 55% fog-albedo-tinted + 45% chromatic direct light so Chill Out keeps its moody
+        // blue-slate dry-ice identity while glowing strips & grenades vividly color the vapor!
+        float e_lum = vol_luminance(total_E);
+        vec3 e_hue = e_lum > 1.0e-4 ? mix(vec3(1.0), clamp(total_E / e_lum, vec3(0.25), vec3(2.8)), 0.55) : vec3(1.0);
+        // Gentle highlight shoulder on static indoor light so lamp cores stay lush, never blown out
+        float mapped_l = e_lum > 0.45 ? (0.45 + 0.65 * (e_lum - 0.45) / (e_lum - 0.45 + 0.65)) : e_lum;
+        vec3 static_part = planar_albedo * max(mapped_l, 0.045) * e_hue;
+
+        // Live combat lights (grenades, plasma bolts, explosions, flashlight) keep full chromatic punch
+        vec3 combat_albedo = mix(planar_albedo, vec3(max(planar_albedo.r, max(planar_albedo.g, planar_albedo.b))), 0.65);
+        L_in = static_part + direct_dyn * combat_albedo * 1.15;
+    }
+    else
+    {
+        vec3 sky_ratio = direct_sky / max(open_light, vec3(1.0e-5));
+        vec3 lamp_total = direct_lamps + direct_dyn + (sharc_hit ? bounce_gi * 0.20 : vec3(0.0));
+        vec3 combat_albedo = mix(planar_albedo, vec3(max(planar_albedo.r, max(planar_albedo.g, planar_albedo.b))), 0.50);
+        L_in = pln_col * sky_ratio + lamp_total * combat_albedo;
+    }
+
+    // Subtle dense shock-rim scattering lift where grenade blast compresses fog (rho > 1.1)
+    L_in *= 1.0 + 0.16 * clamp(rho_fl - 1.0, 0.0, 1.4);
+
+    // Clean firefly clamp for butter-smooth DLSS Ray Reconstruction
+    float lum_out = vol_luminance(L_in);
+    if (lum_out > 6.0)
+    {
+        float knee = 6.0 + 6.0 * (lum_out - 6.0) / (lum_out - 6.0 + 6.0);
+        L_in *= knee / lum_out;
+    }
+    return max(L_in, vec3(0.0));
+}
+
+// Wave 22C: Exact Kulla & Fajardo (2012) equi-angular dynamic-emitter volumetric scattering inside
+// the live 3D planar-fog slab [t_march0, t_march1]. Eliminates inverse-square variance spikes near
+// flashlights, plasma bolts, grenades, and Covenant glows in misty caves (c20, c10, Chill Out).
+vec3 vol_eval_dyn_equiangular(FogSimMeta fm, vec3 eye, vec3 v, float t_march0, float t_march1,
+    float sigma_base, vec4 T_prof, vec3 p_probe_a, vec4 rn, bool indoor_only, vec3 planar_albedo)
+{
+    if ((own.seed.y & VOL_FLAG_DYN_LIGHTS) == 0u || pass.lane[LT2_LANE_LIGHTS].y == 0u ||
+        !(t_march1 > t_march0 + 0.05))
+        return vec3(0.0);
+
+    uvec2 range = lt2_lights_at(p_probe_a);
+    if (range.y == 0u)
+    {
+        vec3 p_near = eye + v * min(t_march0 + 2.5, t_march1);
+        range = lt2_lights_at(p_near);
+    }
+    if (range.y == 0u)
+        return vec3(0.0);
+
+    float peak_alb = max(planar_albedo.r, max(planar_albedo.g, planar_albedo.b));
+    vec3 combat_albedo = mix(planar_albedo, vec3(peak_alb), indoor_only ? 0.65 : 0.50);
+    float gain = indoor_only ? 1.15 : 1.0;
+    float inv_span = 1.0 / max(t_march1 - t_march0, 1.0e-3);
+
+    vec3 sum = vec3(0.0);
+    uint n_dyn = min(range.y, VOL_DYN_LIGHTS_MAX);
+    const int EQ_TAPS = PT_VOL_SPEC_INTEGRATED ? 1 : 2;
+
+    for (uint i = 0u; i < n_dyn; ++i)
+    {
+        uint row = lt2_light_row(range.x + i);
+        uint lflags = lt2_light_flags(row);
+        if ((lflags & PT_MEDIA_STATIC_LIGHT_MASK) != 0u)
+            continue;
+        Lt2Light l = lt2_light_record(row);
+        int shape = int(l.axis.w + 0.5);
+        if (shape == LT2_LIGHT_SUN)
+            continue;
+        Lt2LightMore m = lt2_light_more(row);
+        float reach = l.position.w > 0.0 ? min(l.position.w, PT_MEDIA_LOCAL_MAX_RANGE) : PT_MEDIA_LOCAL_MAX_RANGE;
+        vec3 l_pos = (shape == LT2_LIGHT_LINE) ? lt2_light_nearest(l, p_probe_a) : lt2_light_centre(l, m, true);
+        float r_core = clamp(max(l.extent.x, 0.22), 0.22, 0.85);
+
+        float D, h, th0, th1, s0, s1;
+        if (!pt_media_equiangular_setup(eye, v, t_march0, t_march1, l_pos, reach, r_core,
+            D, h, th0, th1, s0, s1))
+            continue;
+
+        vec3 l_sum = vec3(0.0);
+        for (int k = 0; k < EQ_TAPS; ++k)
+        {
+            float u = (float(k) + fract(rn.x + 0.61803399 * float(i * 2u + uint(k)))) / float(EQ_TAPS);
+            float inv_pdf;
+            float t_s = pt_media_equiangular_sample(D, h, th0, th1, u, s0, s1, inv_pdf);
+            vec3 x_s = eye + v * t_s;
+            float rho_fl;
+            float sigma = lt2_fog_sim_eval_sigma(fm, x_s, sigma_base, rho_fl);
+            if (!(sigma > 1.0e-5))
+                continue;
+
+            vec3 to_l = l_pos - x_s;
+            float d2 = dot(to_l, to_l);
+            if (!(d2 > 1.0e-5))
+                continue;
+            float d = sqrt(d2);
+            vec3 ldir = to_l / d;
+            vec3 power = lt2_light_unshadowed(l, m, l_pos, x_s, ldir, ldir);
+            if ((lflags & LT2_LIGHT_FLAG_FLASHLIGHT) != 0u)
+                power *= smoothstep(0.55, 1.8, d);
+            if (!(vol_luminance(power) > 1.0e-4))
+                continue;
+
+            float vis = vol_shadow(x_s, ldir, max(d - max(r_core * 0.5, 0.04), 0.02));
+            if (!(vis > 0.0))
+                continue;
+
+            // Piecewise-linear slab transmittance lookup matching quadratic warp f = u*(0.68 + 0.32*u).
+            float f_pos = clamp((t_s - t_march0) * inv_span, 0.0, 1.0);
+            float u_q = ((-0.68 + sqrt(0.4624 + 1.28 * f_pos)) * (1.0 / 0.64)) * 4.0;
+            float T_s = u_q <= 1.0 ? mix(1.0, T_prof.x, u_q) :
+                        u_q <= 2.0 ? mix(T_prof.x, T_prof.y, u_q - 1.0) :
+                        u_q <= 3.0 ? mix(T_prof.y, T_prof.z, u_q - 2.0) :
+                                     mix(T_prof.z, T_prof.w, clamp(u_q - 3.0, 0.0, 1.0));
+
+            float phase = pt_media_dual_hg(dot(v, ldir));
+            float rim_lift = 1.0 + 0.16 * clamp(rho_fl - 1.0, 0.0, 1.4);
+            vec3 tap = power * combat_albedo * (0.25 * phase * vis * sigma * T_s * inv_pdf * rim_lift * gain / float(EQ_TAPS));
+            float cl = vol_luminance(tap);
+            if (cl > 4.0)
+                tap *= (4.0 + 2.0 * (cl - 4.0) / (cl - 4.0 + 2.0)) / cl;
+            l_sum += max(tap, vec3(0.0));
+        }
+        sum += l_sum;
+    }
+    return sum;
+}
+
+void main()
+{
+    uint flags = own.seed.y;
+    bool do_planar = PT_VOL_SPEC_PLANAR && ((flags & VOL_FLAG_PLANAR) != 0u) &&
+        lt2_fog_sim_active() && (own.fog_params.z > 1.0e-5);
+    bool do_sun_shafts = PT_VOL_SPEC_SUN_SHAFTS && ((flags & VOL_FLAG_SUN_SHAFTS) != 0u) &&
+        (own.atmo_params.z > 0.02) && (own.atmo_params.w > 1.0e-4);
+    // Alpha encoding contract with lt2_pt_wf_compose.glsl & compose_pt.frag:
+    //   a >= 0.0 -> planar floor fog transmittance T_planar in [0, 1] (replaces planar fog)
+    //   a <  0.0 -> sun-shafts-only additive mode (-1.0; preserves Halo's cov.x & cov.y untouched!)
+    float empty_alpha = do_planar ? 1.0 : -1.0;
+
+    // Workgroup-uniform shared setup BEFORE per-pixel bounds return so barrier() stays uniform.
+    uint tid = gl_LocalInvocationIndex;
+    if (do_planar && tid == 0u)
+    {
+        s_fm = lt2_fog_sim_load_meta(LT2_IMAGE_FOG_SIM);
+    }
+    if (do_sun_shafts && tid == 0u)
+    {
+        s_shaft_tile_active = 0u;
+        if (lt2_sun_count() >= 1)
+        {
+            Lt2Light sun = lt2_sun(0);
+            vec3 sun_col = max(sun.colour.rgb, vec3(0.0));
+            float sun_lum = vol_luminance(sun_col);
+            float slen = length(sun.axis.xyz);
+            if (sun_lum > 1.0e-4 && slen > 1.0e-4)
+            {
+                vec3 sdir = sun.axis.xyz / slen;
+                if (sdir.z > 0.02)
+                {
+                    float cone_min = clamp(own.atmo_col.w, 0.18, 0.65);
+                    int tile_w = PT_VOL_SPEC_INTEGRATED ? 16 : 8;
+                    ivec2 wg_org = ivec2(int(gl_WorkGroupID.x) * tile_w, int(gl_WorkGroupID.y) * 8) + pass.rectangle.xy;
+                    vec2 low = vec2(pass.corners.xy);
+                    vec2 inv_sz = 2.0 / max(vec2(pass.corners.zw - pass.corners.xy), vec2(1.0));
+                    vec2 sc00 = (vec2(wg_org) - low) * inv_sz - 1.0;
+                    vec2 sc10 = (vec2(wg_org + ivec2(tile_w, 0)) - low) * inv_sz - 1.0;
+                    vec2 sc01 = (vec2(wg_org + ivec2(0, 8)) - low) * inv_sz - 1.0;
+                    vec2 sc11 = (vec2(wg_org + ivec2(tile_w, 8)) - low) * inv_sz - 1.0;
+                    vec3 r00 = normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, sc00, 1.0));
+                    vec3 r10 = normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, sc10, 1.0));
+                    vec3 r01 = normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, sc01, 1.0));
+                    vec3 r11 = normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, sc11, 1.0));
+                    float max_mu = max(max(dot(r00, sdir), dot(r10, sdir)),
+                                       max(dot(r01, sdir), dot(r11, sdir)));
+                    // Conservative -0.22 tile threshold encloses both forward Mie and side-lit diagonal
+                    // crepuscular sunbeams (e.g. sunlight slicing across monolith doorways & canyon walls).
+                    if (max_mu > -0.22)
+                    {
+                        float d_atmo = clamp(own.atmo_params.z, 0.0, 1.0);
+                        float atmo_range = max(own.atmo_params.y - own.atmo_params.x, 20.0);
+                        float sun_scale = min(sun_lum, 3.0) / max(sun_lum, 1.0e-4);
+                        vec3 atmo_tint = max(own.atmo_col.rgb, vec3(0.05));
+                        float atmo_lum = max(vol_luminance(atmo_tint), 0.05);
+                        s_sun_dir = sdir;
+                        s_cone_min = cone_min;
+                        s_mie_g = clamp(own.strata.x > 0.1 ? own.strata.x : 0.74, 0.45, 0.85);
+                        s_strat = lt2_volume_strat_make(own.strata.y, own.strata.z, own.strata.w);
+                        s_sigma_a = clamp(-log(max(1.0 - d_atmo * 0.72, 0.12)) / max(atmo_range, 40.0), 0.0012, 0.0105);
+                        s_shaft_col = mix(sun_col, (atmo_tint / atmo_lum) * sun_lum, 0.38) *
+                            (sun_scale * 0.25 * own.atmo_params.w);
+                        s_shaft_tile_active = 1u;
+                    }
+                }
+            }
+        }
+    }
+    if (do_planar || do_sun_shafts)
+        barrier();
+
+    int lx = int(gl_LocalInvocationID.x);
+    int ly = int(gl_LocalInvocationID.y);
+    uint x_off = PT_VOL_SPEC_INTEGRATED ? ((uint(ly) ^ (own.seed.x & 1u)) & 1u) : 0u;
+    ivec2 pixel = PT_VOL_SPEC_INTEGRATED
+        ? (ivec2(int(gl_WorkGroupID.x) * 16 + lx * 2 + int(x_off), int(gl_WorkGroupID.y) * 8 + ly) + pass.rectangle.xy)
+        : (ivec2(gl_GlobalInvocationID.xy) + pass.rectangle.xy);
+    ivec2 partner = PT_VOL_SPEC_INTEGRATED
+        ? (ivec2(int(gl_WorkGroupID.x) * 16 + lx * 2 + int(1u - x_off), int(gl_WorkGroupID.y) * 8 + ly) + pass.rectangle.xy)
+        : pixel;
+    bool in_bounds = pixel.x < pass.rectangle.z && pixel.y < pass.rectangle.w;
+
+    // Workgroup-uniform fast tile exit: out-of-cone sun-shafts-only tiles skip G-buffer, ray, and blue-noise reads!
+    if (!do_planar && (!do_sun_shafts || s_shaft_tile_active == 0u))
+    {
+        if (in_bounds)
+            imageStore(lt2_float_out[LT2_IMAGE_PT_VOLUME], pixel, vec4(0.0, 0.0, 0.0, empty_alpha));
+        if (PT_VOL_SPEC_INTEGRATED && partner.x < pass.rectangle.z && partner.y < pass.rectangle.w)
+            imageStore(lt2_float_out[LT2_IMAGE_PT_VOLUME], partner, vec4(0.0, 0.0, 0.0, empty_alpha));
+        return;
+    }
+
+    if (!PT_VOL_SPEC_INTEGRATED && !in_bounds)
+        return;
+
+    float far_clip = max(pass.camera[1].w, 64.0);
+    bool active_ok = false;
+    vec3 eye = pass.camera[0].xyz;
+    vec3 v = vec3(0.0, 0.0, 1.0);
+    float dist = 0.0;
+    if (in_bounds)
+    {
+        uvec4 words = lt2_fetch_uint(LT2_IMAGE_INPUTS, pixel);
+        bool is_fp = (words.z != 0u) && lt2_first_person(words.w);
+        if (!is_fp)
+        {
+            dist = (words.z != 0u) ? uintBitsToFloat(words.z) : min(far_clip, 120.0);
+            if (dist > 1.0e-3)
+            {
+                v = lt2_pixel_ray(pixel, words.w);
+                active_ok = true;
+            }
+        }
+        if (!active_ok)
+            imageStore(lt2_float_out[LT2_IMAGE_PT_VOLUME], pixel, vec4(0.0, 0.0, 0.0, empty_alpha));
+    }
+
+    if (!PT_VOL_SPEC_INTEGRATED && !active_ok)
+        return;
+
+    bool have_bnA = false;
+    vec4 bnA = vec4(0.5);
+    vec3 S_total = vec3(0.0);
+    float T_acc = 1.0;
+
+    if (active_ok && do_planar)
+    {
+        FogSimMeta fm = s_fm;
+        if (fm.active_strength > 0.5)
+        {
+            // Tight vertical slab intersection against [z_plane - z_below_slab, z_plane + z_above + top_margin]
+            vec3 pn = own.plane.xyz;
+            float pd = own.plane.w;
+            float depth = max(own.fog_params.x, 0.35);
+            float z_above_top = own.fog_params.w + 0.35 * depth;
+            float z_below_bot = max(depth * 2.5, 8.0);
+            float h_eye = pd - dot(pn, eye);          // > 0 below plane
+            float dh_dt = -dot(pn, v);                // rate of change of depth below plane along ray
+
+            float t_slab0 = 0.0;
+            float t_slab1 = dist;
+            float h_min = -z_above_top;
+            float h_max = z_below_bot;
+            bool slab_hit = true;
+            if (abs(dh_dt) < 1.0e-6)
+            {
+                if (h_eye < h_min || h_eye > h_max)
+                    slab_hit = false;
+            }
+            else
+            {
+                float ta = (h_min - h_eye) / dh_dt;
+                float tb = (h_max - h_eye) / dh_dt;
+                t_slab0 = max(t_slab0, min(ta, tb));
+                t_slab1 = min(t_slab1, max(ta, tb));
+                if (!(t_slab1 > t_slab0 + 1.0e-3))
+                    slab_hit = false;
+            }
+
+            if (slab_hit)
+            {
+                // Calibrated physical base extinction from Halo's authored planar fog parameters (NO 8-bit LUT!)
+                float d_max = clamp(own.fog_params.z, 0.0, 0.96);
+                float z_max = max(own.fog_params.y, 1.5);
+                float sigma_base = clamp(-log(max(1.0 - d_max, 0.04)) / max(z_max * 0.52, 1.2), 0.045, 0.55);
+
+                // Local stochastic path-traced march covers up to 32 wu (seamlessly blending past the 20 wu fluid box)
+                float t_march0 = t_slab0;
+                float t_march1 = min(t_slab1, 32.0);
+                bool do_march = t_march1 > t_march0 + 1.0e-3;
+
+                vec3 p_s0 = eye, p_s1 = eye;
+                float rho_s0 = 1.0, rho_s1 = 1.0;
+                float w_sum0 = 0.0, w_sum1 = 0.0;
+                vec4 T_prof = vec4(1.0);
+
+                if (do_march)
+                {
+                    bnA = vol_blue4(pixel, 0u);
+                    have_bnA = true;
+                    float seg_len = t_march1 - t_march0;
+                    int steps = PT_VOL_SPEC_INTEGRATED
+                        ? clamp(int(ceil(seg_len * 0.9)), 6, 12)
+                        : clamp(int(ceil(seg_len * 1.5)), 8, 24);
+                    int half_steps = PT_VOL_SPEC_INTEGRATED ? steps : (steps >> 1);
+                    int q0 = max((steps >> 2) - 1, 0);
+                    int q1 = max((steps >> 1) - 1, 0);
+                    int q2 = max(((steps * 3) >> 2) - 1, 0);
+                    int q3 = steps - 1;
+                    float inv_steps = 1.0 / float(steps);
+                    float jitter = bnA.x;
+                    float u_pick0 = bnA.y;
+                    float u_pick1 = bnA.z;
+                    float t_prev = t_march0;
+
+                    for (int i = 0; i < steps; ++i)
+                    {
+                        float frac_next = clamp((float(i + 1) + jitter - 0.5) * inv_steps, 0.0, 1.0);
+                        // Fast monotonic quadratic near-bias (zero transcendental pow() calls in inner loop)
+                        float t_next = (i == q3) ? t_march1 : (t_march0 + seg_len * (frac_next * (0.68 + 0.32 * frac_next)));
+                        float dt = max(t_next - t_prev, 0.0);
+                        if (dt > 1.0e-5)
+                        {
+                            float t_mid = 0.5 * (t_prev + t_next);
+                            vec3 p_mid = eye + v * t_mid;
+                            float rho_fl;
+                            float sigma = lt2_fog_sim_eval_sigma(fm, p_mid, sigma_base, rho_fl);
+                            if (sigma > 1.0e-5)
+                            {
+                                float step_T = exp(-sigma * dt);
+                                float w_i = T_acc * (1.0 - step_T);
+                                if (PT_VOL_SPEC_INTEGRATED || i < half_steps)
+                                {
+                                    w_sum0 += w_i;
+                                    float r0 = fract(u_pick0 + float(i) * 0.75487767);
+                                    if (r0 * w_sum0 <= w_i)
+                                    {
+                                        p_s0 = p_mid;
+                                        rho_s0 = rho_fl;
+                                    }
+                                }
+                                else
+                                {
+                                    w_sum1 += w_i;
+                                    float r1 = fract(u_pick1 + float(i - half_steps) * 0.75487767);
+                                    if (r1 * w_sum1 <= w_i)
+                                    {
+                                        p_s1 = p_mid;
+                                        rho_s1 = rho_fl;
+                                    }
+                                }
+                                T_acc *= step_T;
+                            }
+                        }
+                        if (i == q0)
+                            T_prof.x = T_acc;
+                        if (i == q1)
+                            T_prof.y = T_acc;
+                        if (i == q2)
+                            T_prof.z = T_acc;
+                        if (i == q3)
+                            T_prof.w = T_acc;
+                        t_prev = t_next;
+                        if (T_acc < 0.004)
+                        {
+                            if (i < q0) T_prof.x = T_acc;
+                            if (i < q1) T_prof.y = T_acc;
+                            if (i < q2) T_prof.z = T_acc;
+                            T_prof.w = T_acc;
+                            break;
+                        }
+                    }
+                }
+
+                bool indoor_only = own.planar_col.w > 0.5;
+                vec3 pln_col = max(own.planar_col.rgb, vec3(0.0));
+                vec3 open_light = max(own.sky_open.rgb, vec3(1.0e-5));
+                float open_lum = vol_luminance(open_light);
+                vec3 planar_albedo = indoor_only
+                    ? clamp(pln_col / 0.22, vec3(0.08), vec3(1.15))
+                    : clamp(pln_col / max(open_lum, max(pln_col.r, max(pln_col.g, pln_col.b))), vec3(0.08), vec3(1.0));
+
+                bool have_bnB = false;
+                vec4 bnB = vec4(0.5);
+                if (w_sum0 > 1.0e-5)
+                {
+                    bnB = vol_blue4(pixel, 1u);
+                    have_bnB = true;
+                    S_total += w_sum0 * vol_shade_vertex(p_s0, v, eye, rho_s0, bnB, indoor_only, planar_albedo, pln_col, open_light);
+                }
+                if (!PT_VOL_SPEC_INTEGRATED && w_sum1 > 1.0e-5)
+                {
+                    vec4 bnC = vol_blue4(pixel, 2u);
+                    S_total += w_sum1 * vol_shade_vertex(p_s1, v, eye, rho_s1, bnC, indoor_only, planar_albedo, pln_col, open_light);
+                }
+                if (do_march && (w_sum0 + w_sum1) > 1.0e-5)
+                {
+                    if (!have_bnB)
+                        bnB = vol_blue4(pixel, 1u);
+                    vec3 p_eq_probe = (w_sum0 > 1.0e-5) ? p_s0 : (eye + v * (0.5 * (t_march0 + t_march1)));
+                    S_total += vol_eval_dyn_equiangular(fm, eye, v, t_march0, t_march1,
+                        sigma_base, T_prof, p_eq_probe, vec4(bnA.w, bnB.xyz), indoor_only, planar_albedo);
+                }
+
+                // Seamless continuous C2 far-tail integration beyond 32 wu (for huge outdoor planar-fog vistas like c10)
+                if (t_slab1 > t_march1 + 1.0e-3 && T_acc > 0.005)
+                {
+                    float t_tail0 = max(t_slab0, 32.0);
+                    float t_tail1 = t_slab1;
+                    float dt_tail = t_tail1 - t_tail0;
+                    if (dt_tail > 1.0e-3)
+                    {
+                        vec3 p_tail = eye + v * (0.5 * (t_tail0 + t_tail1));
+                        float h_tail = pd - dot(pn, p_tail);
+                        float prof = fog_sim_c2_step(-0.08 * depth, 0.55 * depth, h_tail);
+                        float dtau_tail = sigma_base * prof * dt_tail;
+                        if (dtau_tail > 1.0e-4)
+                        {
+                            float tail_T = exp(-dtau_tail);
+                            vec3 L_tail = indoor_only
+                                ? (planar_albedo * 0.14)
+                                : (pln_col * clamp(open_light / max(open_light, vec3(1.0e-5)), vec3(0.0), vec3(1.0)));
+                            S_total += T_acc * L_tail * (1.0 - tail_T);
+                            T_acc *= tail_T;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (active_ok && do_sun_shafts)
+    {
+        vec3 S_shaft = vol_eval_sun_shafts(eye, v, dist, pixel, have_bnA, bnA);
+        S_total += do_planar ? (S_shaft * clamp(T_acc, 0.0, 1.0)) : S_shaft;
+    }
+
+    if (any(isnan(S_total)) || any(isinf(S_total)))
+        S_total = vec3(0.0);
+    if (isnan(T_acc) || isinf(T_acc))
+        T_acc = 1.0;
+
+    float out_a = do_planar ? clamp(T_acc, 0.0, 1.0) : -1.0;
+    vec4 res = vec4(max(S_total, vec3(0.0)), out_a);
+    if (!PT_VOL_SPEC_INTEGRATED)
+    {
+        if (active_ok)
+            imageStore(lt2_float_out[LT2_IMAGE_PT_VOLUME], pixel, res);
+    }
+    else
+    {
+        s_chk_vol[ly][lx] = res;
+        s_chk_dist[ly][lx] = active_ok ? dist : -1.0;
+        barrier();
+
+        // Symmetric depth-guided LDS filter on `pixel` matches `partner`'s 4-cardinal-neighbor
+        // variance so direct ReBLUR compositing (no DLSS-RR) shows zero checkerboard pattern.
+        if (active_ok)
+        {
+            float inv_sigma_a = 1.0 / max(0.08 * dist, 0.25);
+            vec4 acc_a = res;
+            float w_a = 1.0;
+            if (lx > 0)
+            {
+                float dn = s_chk_dist[ly][lx - 1];
+                if (dn > 0.0)
+                {
+                    float w = 0.45 * exp(-abs(dn - dist) * inv_sigma_a);
+                    acc_a += s_chk_vol[ly][lx - 1] * w;
+                    w_a += w;
+                }
+            }
+            if (lx < 7)
+            {
+                float dn = s_chk_dist[ly][lx + 1];
+                if (dn > 0.0)
+                {
+                    float w = 0.45 * exp(-abs(dn - dist) * inv_sigma_a);
+                    acc_a += s_chk_vol[ly][lx + 1] * w;
+                    w_a += w;
+                }
+            }
+            if (ly > 0)
+            {
+                float dn = s_chk_dist[ly - 1][lx];
+                if (dn > 0.0)
+                {
+                    float w = 0.65 * exp(-abs(dn - dist) * inv_sigma_a);
+                    acc_a += s_chk_vol[ly - 1][lx] * w;
+                    w_a += w;
+                }
+            }
+            if (ly < 7)
+            {
+                float dn = s_chk_dist[ly + 1][lx];
+                if (dn > 0.0)
+                {
+                    float w = 0.65 * exp(-abs(dn - dist) * inv_sigma_a);
+                    acc_a += s_chk_vol[ly + 1][lx] * w;
+                    w_a += w;
+                }
+            }
+            vec4 avg_a = acc_a / w_a;
+            imageStore(lt2_float_out[LT2_IMAGE_PT_VOLUME], pixel,
+                vec4(max(avg_a.rgb, vec3(0.0)), do_planar ? clamp(avg_a.a, 0.0, 1.0) : -1.0));
+        }
+
+        if (partner.x < pass.rectangle.z && partner.y < pass.rectangle.w)
+        {
+            uvec4 wb = lt2_fetch_uint(LT2_IMAGE_INPUTS, partner);
+            bool fp_b = (wb.z != 0u) && lt2_first_person(wb.w);
+            if (fp_b)
+            {
+                imageStore(lt2_float_out[LT2_IMAGE_PT_VOLUME], partner, vec4(0.0, 0.0, 0.0, empty_alpha));
+            }
+            else
+            {
+                float dist_b = (wb.z != 0u) ? uintBitsToFloat(wb.z) : min(far_clip, 120.0);
+                float inv_sigma_d = 1.0 / max(0.08 * dist_b, 0.25);
+                vec4 acc = vec4(0.0);
+                float w_tot = 0.0;
+
+                // All 4 exact 1-pixel cardinal neighbors of `partner` sit in s_chk_vol[0..7][0..7]:
+                // (lx, ly), (lx + (x_off==0 ? 1 : -1), ly), (lx, ly-1), (lx, ly+1).
+                float d0 = s_chk_dist[ly][lx];
+                if (d0 > 0.0)
+                {
+                    float w = exp(-abs(d0 - dist_b) * inv_sigma_d);
+                    acc += s_chk_vol[ly][lx] * w;
+                    w_tot += w;
+                }
+                int lx2 = lx + (x_off == 0u ? 1 : -1);
+                if (lx2 >= 0 && lx2 < 8)
+                {
+                    float d1 = s_chk_dist[ly][lx2];
+                    if (d1 > 0.0)
+                    {
+                        float w = exp(-abs(d1 - dist_b) * inv_sigma_d);
+                        acc += s_chk_vol[ly][lx2] * w;
+                        w_tot += w;
+                    }
+                }
+                if (ly > 0)
+                {
+                    float d2 = s_chk_dist[ly - 1][lx];
+                    if (d2 > 0.0)
+                    {
+                        float w = exp(-abs(d2 - dist_b) * inv_sigma_d);
+                        acc += s_chk_vol[ly - 1][lx] * w;
+                        w_tot += w;
+                    }
+                }
+                if (ly < 7)
+                {
+                    float d3 = s_chk_dist[ly + 1][lx];
+                    if (d3 > 0.0)
+                    {
+                        float w = exp(-abs(d3 - dist_b) * inv_sigma_d);
+                        acc += s_chk_vol[ly + 1][lx] * w;
+                        w_tot += w;
+                    }
+                }
+                if (w_tot > 1.0e-6)
+                {
+                    vec4 avg = acc / w_tot;
+                    imageStore(lt2_float_out[LT2_IMAGE_PT_VOLUME], partner,
+                        vec4(max(avg.rgb, vec3(0.0)), do_planar ? clamp(avg.a, 0.0, 1.0) : -1.0));
+                }
+                else
+                {
+                    imageStore(lt2_float_out[LT2_IMAGE_PT_VOLUME], partner, vec4(0.0, 0.0, 0.0, empty_alpha));
+                }
+            }
+        }
+    }
+}

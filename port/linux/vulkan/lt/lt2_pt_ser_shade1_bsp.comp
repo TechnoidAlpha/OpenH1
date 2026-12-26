@@ -1,0 +1,11 @@
+// Isolated Pure-Compute Phase-1 BSP Specular/Glossy Shade Stage:
+// Reads 64-byte compacted SHaRC-miss BSP specular hits from WF_BUF_MODEL_META[0..N-1],
+// runs Role-1 shading alone across all SMs (zero rgen/aux/model/diff I-cache thrashing,
+// zero RT Scheduler overhead), and enqueues Phase-2 rays into WF_BUF_HITS for ser_b2_pipeline.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#define SER_COMPUTE_SHADE1 1
+#define SER_MODEL_HIT 0
+#define SER_DIFFUSE_ONLY 0
+#define SER_BOUNCE2_TERMINAL 0
+#include "lt2_pt_ser_shade_core.glsl"

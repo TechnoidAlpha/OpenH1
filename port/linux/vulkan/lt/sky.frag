@@ -75,8 +75,8 @@ layout(location = 0) out vec4 result;
 // (the level the harmonics are summed over, and the last LOW makes)
 #define SH_LEVEL 4
 
-// the faces' colour along d, linear
-vec3 face_colour(vec3 d)
+// the faces' colour along d, linear (and transmittance alpha from sky.atlas)
+vec4 face_colour_rgba(vec3 d)
 {
     int face_size = textureSize(source, 0).y / 2;
     vec3 a = abs(d);
@@ -87,8 +87,14 @@ vec3 face_colour(vec3 d)
     vec2 ndc = vec2(dot(r, d), dot(u, d)) / dot(f, d);
     ivec2 texel = clamp(ivec2(floor((vec2(ndc.x, -ndc.y) * 0.5 + 0.5) * float(face_size))), ivec2(0),
         ivec2(face_size - 1));
-    vec3 colour = texelFetch(source, texel + ivec2(face % 3, face / 3) * face_size, 0).rgb;
-    return pow(max(colour, vec3(0.0)), vec3(2.2));
+    vec4 colour = texelFetch(source, texel + ivec2(face % 3, face / 3) * face_size, 0);
+    return vec4(pow(max(colour.rgb, vec3(0.0)), vec3(2.2)), clamp(colour.a, 0.0, 1.0));
+}
+
+// the faces' colour along d, linear
+vec3 face_colour(vec3 d)
+{
+    return face_colour_rgba(d).rgb;
 }
 
 // LOW: level 0's texel t of the map, its radiance (MAP's, this frame's) and that radiance's luminance (the map's own
@@ -316,11 +322,11 @@ void main()
     if (draw == SKY_DRAW_MAP_HR)
     {
         float hr_size = float(pass.control.z);
-        vec3 sum = vec3(0.0);
+        vec4 sum = vec4(0.0);
         for (int y = 0; y < 2; y++)
             for (int x = 0; x < 2; x++)
-                sum += face_colour(sky_direction((vec2(p) + (vec2(x, y) + 0.5) * 0.5) / hr_size));
-        result = vec4(sum * 0.25, 1.0);
+                sum += face_colour_rgba(sky_direction((vec2(p) + (vec2(x, y) + 0.5) * 0.5) / hr_size));
+        result = sum * 0.25;
         return;
     }
     // (MAP: level 0's radiance alone, into the map; the rest of it, its tables, kept)

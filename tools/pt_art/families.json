@@ -1,0 +1,288 @@
+{
+  "control_glass": {
+    "roughness": 0.065,
+    "range": [
+      0.03,
+      0.2
+    ],
+    "f0": 0.04,
+    "conductor": false,
+    "arch_faction": "none",
+    "arch_archetype": "none"
+  },
+  "forerunner_alloy": {
+    "roughness": 0.34,
+    "range": [
+      0.18,
+      0.6
+    ],
+    "f0": 0.52,
+    "conductor": true,
+    "arch_faction": "forerunner",
+    "arch_archetype": "metal_panel"
+  },
+  "rough_steel": {
+    "roughness": 0.54,
+    "range": [
+      0.4,
+      0.7
+    ],
+    "f0": 0.53,
+    "conductor": true,
+    "arch_faction": "unsc",
+    "arch_archetype": "metal_panel"
+  },
+  "oxide_finish": {
+    "roughness": 0.48,
+    "range": [
+      0.32,
+      0.68
+    ],
+    "f0": 0.045,
+    "conductor": false,
+    "arch_faction": "unsc",
+    "arch_archetype": "matte_struct"
+  },
+  "violet_enamel": {
+    "roughness": 0.39,
+    "range": [
+      0.25,
+      0.6
+    ],
+    "f0": 0.05,
+    "conductor": false,
+    "arch_faction": "covenant",
+    "arch_archetype": "metal_panel"
+  },
+  "polished_alloy": {
+    "roughness": 0.24,
+    "range": [
+      0.15,
+      0.5
+    ],
+    "f0": 0.56,
+    "conductor": true,
+    "arch_faction": "forerunner",
+    "arch_archetype": "polished_floor"
+  },
+  "paint": {
+    "roughness": 0.47,
+    "range": [
+      0.32,
+      0.7
+    ],
+    "f0": 0.04,
+    "conductor": false,
+    "arch_faction": "unsc",
+    "arch_archetype": "metal_panel"
+  },
+  "dark_composite": {
+    "roughness": 0.56,
+    "range": [
+      0.38,
+      0.75
+    ],
+    "f0": 0.04,
+    "conductor": false,
+    "arch_faction": "unsc",
+    "arch_archetype": "matte_struct"
+  },
+  "light_diffuser": {
+    "roughness": 0.35,
+    "range": [
+      0.25,
+      0.55
+    ],
+    "f0": 0.04,
+    "conductor": false,
+    "arch_faction": "none",
+    "arch_archetype": "none"
+  },
+  "scorched_paint": {
+    "roughness": 0.72,
+    "range": [
+      0.5,
+      0.89
+    ],
+    "f0": 0.04,
+    "conductor": false,
+    "arch_faction": "none",
+    "arch_archetype": "none"
+  },
+  "dry_rock": {
+    "roughness": 0.81,
+    "range": [
+      0.6,
+      0.96
+    ],
+    "f0": 0.04,
+    "conductor": false,
+    "arch_faction": "none",
+    "arch_archetype": "none"
+  },
+  "sediment": {
+    "roughness": 0.79,
+    "range": [
+      0.5,
+      0.96
+    ],
+    "f0": 0.035,
+    "conductor": false,
+    "arch_faction": "none",
+    "arch_archetype": "none"
+  },
+  "packed_snow": {
+    "roughness": 0.71,
+    "range": [
+      0.42,
+      0.93
+    ],
+    "f0": 0.025,
+    "conductor": false,
+    "arch_faction": "none",
+    "arch_archetype": "none"
+  },
+  "glacial_ice": {
+    "roughness": 0.31,
+    "range": [
+      0.16,
+      0.62
+    ],
+    "f0": 0.021,
+    "conductor": false,
+    "arch_faction": "none",
+    "arch_archetype": "none"
+  },
+  "leaf_cutout": {
+    "roughness": 0.64,
+    "range": [
+      0.47,
+      0.86
+    ],
+    "f0": 0.034,
+    "conductor": false,
+    "arch_faction": "none",
+    "arch_archetype": "none"
+  },
+  "library_copper": {
+    "roughness": 0.25,
+    "range": [
+      0.18,
+      0.55
+    ],
+    "f0": 0.5,
+    "conductor": true,
+    "arch_faction": "forerunner",
+    "arch_archetype": "copper_alloy"
+  },
+  "swamp_bark": {
+    "roughness": 0.76,
+    "range": [
+      0.56,
+      0.92
+    ],
+    "f0": 0.038,
+    "conductor": false,
+    "arch_faction": "none",
+    "arch_archetype": "none"
+  },
+  "wet_silt": {
+    "roughness": 0.53,
+    "range": [
+      0.38,
+      0.77
+    ],
+    "f0": 0.035,
+    "conductor": false,
+    "arch_faction": "none",
+    "arch_archetype": "none"
+  },
+  "open_sea": {
+    "roughness": 0.05,
+    "range": [
+      0.03,
+      0.18
+    ],
+    "f0": 0.02,
+    "conductor": false,
+    "arch_faction": "none",
+    "arch_archetype": "none"
+  },
+  "lake_ice": {
+    "roughness": 0.07,
+    "range": [
+      0.04,
+      0.2
+    ],
+    "f0": 0.018,
+    "conductor": false,
+    "arch_faction": "none",
+    "arch_archetype": "none"
+  },
+  "ramp_concrete": {
+    "roughness": 0.73,
+    "range": [
+      0.58,
+      0.88
+    ],
+    "f0": 0.04,
+    "conductor": false,
+    "arch_faction": "forerunner",
+    "arch_archetype": "concrete_stone"
+  },
+  "woven_webbing": {
+    "roughness": 0.73,
+    "range": [
+      0.56,
+      0.92
+    ],
+    "f0": 0.035,
+    "conductor": false,
+    "arch_faction": "none",
+    "arch_archetype": "none"
+  },
+  "skin": {
+    "roughness": 0.53,
+    "range": [
+      0.32,
+      0.8
+    ],
+    "f0": 0.028,
+    "conductor": false,
+    "arch_faction": "none",
+    "arch_archetype": "none"
+  },
+  "wet_tissue": {
+    "roughness": 0.38,
+    "range": [
+      0.23,
+      0.72
+    ],
+    "f0": 0.028,
+    "conductor": false,
+    "arch_faction": "none",
+    "arch_archetype": "none"
+  },
+  "rubber": {
+    "roughness": 0.65,
+    "range": [
+      0.38,
+      0.9
+    ],
+    "f0": 0.038,
+    "conductor": false,
+    "arch_faction": "none",
+    "arch_archetype": "none"
+  },
+  "keratin": {
+    "roughness": 0.45,
+    "range": [
+      0.26,
+      0.79
+    ],
+    "f0": 0.035,
+    "conductor": false,
+    "arch_faction": "none",
+    "arch_archetype": "none"
+  }
+}

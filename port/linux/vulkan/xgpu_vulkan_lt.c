@@ -26,6 +26,9 @@ frames).
 #include "xgpu_vulkan_pt_mean.h"
 #include "xgpu_vulkan_lt_lights.h"
 
+extern struct xgpu_vulkan_image *xgpu_vulkan_lt2_pt_rr_diffuse(void);
+extern struct xgpu_vulkan_image *xgpu_vulkan_lt2_pt_rr_specular(void);
+
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -49,8 +52,9 @@ static struct
 	VkSampler sampler;
 	/* the pre-pass's twins' guides (xgpu_vulkan_stream.c; xgpu_spirv.h's C1) */
 	struct xgpu_vulkan_image *guides;
-	/* (the compose, M3: its pipeline for the window's colour format last drawn) */
-	struct xgpu_vulkan_pipeline_description compose;
+	/* (the compose, M3: its pipeline for the window's colour format last drawn,
+	and the lean Pure-PT scale-1 compose_pt.frag for PT decals & non-fog_screen frames) */
+	struct xgpu_vulkan_pipeline_description compose, compose_pt;
 	/* (the fog screen the compose applies: xgpu_vulkan_lt_fog_screen) */
 	struct xgpu_vulkan_lt_fog_screen fog_screen;
 	/* (the compose's next: its undrawn pixels the window's clear) */
@@ -234,7 +238,7 @@ VkShaderModule xgpu_vulkan_lt2_kernel_built_in(const char *source)
 one kept); the rest built in */
 void xgpu_vulkan_lt_shaders_report(void)
 {
-	static const char *const own[] = { "compose.frag", "e1.vert" };
+	static const char *const own[] = { "compose.frag", "compose_pt.frag", "e1.vert" };
 	char loaded[1024], failed[512];
 	int k, files = 0, failures = 0, total = 0;
 
@@ -366,6 +370,10 @@ VkShaderModule xgpu_vulkan_lt_kernel(const char *source)
 		{ "material_draw.frag", lt_material_draw_spirv, sizeof(lt_material_draw_spirv) / sizeof(uint32_t) },
 		{ "material_draw_model.frag", lt_material_draw_model_spirv,
 			sizeof(lt_material_draw_model_spirv) / sizeof(uint32_t) },
+		{ "material_draw_opaque.frag", lt_material_draw_opaque_spirv,
+			sizeof(lt_material_draw_opaque_spirv) / sizeof(uint32_t) },
+		{ "material_draw_model_opaque.frag", lt_material_draw_model_opaque_spirv,
+			sizeof(lt_material_draw_model_opaque_spirv) / sizeof(uint32_t) },
 		/* (the same with the check's outputs: HALO_LT_MATERIAL_CHECK) */
 		{ "material_draw_check.frag", lt_material_draw_check_spirv,
 			sizeof(lt_material_draw_check_spirv) / sizeof(uint32_t) },
@@ -373,10 +381,16 @@ VkShaderModule xgpu_vulkan_lt_kernel(const char *source)
 			sizeof(lt_material_draw_model_check_spirv) / sizeof(uint32_t) },
 		/* (the light applied once: xgpu_vulkan_lt_compose) */
 		{ "compose.frag", lt_compose_spirv, sizeof(lt_compose_spirv) / sizeof(uint32_t) },
+		{ "compose_pt.frag", lt_compose_pt_spirv, sizeof(lt_compose_pt_spirv) / sizeof(uint32_t) },
 		/* (the sky map: xgpu_vulkan_lt_sky.c) */
 		{ "sky.frag", lt_sky_spirv, sizeof(lt_sky_spirv) / sizeof(uint32_t) },
 		/* (4K procedural atmospheric sky planets & moons: xgpu_vulkan_stream.c) */
 		{ "sky_planet.frag", lt_sky_planet_spirv, sizeof(lt_sky_planet_spirv) / sizeof(uint32_t) },
+		{ "sky_planet_bake.frag", lt_sky_planet_bake_spirv, sizeof(lt_sky_planet_bake_spirv) / sizeof(uint32_t) },
+		{ "sky_planet_sample.frag", lt_sky_planet_sample_spirv, sizeof(lt_sky_planet_sample_spirv) / sizeof(uint32_t) },
+		/* (4K procedural path-traced wet blood puddles: xgpu_vulkan_stream.c) */
+		{ "decal_blood.frag", lt_decal_blood_spirv, sizeof(lt_decal_blood_spirv) / sizeof(uint32_t) },
+		{ "surface_bake.frag", lt_surface_bake_spirv, sizeof(lt_surface_bake_spirv) / sizeof(uint32_t) },
 		/* (the alpha-tested triangles' opacity micromaps: xgpu_vulkan_rt.c's rt_omm_*) */
 		{ "omm.comp", lt_omm_spirv, sizeof(lt_omm_spirv) / sizeof(uint32_t) },
 		{ "omm_windows.comp", lt_omm_windows_spirv, sizeof(lt_omm_windows_spirv) / sizeof(uint32_t) },
@@ -446,6 +460,47 @@ void xgpu_vulkan_lt_prepare(void)
 	xgpu_vulkan_lt2_prepare();
 	xgpu_vulkan_lt_sky_prepare();
 	xgpu_vulkan_rt_prepare();
+	/* Prepare sky_planet_bake.frag unconditionally so maps with older shipped records
+	(like ui.map) never hitch 500+ ms on the first atmospheric planet bake. */
+	{
+		VkShaderModule bake_vs = xgpu_vulkan_lt_kernel("e1.vert");
+		VkShaderModule bake_fs = xgpu_vulkan_lt_kernel("sky_planet_bake.frag");
+
+		if (bake_vs && bake_fs)
+		{
+			struct xgpu_vulkan_pipeline_description bpipe;
+
+			memset(&bpipe, 0, sizeof(bpipe));
+			bpipe.vertex_shader = bake_vs;
+			bpipe.pixel_shader = bake_fs;
+			bpipe.primitive_class = XGPU_VULKAN_CLASS_TRIANGLES;
+			bpipe.color_mask = 15;
+			bpipe.color_format = XGPU_VULKAN_FORMAT_RGBA16F;
+			bpipe.samples = 1;
+			(void)xgpu_vulkan_pipeline_prepare(&bpipe);
+		}
+	}
+	/* Prepare Track 4 GPU PBR surface synthesizer pipeline up-front (2-MRT RGBA16F normal + RGBA8 ORM). */
+	{
+		VkShaderModule synth_vs = xgpu_vulkan_lt_kernel("e1.vert");
+		VkShaderModule synth_fs = xgpu_vulkan_lt_kernel("surface_bake.frag");
+
+		if (synth_vs && synth_fs)
+		{
+			struct xgpu_vulkan_pipeline_description spipe;
+
+			memset(&spipe, 0, sizeof(spipe));
+			spipe.vertex_shader = synth_vs;
+			spipe.pixel_shader = synth_fs;
+			spipe.primitive_class = XGPU_VULKAN_CLASS_TRIANGLES;
+			spipe.color_format = XGPU_VULKAN_FORMAT_RGBA16F;
+			spipe.color_mask = 15;
+			spipe.motion_format = XGPU_VULKAN_FORMAT_RGBA8;
+			spipe.motion_mask = 15;
+			spipe.samples = 1;
+			(void)xgpu_vulkan_pipeline_prepare(&spipe);
+		}
+	}
 }
 
 /* ---------- the compose */
@@ -467,7 +522,7 @@ _Static_assert(LT_PARAMS_OFFSET + sizeof(struct lt_compose_params) <= 192 * 16, 
 static void lt_triangle_draw(struct xgpu_vulkan_image *into, const int32_t rectangle[4],
 	const struct xgpu_world_ao_pass *uniforms, const struct lt_compose_params *params,
 	const struct xgpu_vulkan_pipeline_description *pipeline, struct xgpu_vulkan_image *const *textures, int count,
-	uint8_t label)
+	struct xgpu_vulkan_image *const *extras, uint32_t extra_count, uint8_t label)
 {
 	struct xgpu_vulkan_dynamic_state dynamic;
 	struct xgpu_vulkan_draw draw;
@@ -504,8 +559,12 @@ static void lt_triangle_draw(struct xgpu_vulkan_image *into, const int32_t recta
 	draw.dynamic_lights = 1;
 	draw.kind[0] = LT_KIND;
 	draw.kind[1] = label;
+	if (extra_count && extras)
+		xgpu_vulkan_set_extra_targets(extras, extra_count, into);
 	xgpu_vulkan_set_target_views(into, NULL, 0, 1);
 	xgpu_vulkan_draw(&draw);
+	if (extra_count && extras)
+		xgpu_vulkan_set_extra_targets(NULL, 0, NULL);
 }
 
 /* the light applied once (~/dev/rt2-material-pass.md, M3; lt/compose.frag):
@@ -605,6 +664,24 @@ static void lt_compose_described(uint8_t format)
 	lt_compose_with(&lt.compose, kernel, format);
 }
 
+static void lt_compose_pt_described(uint8_t format)
+{
+	static VkShaderModule kernel;
+	static unsigned kernel_generation, kernel_reloads;
+	unsigned reloads = xgpu_vulkan_lt_shaders_reloads();
+
+	if (kernel_generation != lt_generation || kernel_reloads != reloads)
+	{
+		kernel = xgpu_vulkan_lt_kernel("compose_pt.frag");
+		kernel_generation = lt_generation;
+		kernel_reloads = reloads;
+		lt.compose_pt.pixel_shader = VK_NULL_HANDLE;
+	}
+	if (lt.compose_pt.pixel_shader && lt.compose_pt.color_format == format)
+		return;
+	lt_compose_with(&lt.compose_pt, kernel, format);
+}
+
 void xgpu_vulkan_lt_compose_prepare(uint8_t format)
 {
 	if (!xgpu_vulkan_lt_mode() || !lt_shaders())
@@ -612,11 +689,51 @@ void xgpu_vulkan_lt_compose_prepare(uint8_t format)
 	lt_compose_described(format);
 	if (lt.compose.pixel_shader)
 		(void)xgpu_vulkan_pipeline_prepare(&lt.compose);
+	lt_compose_pt_described(format);
+	if (lt.compose_pt.pixel_shader)
+	{
+		struct xgpu_vulkan_pipeline_description rr_pipe;
+
+		(void)xgpu_vulkan_pipeline_prepare(&lt.compose_pt);
+		/* Pre-warm MRT variants used by decal_compose_again() to sync DLSS-RR albedo guides. */
+		rr_pipe = lt.compose_pt;
+		rr_pipe.motion_format = XGPU_VULKAN_FORMAT_RGBA8;
+		rr_pipe.motion_mask = 15;
+		rr_pipe.motion_blended = 0;
+		(void)xgpu_vulkan_pipeline_prepare(&rr_pipe);
+		rr_pipe.extra_formats[0] = XGPU_VULKAN_FORMAT_RGBA8;
+		(void)xgpu_vulkan_pipeline_prepare(&rr_pipe);
+	}
 }
 
 void xgpu_vulkan_lt_compose_clear(int clear)
 {
 	lt.undrawn_clear = clear != 0;
+}
+
+void xgpu_vulkan_lt_compose_target(struct xgpu_vulkan_image *into, int clear)
+{
+	lt.undrawn_clear = clear != 0;
+	xgpu_vulkan_lt2_compose_target(into, clear != 0);
+}
+
+int xgpu_vulkan_lt_composed_inline(void)
+{
+	return xgpu_vulkan_lt2_composed_inline();
+}
+
+int xgpu_vulkan_lt_has_fog_screen(void)
+{
+	return lt.fog_screen.layers > 0.0f && lt.fog_screen.fans > 0.0f;
+}
+
+int xgpu_vulkan_lt_get_fog_screen(struct xgpu_vulkan_lt_fog_screen *out)
+{
+	if (lt.fog_screen.layers <= 0.0f || lt.fog_screen.fans <= 0.0f)
+		return 0;
+	if (out)
+		*out = lt.fog_screen;
+	return 1;
 }
 
 int xgpu_vulkan_lt_compose(struct xgpu_vulkan_image *into, uint8_t format, const int32_t rectangle[4],
@@ -630,14 +747,27 @@ int xgpu_vulkan_lt_compose(struct xgpu_vulkan_image *into, uint8_t format, const
 	struct xgpu_vulkan_image *light = xgpu_vulkan_rt_bounce_image();
 	struct xgpu_vulkan_image *fog = xgpu_vulkan_stream_material_fog();
 
-	if (!lt_shaders() || !light || !into || !inputs || !fog || !decals || !xgpu_vulkan_stream_material_targets(materials))
+	struct xgpu_vulkan_pipeline_description *pipe = &lt.compose;
+	int use_pt_compose = xgpu_vulkan_pt_on() && lt.fog_screen.layers == 0.0f;
+
+	if (!lt_shaders() || !light || !into || !inputs || !fog || (decals_alone && !decals) ||
+		!xgpu_vulkan_stream_material_targets(materials))
 		return 0;
-	lt_compose_described(format);
-	/* (its pipeline made now and waited for where it is not yet: never a
-	frame without it; made at the map's preparation,
-	xgpu_vulkan_lt_compose_prepare) */
-	if (!lt.compose.pixel_shader || !xgpu_vulkan_pipeline(&lt.compose))
-		return 0;
+	if (use_pt_compose)
+	{
+		lt_compose_pt_described(format);
+		if (lt.compose_pt.pixel_shader && xgpu_vulkan_pipeline(&lt.compose_pt))
+			pipe = &lt.compose_pt;
+	}
+	if (pipe == &lt.compose)
+	{
+		lt_compose_described(format);
+		/* (its pipeline made now and waited for where it is not yet: never a
+		frame without it; made at the map's preparation,
+		xgpu_vulkan_lt_compose_prepare) */
+		if (!lt.compose.pixel_shader || !xgpu_vulkan_pipeline(&lt.compose))
+			return 0;
+	}
 	textures[0] = light;
 	textures[1] = materials[0];
 	textures[2] = materials[1];
@@ -650,6 +780,9 @@ int xgpu_vulkan_lt_compose(struct xgpu_vulkan_image *into, uint8_t format, const
 	/* (the lights' highlight in the light's left half's alpha, at the
 	specular pass's albedo, lt/compose.frag) */
 	params.sizes[1] = 1;
+	/* (non-zero when decals were drawn pre-PT and must be folded into the
+	full compose pass by compose_pt.frag) */
+	params.sizes[3] = !decals_alone && decals != NULL ? 1 : 0;
 	/* (HALO_LT2_HIGHLIGHT_VIEW, checking: 1 the lights' highlight
 	times the specular pass's albedo alone, 2 that albedo, 3 the highlight;
 	4 at a model's pixel its R over 2 (red) and the objects' share (green),
@@ -674,9 +807,69 @@ int xgpu_vulkan_lt_compose(struct xgpu_vulkan_image *into, uint8_t format, const
 	params.fog_screen_count[1] = lt.fog_screen.fans;
 	/* (z 1: the pixels it does not light are the window's clear, no sky
 	drawn over it: xgpu_vulkan_lt_compose_clear, lt/compose.frag's
-	fog_undrawn) */
+	fog_undrawn; w bitmask: bit 0 = pure linear HDR target, bit 1 =
+	LT2_IMAGE_FINAL right half unwritten by inline fused compose) */
 	params.fog_screen_count[2] = lt.undrawn_clear ? 1.0f : 0.0f;
-	lt_triangle_draw(into, rectangle, pass, &params, &lt.compose, textures, 7, 'C');
+	params.fog_screen_count[3] = (float)((xgpu_vulkan_lt2_pt_linear_hdr() ? 1u : 0u) |
+		(xgpu_vulkan_lt2_pt_spec_half_unwritten() ? 2u : 0u));
+	{
+		struct xgpu_vulkan_image *rr_extras[2] = { NULL, NULL };
+		uint32_t rr_extra_count = 0;
+		struct xgpu_vulkan_pipeline_description rr_pipe;
+		const struct xgpu_vulkan_pipeline_description *draw_pipe = pipe;
+
+		if (decals_alone)
+		{
+			struct xgpu_vulkan_image *rr_diffuse = xgpu_vulkan_lt2_pt_rr_diffuse();
+			const struct xgpu_vulkan_image_description *into_desc = xgpu_vulkan_image_description(into);
+
+			if (rr_diffuse && into_desc)
+			{
+				const struct xgpu_vulkan_image_description *rd = xgpu_vulkan_image_description(rr_diffuse);
+
+				if (rd && rd->width == into_desc->width && rd->height == into_desc->height &&
+					(rd->usage & XGPU_VULKAN_USAGE_TARGET) != 0)
+				{
+					rr_pipe = *pipe;
+					rr_pipe.motion_format = rd->format;
+					rr_pipe.motion_mask = 15;
+					rr_pipe.motion_blended = 0;
+					rr_extras[0] = rr_diffuse;
+					rr_extra_count = 1;
+					if (xgpu_vulkan_lt2_pt_spec_half_unwritten())
+					{
+						struct xgpu_vulkan_image *rr_specular = xgpu_vulkan_lt2_pt_rr_specular();
+						const struct xgpu_vulkan_image_description *rs = rr_specular ?
+							xgpu_vulkan_image_description(rr_specular) : NULL;
+
+						if (rs && rs->width == into_desc->width && rs->height == into_desc->height &&
+							(rs->usage & XGPU_VULKAN_USAGE_TARGET) != 0)
+						{
+							rr_pipe.extra_formats[0] = rs->format;
+							rr_pipe.extra_blended = 0;
+							rr_pipe.extra_added = 0;
+							rr_pipe.extra_unwritten = 0;
+							rr_extras[1] = rr_specular;
+							rr_extra_count = 2;
+						}
+					}
+					if (xgpu_vulkan_pipeline(&rr_pipe))
+						draw_pipe = &rr_pipe;
+					else
+						rr_extra_count = 0;
+				}
+			}
+		}
+		lt_triangle_draw(into, rectangle, pass, &params, draw_pipe, textures, 7,
+			rr_extra_count ? rr_extras : NULL, rr_extra_count, 'C');
+	}
+	/* (fog-screen fallback: compose.frag only samples decals when sizes.x == 1;
+	apply pre-PT decal light / wet blood clearcoat over decal pixels alone) */
+	if (!decals_alone && decals != NULL && pipe == &lt.compose)
+	{
+		params.sizes[0] = 1;
+		lt_triangle_draw(into, rectangle, pass, &params, pipe, textures, 7, NULL, 0, 'C');
+	}
 	if (!decals_alone)
 		xgpu_vulkan_pt_mean_composed(light);
 	return 1;

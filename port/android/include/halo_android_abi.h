@@ -40,16 +40,16 @@ registers. */
 #else
 #define HALO_GUEST_IMAGE_BASE 0xA0000000u
 #endif
-/* the room the host reserves for the image there (port/android/host/host_memory.c).
+/* the room the host reserves for the image there (port/android/host/host_memory.c):
+128 MB (64 MB until the MCC maps and OpenCE's Build 359 took the image past
+it to 96 MB, and 128 MB as debug builds and PT/CE/MCC tables filled 96 MB).
 An instrumented build's (configure.py --pgo=generate, which defines
-HALO_PGO_GENERATE for the guest and its host) has twice as much, for the
-profile's counters and records, which do not fit beside the game's 96 MB
-(64 MB until the MCC maps and OpenCE's Build 359 came in, whose tables
-took the image past it). */
+HALO_PGO_GENERATE for the guest and its host) reserves 192 MB, for the
+profile's counters and records. */
 #ifdef HALO_PGO_GENERATE
 #define HALO_GUEST_IMAGE_RESERVE 0x0C000000u
 #else
-#define HALO_GUEST_IMAGE_RESERVE 0x06000000u
+#define HALO_GUEST_IMAGE_RESERVE 0x08000000u
 #endif
 
 /* the Xbox contiguous memory window (port/linux/src/platform.h's

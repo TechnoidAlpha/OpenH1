@@ -406,28 +406,82 @@ static void lobby_board_game_name(struct network_game const *game, struct lobby_
 	name[size - 1] = 0;
 }
 
-/* the game's map's name: a multiplayer map's (the Xbox's, a Custom Edition
-map's), a co-op game's level's, else its file's */
+/* fallback titles for the 10 stock Halo 1 campaign levels when
+pc\main_menu\map_list is not loaded (e.g. inside a multiplayer map's pause menu) */
+static wchar_t const *stock_campaign_level_name(short level)
+{
+	static wchar_t const *const titles[NUMBER_OF_SINGLE_PLAYER_LEVELS] =
+	{
+		L"The Pillar of Autumn",
+		L"Halo",
+		L"The Truth and Reconciliation",
+		L"The Silent Cartographer",
+		L"Assault on the Control Room",
+		L"343 Guilty Spark",
+		L"The Library",
+		L"Two Betrayals",
+		L"Keyes",
+		L"The Maw"
+	};
+
+	return level >= 0 && level < NUMBER_OF_SINGLE_PLAYER_LEVELS ? titles[level] : L"";
+}
+
+/* the game's map's name: MCC, Custom Edition (MP or Co-op), stock campaign
+mission, stock multiplayer map, else its filename */
 static void lobby_board_map_text(char const *map_name, wchar_t *text, short size)
 {
 	char const *const *names;
 	short count = xbox_multiplayer_map_count(ui_widget_port_multiplayer_maps(&names, NULL)), map = NONE, index;
+	short mcc_index = mcc_level_name(map_name) ? mcc_maps_find(map_name) : NONE;
 	short level = campaign_level_of(map_name);
 	char const *file = map_name;
 	wchar_t name[ROW_TEXT_LENGTH];
 
-	for (index = 0; index < count; index++)
-	{
-		if (!_stricmp(names[index], map_name))
-			map = index;
-	}
-	if (custom_edition_level_name(map_name) && custom_edition_maps_display_index(map_name) != NONE)
-		map = custom_edition_maps_display_index(map_name);
 	name[0] = 0;
-	if (level != NONE)
+	if (mcc_index != NONE)
+	{
+		wchar_t const *mcc_name = mcc_maps_name(mcc_index);
+
+		if (mcc_name && mcc_name[0])
+		{
+			ustrncpy(name, mcc_name, ROW_TEXT_LENGTH - 1);
+			name[ROW_TEXT_LENGTH - 1] = 0;
+		}
+	}
+	if (!name[0] && custom_edition_level_name(map_name))
+	{
+		short display_index = custom_edition_maps_display_index(map_name);
+		wchar_t const *ce_name = display_index != NONE ? custom_edition_maps_name(display_index) : NULL;
+
+		if (ce_name && ce_name[0])
+		{
+			ustrncpy(name, ce_name, ROW_TEXT_LENGTH - 1);
+			name[ROW_TEXT_LENGTH - 1] = 0;
+		}
+	}
+	if (!name[0] && level != NONE)
+	{
 		map_level_text(level, name);
-	else if (map != NONE)
-		string_get("pc\\main_menu\\mp_map_list", map, name);
+		if (!name[0])
+		{
+			ustrncpy(name, stock_campaign_level_name(level), ROW_TEXT_LENGTH - 1);
+			name[ROW_TEXT_LENGTH - 1] = 0;
+		}
+	}
+	if (!name[0])
+	{
+		for (index = 0; index < count; index++)
+		{
+			if (!_stricmp(names[index], map_name) || !_stricmp(scenario_name(names[index]), scenario_name(map_name)))
+			{
+				map = index;
+				break;
+			}
+		}
+		if (map != NONE)
+			string_get("pc\\main_menu\\mp_map_list", map, name);
+	}
 	if (!name[0])
 	{
 		for (index = 0; map_name[index]; index++)
@@ -1163,6 +1217,7 @@ static boolean lobby_board_settings(struct widget_instance *widget, boolean *wid
 {
 	if (!global_network_game_server_get())
 		return campaign_fail();
+	host_setup_mark_from_lobby();
 	ui_play_audio_feedback_sound(SOUND_FORWARD);
 	return ui_widget_port_switch(widget, SERVER_SETUP_NAME, widget_deleted);
 }
@@ -1360,13 +1415,17 @@ static short lobby_map_frame(char const *map_name)
 {
 	char const *const *names;
 	short count = xbox_multiplayer_map_count(ui_widget_port_multiplayer_maps(&names, NULL)), index;
-	short shown = custom_edition_maps_display_index(map_name);
+	short mcc_index = mcc_level_name(map_name) ? mcc_maps_find(map_name) : NONE;
+	short shown;
 
+	if (mcc_index != NONE)
+		return (short)(MCC_MAPS_FIRST_DISPLAY_INDEX + mcc_index);
+	shown = custom_edition_maps_display_index(map_name);
 	if (shown != NONE)
 		return shown;
 	for (index = 0; index < count; index++)
 	{
-		if (!_stricmp(names[index], map_name))
+		if (!_stricmp(names[index], map_name) || !_stricmp(scenario_name(names[index]), scenario_name(map_name)))
 			return index;
 	}
 	return LOBBY_UNKNOWN_MAP_FRAME;
@@ -2075,7 +2134,19 @@ int pc_menu_lobby_value(char const *name, char *value, unsigned long size)
 	/* (the next game's map's picture, its gametype's words, its map and
 	limits on a line; the lineup over the players) */
 	else if (!strcmp(name, "lobby.map.picture"))
+	{
+		if (campaign_level_of(model->game->map.name) != NONE)
+			return 0;
 		usnprintf(text, NUMBEROF(text) - 1, L"%d", (int)lobby_map_frame(model->game->map.name));
+	}
+	else if (!strcmp(name, "lobby.mission.picture"))
+	{
+		short level = campaign_level_of(model->game->map.name);
+
+		if (level == NONE)
+			return 0;
+		usnprintf(text, NUMBEROF(text) - 1, L"%d", (int)level);
+	}
 	else if (!strcmp(name, "lobby.description"))
 		lobby_gametype_description(model->game, text, NUMBEROF(text));
 	else if (!strcmp(name, "lobby.where"))
@@ -2166,6 +2237,23 @@ int pc_menu_lobby_value(char const *name, char *value, unsigned long size)
 	/* (what is offered, for ifs) */
 	else if (!strcmp(name, "lobby.host"))
 		yes = controls->start;
+	else if (!strcmp(name, "lobby.host.map"))
+		yes = controls->start && model->game != NULL;
+	else if (!strcmp(name, "lobby.host.mp"))
+		yes = controls->start && model->game && model->game->variant.game_engine_index != 0;
+	else if (!strcmp(name, "lobby.guest"))
+		yes = !(controls->start && model->game != NULL);
+	else if (!strcmp(name, "lobby.access"))
+	{
+		if (server_settings_local_game())
+			usnprintf(text, NUMBEROF(text) - 1, L"OFFLINE");
+		else if (server_settings_internet_host())
+			usnprintf(text, NUMBEROF(text) - 1, server_settings_private() ? L"PRIVATE" : L"PUBLIC");
+		else
+			usnprintf(text, NUMBEROF(text) - 1, L"LAN");
+	}
+	else if (!strcmp(name, "lobby.access.shown"))
+		yes = controls->start && model->game != NULL;
 	else if (!strcmp(name, "lobby.settings"))
 		yes = controls->settings;
 	else if (!strcmp(name, "lobby.controls"))
@@ -2226,6 +2314,124 @@ int pc_menu_lobby_action(struct widget_instance *widget, struct event_record *ev
 		if (!model->teams || row == NONE)
 			return TRUE;
 		return lobby_board_team(widget, controller, (short)(row / rows == 1 ? 1 : 0));
+	}
+	/* (host quick-edit MAP / MODE / ACCESS directly inside the lobby) */
+	if (!strcmp(name, "lobby map pick"))
+	{
+		boolean widget_deleted = FALSE;
+		boolean opened;
+
+		if (!model->controls.start || !model->game)
+			return FALSE;
+		opened = host_lobby_open_map_picker(widget, event, &widget_deleted);
+		*deleted = widget_deleted;
+		return opened;
+	}
+	if (!strncmp(name, "lobby map ", 10))
+	{
+		char const *const *names;
+		short last_used = 0, count, cur, next, i;
+
+		if (!model->controls.start || !model->game)
+			return FALSE;
+		if (!model->game->variant.game_engine_index)
+		{
+			short level = campaign_level_of(model->game->map.name);
+
+			if (level == NONE)
+				return FALSE;
+			next = (short)((level + step + NUMBER_OF_SINGLE_PLAYER_LEVELS) % NUMBER_OF_SINGLE_PLAYER_LEVELS);
+			return ui_widget_port_cooperative_level_choose(main_get_solo_level_name(next), model->game->difficulty);
+		}
+		count = ui_widget_port_multiplayer_maps(&names, &last_used);
+		if (count <= 1)
+			return FALSE;
+		cur = last_used;
+		for (i = 0; i < count; i++)
+		{
+			if (!_stricmp(names[i], model->game->map.name))
+			{
+				cur = i;
+				break;
+			}
+		}
+		next = (short)((cur + step + count) % count);
+		return ui_widget_port_multiplayer_map_choose(next);
+	}
+	if (!strcmp(name, "lobby gametype pick"))
+	{
+		boolean widget_deleted = FALSE;
+		boolean opened;
+
+		if (!model->controls.start || !model->game || !model->game->variant.game_engine_index)
+			return FALSE;
+		opened = host_lobby_open_gametype_picker(widget, event, &widget_deleted);
+		*deleted = widget_deleted;
+		return opened;
+	}
+	if (!strncmp(name, "lobby gametype ", 15))
+	{
+		long indices[MAXIMUM_GAMETYPES];
+		short last_used = 0, count, cur, next, i;
+
+		if (!model->controls.start || !model->game || !model->game->variant.game_engine_index)
+			return FALSE;
+		count = ui_widget_port_gametypes(indices, MAXIMUM_GAMETYPES, &last_used);
+		if (count <= 1)
+			return FALSE;
+		cur = last_used;
+		for (i = 0; i < count; i++)
+		{
+			struct game_variant candidate;
+
+			if (playlist_profile_get(indices[i], &candidate) &&
+				!ustrcmp(candidate.human_readable_game_description,
+					model->game->variant.human_readable_game_description))
+			{
+				cur = i;
+				break;
+			}
+		}
+		next = (short)((cur + step + count) % count);
+		return ui_widget_port_gametype_choose(indices[next]);
+	}
+	if (!strncmp(name, "lobby access ", 13))
+	{
+		boolean online = config_boolean("network.online");
+		boolean has_remote = host_setup_has_remote_players();
+		short cur = server_settings_local_game() ? 3 :
+			server_settings_internet_host() ? (server_settings_private() ? 0 : 1) : 2;
+		short next = cur, tries;
+
+		if (!model->controls.start || !model->game)
+			return FALSE;
+		for (tries = 0; tries < 4; tries++)
+		{
+			next = (short)((next + step + 4) % 4);
+			if ((next == 0 || next == 1) && !online)
+				continue;
+			if (next == 3 && has_remote)
+				continue;
+			break;
+		}
+		if (next == cur)
+			return FALSE;
+		if (next == 0 || next == 1)
+		{
+			multiplayer.mode = _multiplayer_mode_host_internet;
+			server_settings_private_set(next == 0);
+		}
+		else if (next == 2)
+			multiplayer.mode = _multiplayer_mode_host_lan;
+		else
+			multiplayer.mode = _multiplayer_mode_host_local;
+		multiplayer.last_host_mode = multiplayer.mode;
+		network_game_accept_remote_connections(multiplayer.mode != _multiplayer_mode_host_local);
+		p2p_set_hosting_allowed(multiplayer.mode == _multiplayer_mode_host_internet);
+		p2p_set_hosting_public(multiplayer.mode == _multiplayer_mode_host_internet && !server_settings_private());
+		p2p_set_hosting_password(multiplayer.mode == _multiplayer_mode_host_internet && !server_settings_private() ?
+			multiplayer.game_password : NULL);
+		return TRUE;
 	}
 	/* (either way turns it over: ON and OFF) */
 	if (!strncmp(name, "lobby hijack ", 13))
@@ -2368,7 +2574,7 @@ static void lobby_utf8(wchar_t const *wide, char *text, short size)
 }
 
 /* the game this machine is in, as Discord's activity says it: "OpenH1 120
-Tick · Slayer on Blood Gulch", "OpenH1 120 Tick · Classic · Pro Doubles on
+Tick Â· Slayer on Blood Gulch", "OpenH1 120 Tick Â· Classic Â· Pro Doubles on
 Prisoner" for a Pro 2v2 Classic game (Legacy for a game of OpenCE's netcode; a
 game of this machine alone's without either), "Campaign on Halo"; whether
 this machine hosts it for the network, and whether it is under way, its

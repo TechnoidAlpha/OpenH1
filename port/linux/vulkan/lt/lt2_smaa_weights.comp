@@ -1,0 +1,144 @@
+// LT2_SMAA_WEIGHTS.COMP
+//
+// Wave 73: Tile-Culled In-Place Compute SMAA Pass 2 (Blending Weight Calculation).
+// Indirectly dispatched ONLY over active edge tiles (~15% of screen), executing exact
+// SMAA_PRESET_MEDIUM (MAX_SEARCH_STEPS=8, no diag/corner) search + area lookups.
+#version 460
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 1) uniform sampler2D smaa_edges;
+layout(set = 0, binding = 3) uniform sampler2D smaa_area;
+layout(set = 0, binding = 4) uniform sampler2D smaa_search;
+layout(set = 0, binding = 6, rgba8) writeonly uniform image2D smaa_weights_out;
+layout(set = 0, binding = 8) readonly buffer SmaaMeta
+{
+    uint words[];
+} smaa_meta;
+
+layout(push_constant) uniform SmaaPush
+{
+    vec4 metrics; // 1/w, 1/h, w, h
+    uvec4 dims;   // width, height, grid_w, grid_h
+} pc;
+
+const float SMAA_AREATEX_MAX_DISTANCE = 16.0;
+const vec2 SMAA_AREATEX_PIXEL_SIZE = vec2(1.0 / 160.0, 1.0 / 560.0);
+const vec2 SMAA_SEARCHTEX_SIZE = vec2(66.0, 33.0);
+const vec2 SMAA_SEARCHTEX_PACKED_SIZE = vec2(64.0, 16.0);
+
+float smaa_search_length(vec2 e, float offset)
+{
+    vec2 scale = SMAA_SEARCHTEX_SIZE * vec2(0.5, -1.0) + vec2(-1.0, 1.0);
+    vec2 bias = SMAA_SEARCHTEX_SIZE * vec2(offset, 1.0) + vec2(0.5, -0.5);
+    scale /= SMAA_SEARCHTEX_PACKED_SIZE;
+    bias /= SMAA_SEARCHTEX_PACKED_SIZE;
+    return textureLod(smaa_search, scale * e + bias, 0.0).r;
+}
+
+float smaa_search_x_left(vec2 texcoord, float end_x)
+{
+    vec2 e = vec2(0.0, 1.0);
+    while (texcoord.x > end_x && e.g > 0.8281 && e.r == 0.0)
+    {
+        e = textureLod(smaa_edges, texcoord, 0.0).rg;
+        texcoord.x -= 2.0 * pc.metrics.x;
+    }
+    float offset = -(255.0 / 127.0) * smaa_search_length(e, 0.0) + 3.25;
+    return pc.metrics.x * offset + texcoord.x;
+}
+
+float smaa_search_x_right(vec2 texcoord, float end_x)
+{
+    vec2 e = vec2(0.0, 1.0);
+    while (texcoord.x < end_x && e.g > 0.8281 && e.r == 0.0)
+    {
+        e = textureLod(smaa_edges, texcoord, 0.0).rg;
+        texcoord.x += 2.0 * pc.metrics.x;
+    }
+    float offset = -(255.0 / 127.0) * smaa_search_length(e, 0.5) + 3.25;
+    return -pc.metrics.x * offset + texcoord.x;
+}
+
+float smaa_search_y_up(vec2 texcoord, float end_y)
+{
+    vec2 e = vec2(1.0, 0.0);
+    while (texcoord.y > end_y && e.r > 0.8281 && e.g == 0.0)
+    {
+        e = textureLod(smaa_edges, texcoord, 0.0).rg;
+        texcoord.y -= 2.0 * pc.metrics.y;
+    }
+    float offset = -(255.0 / 127.0) * smaa_search_length(e.gr, 0.0) + 3.25;
+    return pc.metrics.y * offset + texcoord.y;
+}
+
+float smaa_search_y_down(vec2 texcoord, float end_y)
+{
+    vec2 e = vec2(1.0, 0.0);
+    while (texcoord.y < end_y && e.r > 0.8281 && e.g == 0.0)
+    {
+        e = textureLod(smaa_edges, texcoord, 0.0).rg;
+        texcoord.y += 2.0 * pc.metrics.y;
+    }
+    float offset = -(255.0 / 127.0) * smaa_search_length(e.gr, 0.5) + 3.25;
+    return -pc.metrics.y * offset + texcoord.y;
+}
+
+vec2 smaa_area_lookup(vec2 dist, float e1, float e2)
+{
+    vec2 tc = vec2(SMAA_AREATEX_MAX_DISTANCE) * round(4.0 * vec2(e1, e2)) + dist;
+    tc = SMAA_AREATEX_PIXEL_SIZE * tc + 0.5 * SMAA_AREATEX_PIXEL_SIZE;
+    return textureLod(smaa_area, tc, 0.0).rg;
+}
+
+void main()
+{
+    uint grid_n = pc.dims.z * pc.dims.w;
+    uint wslot = gl_WorkGroupID.x;
+    if (wslot >= grid_n)
+        return;
+    uint packed_tile = smaa_meta.words[8u + grid_n + wslot];
+    ivec2 wg_xy = ivec2(int(packed_tile & 0xFFFFu), int(packed_tile >> 16u));
+    ivec2 px = wg_xy * 8 + ivec2(gl_LocalInvocationID.xy);
+    if (px.x >= int(pc.dims.x) || px.y >= int(pc.dims.y))
+        return;
+
+    vec2 e = texelFetch(smaa_edges, px, 0).rg;
+    if (e.r == 0.0 && e.g == 0.0)
+    {
+        imageStore(smaa_weights_out, px, vec4(0.0));
+        return;
+    }
+
+    vec2 pixcoord = vec2(px) + 0.5;
+    vec2 texcoord = pixcoord * pc.metrics.xy;
+    vec4 off0 = texcoord.xyxy + pc.metrics.xyxy * vec4(-0.25, -0.125, 1.25, -0.125);
+    vec4 off1 = texcoord.xyxy + pc.metrics.xyxy * vec4(-0.125, -0.25, -0.125, 1.25);
+    vec4 off2 = vec4(off0.xz, off1.yw) + vec4(-2.0, 2.0, -2.0, 2.0) * pc.metrics.xxyy * 8.0;
+
+    vec4 weights = vec4(0.0);
+    if (e.g > 0.0)
+    {
+        vec3 coords;
+        coords.x = smaa_search_x_left(off0.xy, off2.x);
+        coords.y = off1.y;
+        coords.z = smaa_search_x_right(off0.zw, off2.y);
+        float e1 = textureLod(smaa_edges, coords.xy, 0.0).r;
+        vec2 d = abs(round(pc.metrics.zz * coords.xz - pixcoord.xx));
+        float e2 = textureLodOffset(smaa_edges, coords.zy, 0.0, ivec2(1, 0)).r;
+        weights.rg = smaa_area_lookup(sqrt(d), e1, e2);
+    }
+    if (e.r > 0.0)
+    {
+        vec3 coords;
+        coords.y = smaa_search_y_up(off1.xy, off2.z);
+        coords.x = off0.x;
+        coords.z = smaa_search_y_down(off1.zw, off2.w);
+        float e1 = textureLod(smaa_edges, coords.xy, 0.0).g;
+        vec2 d = abs(round(pc.metrics.ww * coords.yz - pixcoord.yy));
+        float e2 = textureLodOffset(smaa_edges, coords.xz, 0.0, ivec2(0, 1)).g;
+        weights.ba = smaa_area_lookup(sqrt(d), e1, e2);
+    }
+
+    imageStore(smaa_weights_out, px, weights);
+}

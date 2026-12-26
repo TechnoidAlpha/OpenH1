@@ -1,0 +1,122 @@
+// LT2_SKY_ATMO_ENV.COMP
+//
+// Unified octahedral environment radiance update for reflections & diffuse GI:
+// Writes BOTH LT2_IMAGE_SKY_MIP (1024x1024 level 0, hardware mip chain generated
+// immediately after) AND LT2_IMAGE_SKY (512x512 level 0 top-left quadrant) from:
+//   1. Hillaire (EGSR 2020) physical atmosphere (LT2_IMAGE_SKY_VIEW + T_atmo)
+//   2. Preserved captured celestials & scenery (LT2_IMAGE_SKY_ENV_RAW, if bound)
+//   3. Fast 12-step deterministic volumetric clouds (live drifting reflections!)
+// Ensures water reflections, glass reflections, metallic PT glossy bounces, visor
+// rain reflections, and diffuse PT GI all share ONE consistent physical sky!
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#define LT2_OWN uvec4 flags;
+#include "lt2_common.glsl"
+#include "sky.glsl"
+#include "lt2_sky_atmo_common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+// 8x8 workgroup LDS for exact 2x2 box-filtered downsample into 512x512 LT2_IMAGE_SKY
+// (eliminates sub-texel aliasing of Halo Ring / solar aureole / cloud edges in SH & alias tables).
+shared vec3 s_env_rgb[64];
+
+void main()
+{
+    SkyAtmoParams atmo = sky_atmo_load();
+    if ((atmo.enabled_flags & SKY_ATMO_FLAG_ON) == 0u)
+        return;
+
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 sz = imageSize(lt2_float_out[LT2_IMAGE_SKY_MIP]);
+    bool in_bounds = p.x < sz.x && p.y < sz.y;
+    vec3 L = vec3(0.0);
+
+    if (in_bounds)
+    {
+        vec3 dir = sky_direction((vec2(p) + 0.5) / vec2(sz));
+        vec3 L_atmo = sky_atmo_sample_view(dir);
+        vec3 T_atmo = sky_atmo_sample_transmittance(SKY_ATMO_R_PLANET + SKY_ATMO_CAMERA_ALT, dir.z);
+        L = L_atmo;
+
+        // Energy-bounded biome solar aureole for glossy reflections (wet sand, ice, water, visor,
+        // vehicles) and directional diffuse GI sky-bounce contrast without NEE double-counting.
+        if ((atmo.enabled_flags & SKY_ATMO_FLAG_HAS_SUN) != 0u &&
+            (atmo.enabled_flags & SKY_ATMO_FLAG_OVERCAST) == 0u &&
+            atmo.night_factor < 0.72 && atmo.sun_dir.z > -0.02 && dir.z > -0.02)
+        {
+            float cos_sun = max(dot(dir, atmo.sun_dir), 0.0);
+            float day_w = 1.0 - smoothstep(0.15, 0.72, atmo.night_factor);
+            float aureole = pow(cos_sun, 24.0) * 0.42 + pow(cos_sun, 160.0) * 1.65;
+            if (aureole > 1.0e-4)
+            {
+                vec3 sun_col = sky_atmo_effective_sun_color(atmo) * sky_atmo_mie_tint(atmo);
+                L += sun_col * T_atmo * (aureole * day_w * smoothstep(-0.02, 0.06, dir.z));
+            }
+        }
+
+        // Composite preserved celestials & foreground scenery from raw octahedral capture
+        // (sky.frag SKY_DRAW_MAP_HR stores linear RGB in .rgb and transmittance T_bg in .a).
+        if ((own.flags.x & 1u) != 0u && textureSize(lt2_float[LT2_IMAGE_SKY_ENV_RAW], 0).x >= 256)
+        {
+            vec4 raw = texelFetch(lt2_float[LT2_IMAGE_SKY_ENV_RAW], p, 0);
+            float t_bg = clamp(raw.a, 0.0, 1.0);
+            float cov = clamp(1.0 - t_bg, 0.0, 1.0);
+            vec3 raw_lin = max(raw.rgb, vec3(0.0));
+            // Match lt2_sky_compose.comp's coastal daytime horizon dissolve (with octahedral
+            // mip-guard margin) so b30's stretched brown/tan Halo Ring lower rim dissolves into
+            // the physical marine horizon mist and never bleeds into reflections or ocean horizon.
+            float coastal_seam = 1.0;
+            if (sky_atmo_biome(atmo) == SKY_ATMO_BIOME_COASTAL)
+            {
+                float day_w = 1.0 - smoothstep(0.18, 0.65, atmo.night_factor);
+                coastal_seam = mix(1.0, smoothstep(0.010, 0.036, dir.z), day_w);
+            }
+            float eff_cov = cov * coastal_seam;
+            if (eff_cov > 1.0e-4)
+            {
+                // Attenuate celestials/scenery smoothly by atmosphere transmittance near horizon
+                // and include in-scattered marine/aerial veil matching lt2_sky_compose.comp.
+                float horiz_veil = smoothstep(0.12, 0.0, dir.z) * (1.0 - smoothstep(0.25, 0.75, atmo.night_factor));
+                vec3 veil_atmo = min(L_atmo, vec3(mix(0.68, 1.35, horiz_veil)));
+                vec3 cel_t = mix(vec3(1.0), T_atmo, mix(0.35, 0.72, horiz_veil));
+                vec3 L_cap = veil_atmo * mix(mix(0.32, 0.76, horiz_veil), 0.04, atmo.night_factor) * eff_cov +
+                    raw_lin * cel_t * coastal_seam;
+                L = L * (1.0 - eff_cov) + L_cap;
+            }
+            else if (any(greaterThan(raw_lin, vec3(1.0e-6))))
+            {
+                L += raw_lin * mix(vec3(1.0), T_atmo, 0.70) * coastal_seam;
+            }
+        }
+
+        // Fast 12-step volumetric clouds for live drifting cloud reflections in water/glass/armor
+        // (optically synchronized with lt2_sky_clouds.comp: silver/gold rims + biome ground bounce)
+        if ((atmo.enabled_flags & SKY_ATMO_FLAG_CLOUDS) != 0u && dir.z > 0.012)
+        {
+            vec4 cloud = sky_atmo_eval_clouds(dir, atmo, 12, 3);
+            L = L * clamp(cloud.a, 0.0, 1.0) + max(cloud.rgb, vec3(0.0));
+        }
+
+        L = clamp(L, vec3(0.0), vec3(64.0));
+        imageStore(lt2_float_out[LT2_IMAGE_SKY_MIP], p, vec4(L, 1.0));
+    }
+
+    // Mirror exact 2x2 box-filtered 512x512 level-0 radiance into LT2_IMAGE_SKY top-left quadrant
+    uint lx = gl_LocalInvocationID.x;
+    uint ly = gl_LocalInvocationID.y;
+    s_env_rgb[ly * 8u + lx] = L;
+    barrier();
+
+    if ((own.flags.x & 2u) != 0u && in_bounds && (lx & 1u) == 0u && (ly & 1u) == 0u)
+    {
+        ivec2 sp = p >> 1;
+        if (sp.x < SKY_SIZE && sp.y < SKY_SIZE)
+        {
+            uint i00 = ly * 8u + lx;
+            vec3 L_avg = 0.25 * (s_env_rgb[i00] + s_env_rgb[i00 + 1u] +
+                s_env_rgb[i00 + 8u] + s_env_rgb[i00 + 9u]);
+            imageStore(lt2_float_out[LT2_IMAGE_SKY], sp, vec4(L_avg, sky_luminance(L_avg)));
+        }
+    }
+}

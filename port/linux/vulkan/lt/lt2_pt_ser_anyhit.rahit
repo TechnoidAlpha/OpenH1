@@ -1,0 +1,67 @@
+// True Multi-Stage NVIDIA Hardware SER Any-Hit Stage (invoked ONLY on Geometry 1 non-opaque
+// alpha-cutout triangles; Geometry 0 has VK_GEOMETRY_OPAQUE_BIT_KHR and separated rigid
+// transparent glass sits on LT2_PATH_MASK_GLASS = 0x80u, bypassing any-hit completely on
+// Wavefront PT bounce rays).
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_ray_tracing : require
+#extension GL_EXT_nonuniform_qualifier : require
+#define LT2_RAYGEN 1
+#define LT2_OWN uvec4 seed; ivec4 full_corners; ivec4 read; uvec4 wf;
+#include "lt2_common.glsl"
+#include "lt2_pt_ser_payload.glsl"
+
+#define LT2_MATERIAL_TRANSPARENT 4u
+#define WF_BUF_COUNTS            (LT2_BUFFER_OWN_DIRECT + 0)
+#define WF_FLAG_PT_NATIVE_GBUF   8388608u
+#define WF_READ_FLAG_PT_STATS    512
+#define WF_STATS_BASE            288u
+#define WF_STAT_ANYHIT_CALLS     9u
+#define WF_STAT_ANYHIT_GLASS_IGNORES 10u
+
+layout(constant_id = 1) const uint SER_SPEC_PT_STATS = 0u;
+
+layout(location = 0) rayPayloadInEXT SerPayload payload;
+hitAttributeEXT vec2 attribs;
+layout(shaderRecordEXT) buffer SbtMesh
+{
+    uint mesh;
+} sbt_data;
+
+void main()
+{
+    if (gl_GeometryIndexEXT != 1)
+        return;
+    bool pt_stats = SER_SPEC_PT_STATS != 0u &&
+        (own.seed.w & WF_FLAG_PT_NATIVE_GBUF) != 0u && (own.read.w & WF_READ_FLAG_PT_STATS) != 0;
+    if (pt_stats)
+        atomicAdd(lt2_buffers[WF_BUF_COUNTS].words[WF_STATS_BASE + WF_STAT_ANYHIT_CALLS], 1u);
+    uint mesh = sbt_data.mesh & (HIT_MESHES - 1u);
+    uint record = mesh << 2;
+    uint primitive = uint(gl_PrimitiveID) + table.words[record + 3u];
+    uint material_word = table.words[table.words[record + 2u] + (primitive >> 1u)];
+    uint at = HIT_MATERIALS + (((material_word >> ((primitive & 1u) << 4u)) & 0xFFFFu) << 4u);
+    if ((table.words[at + 2u] & LT2_MATERIAL_TRANSPARENT) != 0u)
+    {
+        if (pt_stats)
+            atomicAdd(lt2_buffers[WF_BUF_COUNTS].words[WF_STATS_BASE + WF_STAT_ANYHIT_GLASS_IGNORES], 1u);
+        payload.nearest_glass = min(payload.nearest_glass, gl_HitTEXT);
+        ignoreIntersectionEXT;
+        return;
+    }
+    uint corners = table.words[record] + primitive * 3u;
+    uint attributes = table.words[record + 1u];
+    uvec3 indices = uvec3(table.words[corners], table.words[corners + 1u], table.words[corners + 2u]);
+    vec2 uv[3];
+    for (int corner = 0; corner < 3; corner++)
+    {
+        uint first = attributes + indices[corner] * 6u;
+        uv[corner] = vec2(uintBitsToFloat(table.words[first]), uintBitsToFloat(table.words[first + 1u]));
+    }
+    vec2 scale = vec2(uintBitsToFloat(table.words[at + 5u]), uintBitsToFloat(table.words[at + 6u]));
+    vec2 st = (uv[0] + (uv[1] - uv[0]) * attribs.x + (uv[2] - uv[0]) * attribs.y) * scale;
+    uint slot = min(table.words[at + 4u], HIT_TEXTURES - 1u);
+    float alpha = textureLod(hit_textures[nonuniformEXT(slot)], st, 0.0).a;
+    if (!(alpha > uintBitsToFloat(table.words[at + 3u])))
+        ignoreIntersectionEXT;
+}

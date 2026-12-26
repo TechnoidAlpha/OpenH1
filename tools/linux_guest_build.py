@@ -52,7 +52,7 @@ from .build_common import (JOLT_CXX_FLAGS, JOLT_GUEST_DEFINES, JOLT_HOST_SOURCES
 from .guest_arch import ARM64_32, X32, GuestArch
 from .guest_toolchain import LLVM_VERSION, guest_toolchain
 from .ninja_syntax import Writer, escape
-from .vulkan_build import (VULKAN_DIR, dlss_module, fetch_dlss_sdk, fetch_vulkan_headers,
+from .vulkan_build import (VULKAN_DIR, VULKAN_PT_DIR, dlss_module, fetch_dlss_sdk, fetch_vulkan_headers,
                            fetch_ffx_bridge_files, ffx_bridge, ffx_bridge_packages, fetch_fsr4_dlls, fsr4_stage,
                            host_vulkan_renderer)
 
@@ -139,7 +139,8 @@ def third_party_folder(target: LinuxGuest) -> Path:
 
 
 def linux_guest_configure_inputs() -> List[Path]:
-    return [Path(__file__), GUEST_ARCH_SCRIPT, GUEST_TOOLCHAIN_SCRIPT, PORT_DIR, Path("tools/vulkan_build.py"), VULKAN_DIR]
+    return [Path(__file__), GUEST_ARCH_SCRIPT, GUEST_TOOLCHAIN_SCRIPT, PORT_DIR, Path("tools/vulkan_build.py"),
+            VULKAN_DIR, VULKAN_PT_DIR]
 
 
 def generate_linux_guest_builds(n: Writer, sln: Any) -> None:
@@ -463,7 +464,9 @@ def _generate_replay(n: Writer, target: LinuxGuest, build: Path, host_obj_dir: P
         replay_objects.append(obj)
     replay_host = {"host_render_stream.c.o", "host_render_record.c.o", "host_screenshot.c.o"}
     replay_objects += [obj for obj in host_objects if obj.name in replay_host]
-    replay_objects += [obj for obj in host_objects if obj.parent.name == "vulkan" and obj.name != "host_vulkan.c.o"]
+    replay_objects += [obj for obj in host_objects
+                       if (obj.parent.name == "vulkan" or obj.parent.parent.name == "vulkan")
+                       and obj.name != "host_vulkan.c.o"]
     replay = build / "halo_replay"
     n.rule(name=f"{prefix}_replay_link",
            command=(f"${prefix}_cc -pie -o $out $in -L{sdl_build} " + " ".join(f"-l{lib}" for lib in HOST_LIBRARIES) + " "
