@@ -699,6 +699,11 @@ void xgpu_vulkan_lt2_compose_target(struct xgpu_vulkan_image *into, int clear)
 	lt2_pt.compose_clear = clear != 0;
 }
 
+void xgpu_vulkan_lt2_keep_spec_half(int keep)
+{
+	lt2_pt.keep_spec_half = keep != 0;
+}
+
 int xgpu_vulkan_lt2_composed_inline(void)
 {
 	return lt2_pt.composed_in_lt2;

@@ -1747,7 +1747,7 @@ void main()
             // single-width W x H (lt2_pt.spec_half_unwritten = 1): skip the dead 4 B/px
             // specular half store. Non-UNDER post-PT decals blend onto the HDR target directly
             // and compose_pt.frag skips the right half via no_spec_half.
-            if (!fuse_compose)
+            if (!fuse_compose || (own.seed.w & PT_FLAG_KEEP_SPEC_HALF) != 0u)
             {
                 ivec2 w_s = interleaved_light ? ivec2((p.x << 1) | 1, p.y) : (p + ivec2(pass.size.x, 0));
                 imageStore(lt2_float_out[PT_IMG_LIGHT_NOW], w_s, vec4(spec_out, 1.0));

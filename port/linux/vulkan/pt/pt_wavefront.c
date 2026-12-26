@@ -692,6 +692,8 @@ static int pt_wf_dispatch_resolve(struct xgpu_vulkan_lt2_frame *frame, const str
 				writes_reuse[reuse_wc++] = PT_WF_IMG_PRE_TRANSP;
 				wf->seed[3] |= 524288u; /* WF_FLAG_PRE_TRANSP */
 			}
+			if (lt2_pt.keep_spec_half)
+				wf->seed[3] |= PT_FLAG_KEEP_SPEC_HALF;
 			if (xgpu_vulkan_lt2_decal_light())
 			{
 				xgpu_vulkan_lt2_set_image(frame, PT_IMG_DECAL_LIGHT, xgpu_vulkan_lt2_decal_light());
@@ -728,7 +730,7 @@ static int pt_wf_dispatch_resolve(struct xgpu_vulkan_lt2_frame *frame, const str
 		{
 			xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_COMPOSE_OUT, NULL);
 			lt2_pt.composed_in_lt2 = 1;
-			lt2_pt.spec_half_unwritten = 1;
+			lt2_pt.spec_half_unwritten = lt2_pt.keep_spec_half ? 0 : 1;
 		}
 	}
 	lt2_pt.gi_valid = di->use_restir_gi;

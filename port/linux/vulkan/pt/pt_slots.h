@@ -46,6 +46,9 @@ shaders can #include "pt_slots.h" directly.
 #define PT_FLAG_REGIR_VIS         (1u << 26u)
 /* Set in wf.seed[3] on integrated / mobile GPUs (!caps.pt_recommended) for low-overhead PT tier. */
 #define PT_FLAG_INTEGRATED_TIER   (1u << 27u)
+/* Set in compose_rr / resolve_rr / reblur_atrous seed[3] when PT runs before decals
+ * (non-deferred PREPASS_END) so LT2_IMAGE_FINAL retains its right-half specular for decal_compose_again(). */
+#define PT_FLAG_KEEP_SPEC_HALF    (1u << 29u)
 /* Set in LT2_IMAGE_META texel (2,0).z (own.read[1]) when PT_LIGHT_NOW is interleaved. */
 #define PT_READ_FLAG_INTERLEAVED  64u
 /* Set in own.read.w (wf.read[3]) when compact half-res WF_IMG_HALF_MAT (RG32UI) is active. */

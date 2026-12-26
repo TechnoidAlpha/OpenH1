@@ -1540,7 +1540,7 @@ void main()
         if (rr_guides)
             imageStore(lt2_float_out[LT2_IMAGE_PT_RR_DISTANCE], pixel, vec4(65504.0, 0.0, 0.0, 0.0));
         imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel, vec4(0.0));
-        if (!compose_out)
+        if (!compose_out || (own.seed.w & PT_FLAG_KEEP_SPEC_HALF) != 0u)
             imageStore(lt2_float_out[LT2_IMAGE_FINAL], spec_px, vec4(0.0));
         if (compose_out)
             wf_compose_sky(pixel, compose_clear, compose_air, rr_guides);
@@ -1554,8 +1554,9 @@ void main()
     // specular in right half when !compose_out so lt2_pt_resolve skips right-half fetches on matte px).
     bool has_spec_out = ((surf0.y & WF_SURF_FLAG_HAS_MAT) != 0u) || spec_eligible || rough_fold ||
         any(greaterThan(specular, vec3(0.0)));
+    bool write_spec_half = !compose_out || ((own.seed.w & PT_FLAG_KEEP_SPEC_HALF) != 0u);
     imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel, vec4(diffuse, (!compose_out && has_spec_out) ? 1.0 : 0.0));
-    if (!compose_out && (has_spec_out || rr_guides))
+    if (write_spec_half && (has_spec_out || rr_guides || compose_out))
         imageStore(lt2_float_out[LT2_IMAGE_FINAL], spec_px, vec4(specular, rr_guides ? 1.0 : clamp(v.roughness, 0.0, 1.0)));
     if (compose_out)
     {

@@ -391,7 +391,7 @@ struct lt2_pt_state
 		wf_interleaved_this_frame;
 	uint32_t wf_half_max_rays, wf_checker_seed;
 	struct xgpu_vulkan_image *compose_into;
-	int compose_clear, composed_in_lt2, linear_hdr_this_frame, spec_half_unwritten, rr_guides_ready_this_frame;
+	int compose_clear, composed_in_lt2, linear_hdr_this_frame, keep_spec_half, spec_half_unwritten, rr_guides_ready_this_frame;
 	int feedback_valid;
 	uint64_t feedback_frame, feedback_generation;
 	int32_t feedback_corners[4];

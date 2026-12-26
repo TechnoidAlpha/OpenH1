@@ -558,9 +558,13 @@ struct xgpu_vulkan_image *pt_denoise_run(
 		reblur_half_env = xgpu_vulkan_lt2_image(reblur_half_env, XGPU_VULKAN_FORMAT_RG32_UINT,
 			(frame->width + 1u) / 2u, (frame->height + 1u) / 2u);
 	emit_half_env = (want_half_env && reblur_half_env != NULL && xgpu_vulkan_image_storage(reblur_half_env));
-	light_out = xgpu_vulkan_lt2_image(light_out, r11_fmt,
-		fuse_compose ? frame->width : (2u * frame->width),
-		(fuse_compose || interleaved_light) ? frame->height : (frame->height + 1u));
+	{
+		int single_width_light = fuse_compose && !lt2_pt.keep_spec_half;
+
+		light_out = xgpu_vulkan_lt2_image(light_out, r11_fmt,
+			single_width_light ? frame->width : (2u * frame->width),
+			(single_width_light || interleaved_light) ? frame->height : (frame->height + 1u));
+	}
 
 	pass_count = pt_denoise_pass_count(frame->width, caps.pt_recommended);
 	if (!reblur_diff[next] || !reblur_stab_d[next] || !reblur_stab_s[next] || !reblur_spec[next] || !reblur_mom[next] || !reblur_len[next] ||
@@ -909,7 +913,8 @@ struct xgpu_vulkan_image *pt_denoise_run(
 					own.seed[3] |= REBLUR_FLAG_COMPOSE_OUT |
 						(compose_clear ? REBLUR_FLAG_COMPOSE_CLEAR : 0u) |
 						(compose_air ? REBLUR_FLAG_COMPOSE_AIR : 0u) |
-						(decal_light ? PT_FLAG_DECAL_LIGHT : 0u);
+						(decal_light ? PT_FLAG_DECAL_LIGHT : 0u) |
+						(lt2_pt.keep_spec_half ? PT_FLAG_KEEP_SPEC_HALF : 0u);
 					if (decal_light)
 						xgpu_vulkan_lt2_set_image(frame, PT_IMG_DECAL_LIGHT, decal_light);
 					xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_COMPOSE_OUT, compose_into);
@@ -938,7 +943,7 @@ struct xgpu_vulkan_image *pt_denoise_run(
 		xgpu_vulkan_fsr_lighting_reactive(reblur_reactive, frame->rectangle);
 	if (fuse_compose)
 	{
-		lt2_pt.spec_half_unwritten = 1;
+		lt2_pt.spec_half_unwritten = lt2_pt.keep_spec_half ? 0 : 1;
 		if (composed_out)
 			*composed_out = 1;
 	}

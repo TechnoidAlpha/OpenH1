@@ -856,7 +856,7 @@ int pt_rr_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao_pass
 			 * spec_px writes on !compose_out, rt_bounce_add reads [0..W-1] only, and
 			 * compose_pt.frag skips [W..2*W-1] via no_spec_half). Allocate single-width
 			 * W x (H+1), halving lt2_state.final VRAM (-31.7 MiB @ 4K, -14.1 MiB @ 1440p). */
-			if (!skip_final && path_traced && !photo_accum && !lt2_pt.reference && pt_rr && wf_rr_guides &&
+			if (!skip_final && !lt2_pt.keep_spec_half && path_traced && !photo_accum && !lt2_pt.reference && pt_rr && wf_rr_guides &&
 				lt2_pt.wavefront && lt2_pt.fused_resolve_on && lt2_pt.unified_di_on &&
 				lt2_pt.bounces == 1 && lt2_pt.samples <= 3 && frame.scale == 1 && frame.width >= 9u &&
 				xgpu_vulkan_lt2_bake_lattice() &&

@@ -1388,8 +1388,16 @@ static void materials_bake_canonical_pbr_one(uint32_t mid)
 	if (eval_cls == XGPU_WORLD_RT_EVAL_CLASS_ENVIRONMENT)
 		domain = PBR_DOMAIN_SENV;
 	else if (eval_cls == XGPU_WORLD_RT_EVAL_CLASS_MODEL)
+	{
 		domain = (eval_bits & XGPU_WORLD_RT_EVAL_BIT_ENVIRONMENT_ON_MODEL) != 0u ?
 			PBR_DOMAIN_SENV_ON_MODEL : PBR_DOMAIN_SOSO;
+		/* shader_environment drawn on a model runs Halo's shader_model combiner
+		 * without self-illumination maps or BSP radiosity emission (lt/material.glsl):
+		 * never flood SENV_ON_MODEL scenery (e.g. a10 cryo computer cabinets) with
+		 * flat BSP radiosity emit_rad. */
+		if (domain == PBR_DOMAIN_SENV_ON_MODEL)
+			emit_rad[0] = emit_rad[1] = emit_rad[2] = 0.0f;
+	}
 	else if (has_mat)
 	{
 		if (mat_kind == 8u) /* _shader_type_transparent_glass */

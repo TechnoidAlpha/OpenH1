@@ -1554,6 +1554,7 @@ void vkstream_pt_deferred_flush(void)
 		}
 	}
 	xgpu_vulkan_lt2_set_decal_light(decal_light);
+	xgpu_vulkan_lt2_keep_spec_half(0);
 	xgpu_vulkan_lt_compose_target(can_fuse ? vkstream_material->pt_snap.color_image : NULL,
 		vkstream_material->pt_snap.clear_sky);
 	if (!xgpu_vulkan_lt_draw(vkstream_prepass.inputs, &vkstream_material->pt_snap.lt_pass, cells, &vkstream_lights_block))
@@ -1602,6 +1603,24 @@ void vkstream_pt_deferred_flush(void)
 		for (i = 0; i < vkstream_material->pt_vis_count; i++)
 			(void)xgpu_vulkan_lt2_visibility_rays(&vkstream_material->pt_vis[i].record, vkstream_material->pt_vis[i].counter);
 		vkstream_material->pt_vis_count = 0;
+	}
+	if (vkstream_material->pt_window_ended)
+	{
+		vkstream_material->pt_window_ended = 0;
+		vkstream_sky.deferred_drawn = 0;
+		vkstream_prepass.primed_depth = 0;
+		vkstream_prepass.direct_depth = 0;
+		vkstream_prepass.primary_drawn = 0;
+		vkstream_prepass.motion_depth_snapshotted = 0;
+		vkstream_prepass.replay_needed = 0;
+		xgpu_vulkan_light_shadows_end();
+		xgpu_vulkan_rt_bounce_end();
+		if (vkstream_prepass.active)
+		{
+			vkstream_sky_deferred_end();
+			vkstream_prepass.active = 0;
+		}
+		xgpu_vulkan_world_ao_set_pixels(NULL);
 	}
 	xgpu_vulkan_pass_owner(NULL);
 	if (vkstream_pass_trace.active)
@@ -2419,6 +2438,7 @@ void vkstream_world_ao_prepass(void *context, const struct xgpu_stream_world_ao_
 				vkstream_material->pt_snap.clear_sky = !(vkstream_sky.window_drawn && vkstream_sky.window_color == vkstream_s->color);
 				vkstream_material->pt_vis_count = 0;
 				vkstream_material->pt_deferred = 1;
+				vkstream_material->pt_window_ended = 0;
 				xgpu_vulkan_pass_owner(NULL);
 				vkstream_targets_bind();
 				return;
@@ -2454,6 +2474,11 @@ void vkstream_world_ao_prepass(void *context, const struct xgpu_stream_world_ao_
 					}
 				}
 				xgpu_vulkan_lt2_set_decal_light(NULL);
+				/* PT runs before decals on non-deferred frames (e.g. blended model parts
+				 * forcing prepass replay): keep LT2_IMAGE_FINAL's right-half specular so
+				 * post-compose decals re-compose through compose_pt.frag with full specular
+				 * and volumetric/planar/atmospheric fog instead of punching through fog. */
+				xgpu_vulkan_lt2_keep_spec_half(1);
 				xgpu_vulkan_lt_compose_target(can_fuse ? color_now->image : NULL, clear_sky);
 			}
 			else if (vkstream_pending_clear.active)
@@ -2578,6 +2603,15 @@ void vkstream_world_ao_prepass(void *context, const struct xgpu_stream_world_ao_
 	}
 	/* (_NONE: the surfaces read 1) */
 	vkstream_pt_prepass_depth_clear_flush(0);
+	if (vkstream_material->pt_deferred)
+	{
+		/* render.c calls world_ao_window_end() BEFORE rasterizer_decals_begin(_light /
+		 * _alpha_tested / _primary): defer teardown until pt_deferred_flush() runs right
+		 * after DECAL_CATEGORY_* so bullet holes and scorch marks blend into the material
+		 * G-buffer BEFORE PT lighting and volumetric fog. */
+		vkstream_material->pt_window_ended = 1;
+		return;
+	}
 	vkstream_pt_deferred_flush();
 	vkstream_sky.deferred_drawn = 0;
 	vkstream_prepass.primed_depth = 0;

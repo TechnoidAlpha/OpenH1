@@ -666,7 +666,7 @@ struct vkstream_material_state
 	/* Pre-PT deferred decals: defer xgpu_vulkan_lt_draw() + compose past
 	DECAL_CATEGORY_* so decals update diffuse/emission/decal.light before
 	PT traces and fused compose runs once, eliminating decal_compose_again(). */
-	int pt_deferred;
+	int pt_deferred, pt_window_ended;
 	struct
 	{
 		struct xgpu_world_ao_pass lt_pass;

@@ -315,5 +315,7 @@ void main()
     vec3 seen_lin = pt_fogged_linear(pixel, words, radiance, air) * exposure;
     if (any(isnan(seen_lin)) || any(isinf(seen_lin)))
         seen_lin = vec3(0.0);
-    result = vec4(clamp(seen_lin, vec3(0.0), vec3(512.0)), 1.0);
+    bool linear_out = (mode_flags & 1u) != 0u;
+    result = vec4(linear_out ? clamp(seen_lin, vec3(0.0), vec3(512.0)) :
+        pow(clamp(seen_lin, vec3(0.0), vec3(1.0)), vec3(1.0 / 2.2)), 1.0);
 }

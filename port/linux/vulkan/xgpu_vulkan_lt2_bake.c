@@ -310,12 +310,11 @@ doubles to their count) */
 #define LT2_BAKE_SELF_LIT_FIRST 8192
 /* the structure's self-illuminated triangles measured for the glows
 (lt2_bake_glows: the lamps among them and the glows), and the glows lit.
-The Covenant BSPs have up to 12,766 (d20's BSP 3; a50's 10,548): 8192
-dropped the last of them in the triangles' order, a third of d20's glow
-light and lamps from the ratio. Room for 2.5 times that; with the rest
-the lamps stay under lt/lt2_bake.glsl's 16 bits (LT2_BAKE_NEAR_NONE), and
-a BSP past it is logged (lt2_bake_glows) */
-#define LT2_BAKE_GLOWS_MOST 32768
+Subdivided Covenant BSPs reach 36k+ self-illuminated triangles (d20: 36,240
+plus 44 additive light cards): 32768 dropped the last 3,472 self-lit triangles
+and all 44 additive light cards. 65536 holds every BSP comfortably while the
+lamps stay bounded by LT2_BAKE_LAMPS_MOST (16-bit near list). */
+#define LT2_BAKE_GLOWS_MOST 65536
 /* (the lamps' room: what a near list's 16-bit index can name, 0xFFFF
 none; the still objects' glowing triangles (lt2_bake_object_glows) as many
 as there are, a two-sided one two lamps, within it: c10's BSP 1 has 16563) */

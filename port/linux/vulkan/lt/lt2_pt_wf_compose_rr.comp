@@ -1172,7 +1172,7 @@ void main()
         if (rr_guides)
             imageStore(lt2_float_out[LT2_IMAGE_PT_RR_DISTANCE], pixel, vec4(65504.0, 0.0, 0.0, 0.0));
         imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel, vec4(0.0));
-        if (!compose_out)
+        if (!compose_out || (own.seed.w & PT_FLAG_KEEP_SPEC_HALF) != 0u)
             imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel + ivec2(pass.size.x, 0), vec4(0.0));
         if (compose_out)
             compose_rr_sky(pixel, compose_clear, compose_air, rr_guides);
@@ -1443,7 +1443,7 @@ void main()
     if (rr_guides)
         imageStore(lt2_float_out[LT2_IMAGE_PT_RR_DISTANCE], pixel, vec4(max(hit_distance, 0.0), 0.0, 0.0, 0.0));
     imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel, vec4(diffuse, 0.0));
-    if (!compose_out)
+    if (!compose_out || (own.seed.w & PT_FLAG_KEEP_SPEC_HALF) != 0u)
         imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel + ivec2(pass.size.x, 0), vec4(specular, rr_guides ? 1.0 : clamp(roughness, 0.0, 1.0)));
     if (compose_out)
     {

@@ -617,6 +617,7 @@ void xgpu_vulkan_lt2_surface_sim_meta(float origin_xy[2], float *out_inv_extent,
 struct xgpu_vulkan_image *xgpu_vulkan_lt2_water_sim_image(void);
 /* optional scene color storage target for fused pure-PT compose inside lt2_pt_wf_reuse.comp */
 void xgpu_vulkan_lt2_compose_target(struct xgpu_vulkan_image *into, int clear);
+void xgpu_vulkan_lt2_keep_spec_half(int keep);
 int xgpu_vulkan_lt2_composed_inline(void);
 /* optional PT decal light storage target (PT_IMG_DECAL_LIGHT / PT_FLAG_DECAL_LIGHT) */
 void xgpu_vulkan_lt2_set_decal_light(struct xgpu_vulkan_image *decal_light);
