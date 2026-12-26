@@ -1373,7 +1373,8 @@ The last squad with anyone left wins.
   of them in a bigger game. Two Hunters hold the valley in the middle: kill
   both and a rare weapon or a power-up drops by the last one. Four Marines
   fight at a crashed Pelican. They leave players alone, until you hurt one.
-  The fire burns them all, as it burns you.
+  The fire burns them all, as it burns you. If it takes the last Hunter,
+  nothing drops.
 - Vehicles. Three Warthogs and three Ghosts, in new places each match. The
   fire destroys the empty ones. Squad-mates share a Warthog's seats. Only an
   enemy can hijack yours.

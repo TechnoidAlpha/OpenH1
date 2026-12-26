@@ -172,8 +172,14 @@ struct glassed_ai_boss_test
 untouched, for anything else */
 boolean glassed_ai_boss_test_parse(char const *value, struct glassed_ai_boss_test *out);
 /* whether the host places the boss's prize now: only once every unit of a
-boss with units is dead, and only if it has not placed it yet */
-boolean glassed_ai_boss_prize_due(short count, short dead, boolean placed);
+boss with units is dead, only if it has not placed it yet, and never when the
+fire took the last of them (fire) */
+boolean glassed_ai_boss_prize_due(short count, short dead, boolean placed, boolean fire);
+/* (a client's) whether the host's state says the fire took the boss: it fell
+(down), to no player (killer NONE) and left no prize (NONE), which only the
+fire's fall does. Any other fall's prize is placed on its own tick, before a
+state is sent, so nothing more need be sent */
+boolean glassed_ai_boss_fire_took(boolean down, long killer, long prize);
 /* whether a death puts the feed's line up: only the death of a boss's unit
 (boss) that leaves every unit of it dead, and only once */
 boolean glassed_ai_boss_feed_due(boolean boss, short count, short dead, boolean told);

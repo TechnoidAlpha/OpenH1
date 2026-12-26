@@ -477,7 +477,8 @@ out), which every machine's game_team_is_enemy reads. Then the two Hunters'
 22 bytes: a byte for both being dead, one for the killer's slot plus 1 (0
 for none), 4 for their prize, then for each Hunter 4 for its unit and 4 for
 the match tick it died (`glassed_ai_write_network_state` in glassed_ai.c has
-both). No reserved
+both). Both dead with no killer and no prize is the fire's doing, and a
+client's feed says so. No reserved
 byte is left, and five bits of this one: an option after them changes what
 is sent. Its mode's own value
 (`_game_mode_glassed`) is new on the wire too: a client learns the mode

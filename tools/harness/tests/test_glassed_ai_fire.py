@@ -2,7 +2,9 @@
 it shares with the players' fire): the Covenant, the Marines and the Hunters behind the front die in the time a player
 does and those ahead of it are not touched; each is hit once a second on a tick of its own, so a front that takes them
 all ends three in a tick at most; never a unit a player has, never on a client, and only while the fire burns players
-(PLAY and ENDGAME)."""
+(PLAY and ENDGAME). And the Hunters' fall by it: the last of them taken by the fire leaves no prize and names no player,
+the feed says so, and a client that takes the host's state shows the same line; the last by a player, or by anything else,
+leaves the prize and the line it always did."""
 
 import re
 import sys
@@ -13,7 +15,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from harness import CHECK_FAILED, build, enum_with, function, mutated, read, run, structure  # noqa: E402
 
-CASES = ["burns", "once-a-second", "spread", "players-safe", "host-only", "flag"]
+CASES = ["burns", "once-a-second", "spread", "players-safe", "host-only", "flag", "last-hunter"]
 
 # the code taken apart, and the case that must catch each fault
 NEGATIVE_CONTROLS = {
@@ -32,6 +34,19 @@ NEGATIVE_CONTROLS = {
     "client-burns": (("network_game_distributed_client() || ", ""), "host-only"),
     # the fire still burning once the match is over
     "at-results": (("(phase != ROYALE_PHASE_PLAY && phase != ROYALE_PHASE_ENDGAME)", "FALSE"), "host-only"),
+    # a player who hit it just before the fire's last blow named the killer
+    "late-credit": (("slot = fire || killer == NONE ?", "slot = killer == NONE ?"), "last-hunter"),
+    # either Hunter's death by fire costs the prize, not the last one's
+    "first-not-last": (("glassed_ai.boss_fire = fire;", "glassed_ai.boss_fire = glassed_ai.tracked_fire[0] || "
+                        "glassed_ai.tracked_fire[1];"), "last-hunter"),
+    # the prize placed in the fire all the same
+    "prize-anyway": (("glassed_ai.prize_placed,\n\t\tglassed_ai.boss_fire))", "glassed_ai.prize_placed, FALSE))"), "last-hunter"),
+    # the old line for the fire's fall
+    "line-unsaid": (("if (fire)\n\t\tusnprintf", "if (FALSE)\n\t\tusnprintf"), "last-hunter"),
+    # a client left with the old line
+    "client-line": (("glassed_ai.boss_fire = glassed_ai_boss_fire_took(glassed_ai.state_boss_down, "
+                     "glassed_ai.state_boss_killer,\n\t\t\tglassed_ai.state_prize);", "glassed_ai.boss_fire = FALSE;"),
+                    "last-hunter"),
     # any unit hit by the fire taken for one it ended
     "hit-is-death": (("return !unit || TEST_FLAG(unit->object.damage_flags, _object_dead_bit);", "return TRUE;"), "flag"),
 }
@@ -62,8 +77,15 @@ def generated(fault=None):
         enum_with(ai, "_glassed_ai_group_squad"),
         re.search(r"^static struct\n\{\n.*?\n\} glassed_ai;\n", ai, re.M | re.S).group(0),
     ]) + "\n"
-    code = "\n".join([function(beam, name) for name in ["royale_beam_hit", "royale_beam_burn_unit"]] +
-                     [function(ai, name) for name in ["glassed_ai_absolute", "glassed_ai_fire"]])
+    code = "\n".join([function(rules, name) for name in [
+        "glassed_ai_boss_prize_due", "glassed_ai_boss_fire_took", "glassed_ai_boss_feed_due", "glassed_ai_boss_feed_taken",
+        "glassed_ai_boss_killer"]] +
+                     [function(beam, name) for name in ["royale_beam_hit", "royale_beam_burn_unit"]] +
+                     [function(ai, name) for name in [
+                         "glassed_ai_absolute", "glassed_ai_tracked_unit", "glassed_ai_fire", "glassed_ai_boss_index",
+                         "glassed_ai_boss_dead", "glassed_ai_boss_last", "glassed_ai_boss_feed", "glassed_ai_boss_death",
+                         "glassed_ai_deaths", "glassed_ai_boss_tick", "glassed_ai_boss_take", "glassed_ai_write_four",
+                         "glassed_ai_read_four", "glassed_ai_write_network_state", "glassed_ai_read_network_state"]])
     if fault:
         code = mutated(code, *fault)
     return (("under_test_header.inc", header), ("under_test.inc", code))

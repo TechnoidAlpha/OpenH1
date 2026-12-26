@@ -6,8 +6,11 @@ x, everything behind it burnt, and units with the bodies and shields of b30's
 Covenant, Marines and Hunters. The real code (glassed_ai.c's glassed_ai_fire,
 royale_beam.c's royale_beam_burn_unit and royale_beam_hit) runs over them a
 tick at a time; the damage it deals is taken off a unit's shield and body
-here, and the unit dies at none. test_glassed_ai_fire.py takes the code
-(under_test.inc) and the lane's own state (under_test_header.inc).
+here, and the unit dies at none. Then the Hunters' fall, whoever ends the
+last of them: the deaths read, the prize placed or not, the feed's line, and
+the host's state sent to a client, which shows its own. test_glassed_ai_fire.py
+takes the code (under_test.inc) and the lane's own state
+(under_test_header.inc).
 */
 
 #include "harness.h"
@@ -16,7 +19,11 @@ here, and the unit dies at none. test_glassed_ai_fire.py takes the code
 
 #define TICKS_PER_SECOND 30
 enum { _object_dead_bit = 2 };
-enum { MAXIMUM_ATTACKERS_PER_UNIT = 4 };
+enum { MAXIMUM_ATTACKERS_PER_UNIT = 4, MAXIMUM_NUMBER_OF_LOCAL_PLAYERS = 4 };
+#define _object_mask_biped 1
+#define NUMBEROF(a) (sizeof(a) / sizeof((a)[0]))
+#define PIN(n, low, high) ((n) < (low) ? (low) : (n) > (high) ? (high) : (n))
+#define csmemcpy memcpy
 
 #include "under_test_header.inc"
 
@@ -99,6 +106,59 @@ static void object_cause_damage(struct damage_data *damage, long index, short no
 	}
 }
 
+/* the players, two of them, the second this machine's; the feed's last line
+on their screen; the prizes placed */
+struct player_datum { wchar_t name[12]; };
+struct data_iterator { long datum_index; };
+static struct player_datum players[2] = { { L"ANNA" }, { L"BOB" } };
+static void *player_data;
+static wchar_t feed[64];
+static int feeds;
+static int prizes;
+static char const *const glassed_ai_tier_names[] = { "common", "uncommon", "rare" };
+
+static void data_iterator_new(struct data_iterator *iterator, void *data) { iterator->datum_index = NONE; }
+static void *data_iterator_next(struct data_iterator *iterator)
+{
+	return ++iterator->datum_index < (long)NUMBEROF(players) ? &players[iterator->datum_index] : NULL;
+}
+static long local_player_get_player_index(short local_player_index) { return local_player_index == 0 ? 1 : NONE; }
+static void hud_print_message(short local_player_index, wchar_t const *text)
+{
+	CHECK(local_player_index == 0, "a line on a screen nobody has");
+	wcscpy(feed, text);
+	feeds++;
+}
+/* (the one format the feed uses: a name, then words) */
+static int usnprintf(wchar_t *buffer, size_t size, wchar_t const *format, ...)
+{
+	va_list arguments;
+
+	buffer[0] = 0;
+	va_start(arguments, format);
+	if (format[0] == L'%' && format[1] == L's')
+	{
+		wcscpy(buffer, va_arg(arguments, wchar_t const *));
+		format += 2;
+	}
+	va_end(arguments);
+	CHECK(wcslen(buffer) + wcslen(format) < size, "a line too long for its buffer");
+	wcscat(buffer, format);
+	return (int)wcslen(buffer);
+}
+static long game_time_get(void) { return match_time; }
+static unsigned long royale_match_seed(void) { return 3; }
+static void *object_try_and_get_and_verify_type(long index, unsigned long mask) { return unit_try_and_get(index); }
+static boolean glassed_ai_in_a_box(real_point3d const *point) { return FALSE; }
+static short glassed_ai_out_of_boxes(real_point3d *point) { return 0; }
+static boolean glassed_ai_ground(real x, real y, real z, real_point3d *ground) { return FALSE; }
+static long royale_loot_place_prize(short tier, unsigned long seed, real_point3d const *position, char const **name)
+{
+	prizes++;
+	*name = "a rocket launcher";
+	return 0x00A3002BL;
+}
+
 #include "under_test.inc"
 
 /* a unit followed, behind the front (x -10) or ahead of it (x 10) */
@@ -149,6 +209,105 @@ static int tick(void)
 	}
 	match_time++;
 	return deaths;
+}
+
+/* who ends a Hunter */
+enum { BY_A_PLAYER, BY_THE_FIRE, BY_THE_FIRE_JUST_AFTER_A_PLAYER, BY_NOBODY };
+
+static struct royale_glassed_boss const boss = { "hunters", 2 };
+
+/* a tick of the host's: the fire, the deaths, the boss (glassed_ai_covenant_tick's order) */
+static void host_tick(void)
+{
+	glassed_ai_fire();
+	glassed_ai_deaths();
+	glassed_ai_boss_tick();
+	match_time++;
+}
+
+/* a player's shot on a unit, on this tick */
+static void shot(long index, long player_index)
+{
+	units[index].unit.attackers[0].object_index = 60;
+	units[index].unit.attackers[0].player_index = player_index;
+	units[index].unit.attackers[0].damage_inflicted = 40.0f;
+	units[index].unit.attackers[0].game_time_stamp = match_time;
+}
+
+static void end_hunter(long index, int by)
+{
+	int ticks = 0;
+
+	units[index].object.position.x = 10.0f;
+	if (by == BY_THE_FIRE || by == BY_THE_FIRE_JUST_AFTER_A_PLAYER)
+	{
+		/* (one more hit of the fire ends it) */
+		units[index].left = 1.0f;
+		units[index].object.position.x = -10.0f;
+		if (by == BY_THE_FIRE_JUST_AFTER_A_PLAYER)
+		{
+			/* (its own tick of the second five from now) */
+			while ((match_time + 5 + index) % TICKS_PER_SECOND != 0)
+				match_time++;
+			shot(index, 0);
+		}
+	}
+	else
+	{
+		if (by == BY_A_PLAYER)
+			shot(index, 0);
+		units[index].object.damage_flags |= FLAG(_object_dead_bit);
+		units[index].unit.time_of_death = match_time;
+	}
+	while (glassed_ai.boss_death[index] == NONE && ticks++ < 2 * TICKS_PER_SECOND)
+		host_tick();
+	CHECK(glassed_ai.boss_death[index] != NONE, "Hunter %ld alive", index);
+}
+
+/* the two Hunters ended, the first then the last: the host's killer, prize
+and line, and the line a client shows once the host's state reaches it */
+static void hunters_fall(char const *what, int first, int last, long killer, boolean prize, wchar_t const *line)
+{
+	byte buffer[1 + GLASSED_AI_PROVOKED_BYTES + GLASSED_AI_BOSS_STATE_BYTES];
+	short index;
+	long sent;
+
+	set_up(0.03f);
+	glassed_ai.boss_config = &boss;
+	glassed_ai.boss_killer = glassed_ai.prize = NONE;
+	for (index = 0; index < 2; index++)
+	{
+		glassed_ai.boss_unit[index] = follow(10.0f, 200.0f, 400.0f, _glassed_ai_group_boss);
+		glassed_ai.boss_death[index] = NONE;
+		glassed_ai.boss_count++;
+	}
+	feeds = prizes = 0;
+	host_tick();
+	end_hunter(0, first);
+	host_tick();
+	CHECK(feeds == 0 && prizes == 0 && !glassed_ai.boss_down, "%s: the boss down with one Hunter left", what);
+	end_hunter(1, last);
+	host_tick();
+	host_tick();
+	CHECK(glassed_ai.boss_down && glassed_ai.boss_killer == killer, "%s: killer %ld, not %ld", what,
+		glassed_ai.boss_killer, killer);
+	CHECK(prizes == (prize ? 1 : 0) && (glassed_ai.prize != NONE) == prize, "%s: %d prizes", what, prizes);
+	CHECK(feeds == 1 && !wcscmp(feed, line), "%s: %d lines, the host's \"%ls\"", what, feeds, feed);
+	/* (a client that has had a state before this one) */
+	sent = glassed_ai_write_network_state(buffer, sizeof(buffer));
+	memset(&glassed_ai, 0, sizeof(glassed_ai));
+	glassed_ai.boss_killer = glassed_ai.prize = NONE;
+	glassed_ai.boss_unit[0] = glassed_ai.boss_unit[1] = NONE;
+	glassed_ai.boss_death[0] = glassed_ai.boss_death[1] = NONE;
+	glassed_ai.state_boss_taken = TRUE;
+	client = TRUE;
+	feeds = 0;
+	feed[0] = 0;
+	CHECK(sent == sizeof(buffer) && glassed_ai_read_network_state(buffer, sent) == sent, "%s: the state refused", what);
+	glassed_ai_boss_take();
+	CHECK(feeds == 1 && !wcscmp(feed, line), "%s: %d lines, a client's \"%ls\"", what, feeds, feed);
+	glassed_ai_boss_take();
+	CHECK(feeds == 1, "%s: the line twice on a client", what);
 }
 
 int main(int argc, char **argv)
@@ -294,6 +453,22 @@ int main(int argc, char **argv)
 			tick();
 		CHECK(!glassed_ai.tracked_fire[0] && !glassed_ai.tracked_fire[2], "another's kill, or a unit gone, the fire's");
 		CHECK(glassed_ai.tracked_fire[1] && units[1].died != NONE, "the fire's own kill not told");
+		return 0;
+	}
+	CASE("last-hunter")
+	{
+		wchar_t const *anna = L"ANNA killed the Hunters";
+		wchar_t const *fire = L"THE FIRE TOOK THE HUNTERS";
+		wchar_t const *none = L"The Hunters died";
+
+		hunters_fall("a player, a player", BY_A_PLAYER, BY_A_PLAYER, 0, TRUE, anna);
+		hunters_fall("the fire, a player", BY_THE_FIRE, BY_A_PLAYER, 0, TRUE, anna);
+		hunters_fall("a player, the fire", BY_A_PLAYER, BY_THE_FIRE, NONE, FALSE, fire);
+		hunters_fall("the fire, the fire", BY_THE_FIRE, BY_THE_FIRE, NONE, FALSE, fire);
+		/* (shot five ticks before the fire's last blow: the fire's still) */
+		hunters_fall("a player, the fire after a shot", BY_A_PLAYER, BY_THE_FIRE_JUST_AFTER_A_PLAYER, NONE, FALSE, fire);
+		hunters_fall("a player, nobody", BY_A_PLAYER, BY_NOBODY, NONE, TRUE, none);
+		hunters_fall("the fire, nobody", BY_THE_FIRE, BY_NOBODY, NONE, TRUE, none);
 		return 0;
 	}
 	fprintf(stderr, "no case %s\n", case_name);
