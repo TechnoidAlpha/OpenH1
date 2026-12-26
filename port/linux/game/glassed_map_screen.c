@@ -1104,16 +1104,27 @@ static void glassed_map_marker_words(
 		glassed_map_text(view, layout->map_x0, top, x - beside - layout->map_x0, 1, size, color, 1.0f, text);
 }
 
-/* a row of the key is of something this match has */
+/* a row of the key is of something this match has for the viewer */
 static boolean glassed_map_key_has(
 	struct glassed_screen_model const *model,
 	short kind)
 {
-	return kind != GLASSED_SCREEN_MARKER_GULAG || model->have_gulag;
+	switch (kind)
+	{
+	case GLASSED_SCREEN_MARKER_SQUAD:
+	case GLASSED_SCREEN_MARKER_BEACON:
+		return model->have_squadmate;
+	case GLASSED_SCREEN_MARKER_GULAG:
+		return model->have_gulag;
+	case GLASSED_SCREEN_MARKER_HUNTERS:
+		return model->have_hunters;
+	default:
+		return TRUE;
+	}
 }
 
 /* the key from y down: each picture as it is on the map, and what it is, for
-what this match has; how far down it goes */
+what this match has for the viewer; how far down it goes */
 static real glassed_map_key(
 	struct glassed_map_view const *view,
 	struct glassed_screen_model const *model,

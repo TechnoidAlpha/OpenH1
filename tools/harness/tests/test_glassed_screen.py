@@ -14,7 +14,8 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from harness import CHECK_FAILED, build, constant, enum_with, function, mutated, read, run, structure  # noqa: E402
 
-CASES = ["map", "fire", "pod-state", "model", "callout-host", "callout-client", "callout-late", "callout-early", "pod-falls", "arrow",
+CASES = ["map", "fire", "pod-state", "model", "squadmate-had", "callout-host", "callout-client", "callout-late", "callout-early",
+         "pod-falls", "arrow",
          "told", "words", "way", "tags", "squad-others", "squad-shown", "squadmate", "enemy", "pings-gate",
          "pings-host", "pings-sees", "pings-late"]
 
@@ -36,6 +37,14 @@ NEGATIVE_CONTROLS = {
     # a gulag drawn where there is none, and the map's key not told whether there is
     "gulag-always": (("\tif (input->have_gulag)\n", "\tif (1)\n"), "model", "a gulag drawn in a match with none"),
     "gulag-untold": (("model->have_gulag = input->have_gulag;", ";"), "model", "says it has none"),
+    # the beacons drawn for a player with no one to call back
+    "beacons-alone": (("input->have_squadmate && index < input->beacon_count", "index < input->beacon_count"), "model",
+                      "2 beacons drawn for a viewer with no squad-mate"),
+    # ... hidden from everyone before the squads are drawn, or shown to solos then
+    "lobby-no-beacons": (("return drawn ? mate : !solos;", "return mate;"), "squadmate-had",
+                         "no beacons before the squads of two are drawn"),
+    "lobby-solos": (("return drawn ? mate : !solos;", "return !drawn || mate;"), "squadmate-had",
+                    "beacons for solos before the drop"),
     # the seconds to a fall rounded down (0.1 s to go is 0)
     "seconds-down": (("*seconds = (short)MIN((fall_start - now + ticks_per_second - 1) / MAX(ticks_per_second, 1), 32767);",
                       "*seconds = (short)MIN((fall_start - now) / MAX(ticks_per_second, 1), 32767);"),
@@ -188,6 +197,7 @@ def generated(fault=None):
         function(rules, "royale_rules_valid_slot"), function(rules, "royale_rules_squadmate"),
         function(screen, "glassed_screen_map_point"), function(screen, "glassed_screen_fire"),
         function(screen, "glassed_screen_pod_state"), function(screen, "glassed_screen_add"),
+        function(screen, "glassed_screen_has_squadmate"),
         function(screen, "glassed_screen_model_make"), function(screen, "glassed_screen_pod_line"),
         function(screen, "glassed_screen_pods_unwarned"),
         function(screen, "glassed_screen_pod_arrow"), function(screen, "glassed_screen_pod_told"),

@@ -8,7 +8,8 @@ unit (any squad's size, by royale_squad_member; for a viewer in the fight
 or watching, never one in the gulag, out or not in the game:
 glassed_screen_squad_shown); the fire's ring point and
 its reach now and at its target (a ring's alone; its sweep done, all of
-the land); each beacon, whether the fire took it, whether a call is held
+the land); each beacon (for a viewer with a squad-mate to bring back:
+glassed_screen_has_squadmate), whether the fire took it, whether a call is held
 at it, and whether the viewer's squad's call is spent; the gulag's centre
 and whether it is closed (none with the gametype's GULAG off:
 royale_gulag_played); the pods with their state and seconds to their
@@ -46,6 +47,8 @@ Presentation only: everything read here is state every machine has, never
 changed here. Off in every other game. The rules are plain functions of
 plain values: tools/harness/tests/test_glassed_screen.py. */
 #include "cseries.h"
+#include "game/game.h"
+#include "game/game_engine.h"
 #include "game/players.h"
 #include "interface/hud_messaging.h"
 #include "math/real_math.h"
@@ -192,6 +195,14 @@ static void glassed_screen_add(
 	model->count++;
 }
 
+boolean glassed_screen_has_squadmate(
+	boolean drawn,
+	boolean solos,
+	boolean mate)
+{
+	return drawn ? mate : !solos;
+}
+
 void glassed_screen_model_make(
 	struct glassed_screen_input const *input,
 	struct glassed_screen_model *model)
@@ -200,6 +211,8 @@ void glassed_screen_model_make(
 
 	memset(model, 0, sizeof(*model));
 	model->have_gulag = input->have_gulag;
+	model->have_squadmate = input->have_squadmate;
+	model->have_hunters = input->have_hunters;
 	/* you and your facing */
 	if (input->viewer_living)
 	{
@@ -231,8 +244,8 @@ void glassed_screen_model_make(
 		model->target_radius = 0.0f;
 	}
 	/* the beacons: taken by the fire, a call held at one, the squad's call
-	spent */
-	for (index = 0; index < input->beacon_count && index < GLASSED_SCREEN_MAXIMUM_BEACONS; index++)
+	spent; none for a viewer with no squad-mate, who can do nothing at one */
+	for (index = 0; input->have_squadmate && index < input->beacon_count && index < GLASSED_SCREEN_MAXIMUM_BEACONS; index++)
 	{
 		short before = model->count;
 
@@ -632,6 +645,8 @@ boolean glassed_screen_model_build(
 		input.fire_running = input.ring_margin < BOTS_ROYALE_NO_BEAM;
 		input.fire_done = royale_beam_depth(&point) >= BOTS_ROYALE_NO_BEAM;
 	}
+	input.have_squadmate = glassed_screen_has_squadmate(royale_phase() > ROYALE_PHASE_LOBBY, royale_solos(),
+		royale_squadmate_of(viewer) != NONE);
 	for (index = 0; index < royale_glassed_beacon_count() && index < GLASSED_SCREEN_MAXIMUM_BEACONS; index++)
 	{
 		if (!royale_glassed_beacon(index, &point))
@@ -662,6 +677,7 @@ boolean glassed_screen_model_build(
 	input.now = royale_match_time();
 	input.fall_ticks = MAX(royale_seconds_to_ticks(ROYALE_LOOT_POD_FALL_SECONDS), 1);
 	input.ticks_per_second = TICKS_PER_SECOND;
+	input.have_hunters = !TEST_FLAG(game_variant_options_get()->glassed_left_out, _glassed_left_out_covenant_bit);
 	{
 		real_point3d places[GLASSED_SCREEN_MAXIMUM_HUNTERS];
 		boolean living[GLASSED_SCREEN_MAXIMUM_HUNTERS];

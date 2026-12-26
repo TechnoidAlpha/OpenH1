@@ -364,6 +364,7 @@ int main(int argc, char **argv)
 		input.beacon_x[0] = -80.5f; input.beacon_y[0] = -80.0f; input.beacon_taken[0] = TRUE;
 		input.beacon_x[1] = 102.5f; input.beacon_y[1] = 76.5f; input.beacon_called[1] = TRUE;
 		input.squad_call_spent = TRUE;
+		input.have_squadmate = input.have_hunters = TRUE;
 		input.have_gulag = TRUE; input.gulag_x = 8.0f; input.gulag_y = 20.25f; input.gulag_closed = TRUE;
 		input.now = 3000; input.fall_ticks = 180; input.ticks_per_second = TICKS;
 		input.pod_count = 3;
@@ -425,6 +426,7 @@ int main(int argc, char **argv)
 		CHECK(gulag && near(gulag->u, 88.5f / 183.0f) && near(gulag->v, 56.25f / 156.5f) &&
 			gulag->flags == FLAG(GLASSED_SCREEN_GULAG_CLOSED_BIT), "the gulag");
 		CHECK(model.have_gulag, "the model of a match with a gulag says it has none");
+		CHECK(model.have_squadmate && model.have_hunters, "the model says there is no squad-mate, or no Hunters");
 		CHECK(pods[0] && pods[1] && pods[2], "the pods");
 		CHECK(pods[0]->state == GLASSED_SCREEN_POD_WAITING && pods[0]->seconds == 10, "pod 0: %d in %d", pods[0]->state,
 			pods[0]->seconds);
@@ -449,6 +451,28 @@ int main(int argc, char **argv)
 		CHECK(!model.have_gulag, "the model of a match with no gulag says it has one");
 		for (index = 0; index < model.count; index++)
 			CHECK(model.markers[index].kind != GLASSED_SCREEN_MARKER_GULAG, "a gulag drawn in a match with none");
+		/* a viewer with no squad-mate to call back: no beacons, and the rest
+		as it was */
+		input.have_squadmate = input.have_hunters = FALSE;
+		memset(kinds, 0, sizeof(kinds));
+		glassed_screen_model_make(&input, &model);
+		CHECK(!model.have_squadmate && !model.have_hunters, "the model says there is a squad-mate, or Hunters");
+		for (index = 0; index < model.count; index++)
+			kinds[model.markers[index].kind]++;
+		CHECK(!kinds[GLASSED_SCREEN_MARKER_BEACON], "%d beacons drawn for a viewer with no squad-mate",
+			kinds[GLASSED_SCREEN_MARKER_BEACON]);
+		CHECK(kinds[GLASSED_SCREEN_MARKER_POD] == 3, "%d pods with no beacons", kinds[GLASSED_SCREEN_MARKER_POD]);
+		return 0;
+	}
+	CASE("squadmate-had")
+	{
+		/* a squad-mate for a beacon to bring back: before the squads are
+		drawn, for all but solos; after, for one who has a mate */
+		CHECK(glassed_screen_has_squadmate(FALSE, FALSE, FALSE), "no beacons before the squads of two are drawn");
+		CHECK(!glassed_screen_has_squadmate(FALSE, TRUE, FALSE), "beacons for solos before the drop");
+		CHECK(glassed_screen_has_squadmate(TRUE, FALSE, TRUE), "no beacons for a player with a mate");
+		CHECK(!glassed_screen_has_squadmate(TRUE, FALSE, FALSE), "beacons for the odd player out in twos");
+		CHECK(!glassed_screen_has_squadmate(TRUE, TRUE, FALSE), "beacons in solos");
 		return 0;
 	}
 	CASE("callout-host")

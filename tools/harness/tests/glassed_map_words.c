@@ -61,6 +61,8 @@ static boolean royale_glassed(void) { return fake_glassed; }
 /* (the gametype's GULAG on, and an arena to fight in: royale_gulag.c's) */
 static boolean fake_gulag = TRUE;
 static boolean royale_gulag_played(void) { return fake_gulag; }
+/* (a viewer with no squad-mate; the gametype's COVENANT off) */
+static boolean fake_alone, fake_covenant_off;
 static short royale_phase(void) { return fake_phase; }
 static long fake_now = 1234;
 static long royale_match_time(void) { return fake_now; }
@@ -372,6 +374,8 @@ static void fake_model_make(void)
 	fake_input.ring_margin = -royale_beam_ring_reach(&royale_beam.geometry, royale_beam.status.front);
 	fake_input.ring_target_margin = -royale_beam_ring_reach(&royale_beam.geometry, royale_beam.status.target);
 	fake_input.have_gulag = fake_gulag;
+	fake_input.have_squadmate = !fake_alone;
+	fake_input.have_hunters = !fake_covenant_off;
 	glassed_screen_model_make(&fake_input, &fake_model);
 }
 
@@ -1092,6 +1096,56 @@ int main(int argc, char **argv)
 					pieces++;
 				}
 				CHECK(pieces == index - 5, "%s in %ld pieces", rows[index].words, pieces);
+			}
+		}
+		return 0;
+	}
+	CASE("key-parts")
+	{
+		/* a row for what this match has for this player, and none for what it
+		has not: no squad-mate, the gulag off, the Covenant off, each alone and
+		together; the rest one under the other, each beside its own picture */
+		enum { ALWAYS = 0, MATE = 1, GULAG = 2, COVENANT = 4 };
+		static struct { char const *words; struct glassed_map_sprite const *sprite; short of; } const rows[] =
+		{
+			{ "YOU", &glassed_map_arrow, ALWAYS }, { "SQUAD-MATE", NULL, MATE }, { "PELICAN BEACON", &glassed_map_beacon, MATE },
+			{ "GULAG", &glassed_map_skull, GULAG }, { "SUPPLY POD", &glassed_map_pod, ALWAYS },
+			{ "HUNTERS", &glassed_map_crown, COVENANT }, { "EDGE OF THE FIRE", NULL, ALWAYS }, { "NEXT SURGE", NULL, ALWAYS },
+			{ "BURNING GROUND", NULL, ALWAYS }, { "THE BEAM", &glassed_map_arrow, ALWAYS }
+		};
+		short off, index;
+
+		for (off = 0; off < 8; off++)
+		{
+			real top = 0.0f;
+			short row = 0;
+
+			fake_alone = TEST_FLAG(off, 0);
+			fake_gulag = !TEST_FLAG(off, 1);
+			fake_covenant_off = TEST_FLAG(off, 2);
+			fake_fire(0.0f, 100 * TICKS);
+			fake_model_make();
+			fake_draw(853.0f, 480.0f);
+			for (index = 0; index < NUMBEROF(rows); index++)
+			{
+				boolean gone = (rows[index].of & off) != 0;
+				pixel32 color = 0;
+				long text;
+
+				CHECK(fake_times_said(rows[index].words) == !gone, "%s in the key %ld times, with %s%s%s%s", rows[index].words,
+					fake_times_said(rows[index].words), off & MATE ? "no squad-mate " : "", off & GULAG ? "no gulag " : "",
+					off & COVENANT ? "no Covenant" : "", off ? "" : "all of it");
+				if (gone)
+					continue;
+				text = fake_said(rows[index].words);
+				if (!row)
+					top = fake_text[text].y;
+				CHECK(fabsf(fake_text[text].y - top - (real)row * GLASSED_MAP_KEY_ROW * fake_drawn.layout.scale) < 0.01f,
+					"%s not in row %d of the key", rows[index].words, row);
+				CHECK(!rows[index].sprite || sprite_at(fake_text[text].x - 16.0f, fake_text[text].y +
+					0.5f * glassed_map_text_height(fake_drawn.layout.text), &color) == rows[index].sprite,
+					"another picture beside %s in row %d", rows[index].words, row);
+				row++;
 			}
 		}
 		return 0;

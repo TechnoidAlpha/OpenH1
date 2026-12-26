@@ -228,6 +228,13 @@ CALLS = {
                                           "glassed_map_fire_metres(ring.x, ring.y, model->radius, origin.x, origin.y)"),
     "the gulag is on it if the match has one": ("port/linux/game/glassed_screen.c", "glassed_screen_model_build",
                                                 "\tinput.have_gulag = royale_gulag_played();\n"),
+    "the beacons are on it for a player with a squad-mate": (
+        "port/linux/game/glassed_screen.c", "glassed_screen_model_build",
+        "\tinput.have_squadmate = glassed_screen_has_squadmate(royale_phase() > ROYALE_PHASE_LOBBY, royale_solos(),\n"
+        "\t\troyale_squadmate_of(viewer) != NONE);\n"),
+    "the Hunters are in its key with the Covenant": (
+        "port/linux/game/glassed_screen.c", "glassed_screen_model_build",
+        "\tinput.have_hunters = !TEST_FLAG(game_variant_options_get()->glassed_left_out, _glassed_left_out_covenant_bit);\n"),
     "the red is refreshed": (SCREEN, "glassed_map_screen", "wash = glassed_map_wash("),
     "the fire's front is drawn": (SCREEN, "glassed_map_screen",
                                   "glassed_map_ring(view, ring_x, ring_y, model->radius * layout->units_per_world, FALSE,"),
