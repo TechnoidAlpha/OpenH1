@@ -23,6 +23,8 @@ void royale_hud_fitted_text(rectangle2d const *bounds, wchar_t const *text, real
 /* (Glassed's) how to leave the Pelican, once jump does: the title's and the
 banner's */
 #define ROYALE_PRESS_JUMP_LINE L"PRESS JUMP TO DROP"
+/* (a ring's) THE GULAG IS CLOSED shows this long once its surge starts */
+#define ROYALE_HUD_GULAG_CLOSED_SECONDS 5.0f
 
 /* the HUD's hooks (hud_unit.c, motion_sensor.c): the motion tracker is
 shown in Royale (its squadmate alone on it: the game type draws no other

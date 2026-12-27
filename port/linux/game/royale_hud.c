@@ -99,8 +99,6 @@ enum
 #define ROYALE_HUD_TIMER_SCALE 2.0f
 /* the countdown flashes under this */
 #define ROYALE_HUD_BEAM_FLASH_SECONDS 10
-/* (a ring's) THE GULAG IS CLOSED shows this long once its surge starts */
-#define ROYALE_HUD_GULAG_CLOSED_SECONDS 5.0f
 
 static struct
 {
