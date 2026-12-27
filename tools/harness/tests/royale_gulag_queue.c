@@ -15,6 +15,7 @@ takes the code (under_test.inc).
 #define VALID_INDEX(index, count) ((index) >= 0 && (index) < (count))
 #define MIN(a, b) ((a) < (b) ? (a) : (b))
 #define MAX(a, b) ((a) > (b) ? (a) : (b))
+#define csmemset memset
 
 /* the map's config and the gametype's options (royale.h's, game.h's) */
 struct royale_bounds { real_point3d minimum, maximum; };
@@ -569,6 +570,58 @@ int main(int argc, char **argv)
 			CHECK(longest_seconds == rows[tick].longest && empty_seconds == rows[tick].empty,
 				"row %d: %.0f and %.0f", tick, longest_seconds, empty_seconds);
 		}
+		return 0;
+	}
+	/* (Glassed) the waits on the wire: 1, 6 and 11 bytes, the same ends read
+	back, bad data refused, and 11 at most from the longest line */
+	CASE("waits-network")
+	{
+		static struct { byte buffer[16]; } wire;
+		/* (room past it, for a reader that takes too many) */
+		static struct { struct royale_gulag_waits value; long guard[16]; } read;
+		struct royale_gulag_waits waits;
+		long size;
+
+		CHECK(royale_gulag_waits_note(&queue, &waits) == 0, "waits in an empty line");
+		CHECK(royale_gulag_waits_write(&waits, wire.buffer, sizeof(wire.buffer)) == 1 && !wire.buffer[0], "none");
+		CHECK(royale_gulag_waits_read(wire.buffer, 1, player_of_slot, &read.value) == 1 && !read.value.count, "none read");
+		queue.squad[5] = queue.squad[9] = 0;
+		enter(P(5));
+		/* (no end yet: not sent) */
+		CHECK(royale_gulag_waits_note(&queue, &waits) == 0, "a wait with no end");
+		glassed();
+		CHECK(royale_gulag_waits_note(&queue, &waits) == 1, "one");
+		CHECK(royale_gulag_waits_write(&waits, wire.buffer, sizeof(wire.buffer)) == 6, "one is not 6 bytes");
+		enter(P(9));
+		glassed();
+		CHECK(royale_gulag_waits_note(&queue, &waits) == 2, "two");
+		size = royale_gulag_waits_write(&waits, wire.buffer, sizeof(wire.buffer));
+		CHECK(size == 11, "two take %ld bytes", size);
+		CHECK(royale_gulag_waits_write(&waits, wire.buffer, size - 1) == 0, "written past its room");
+		CHECK(royale_gulag_waits_read(wire.buffer, size, player_of_slot, &read.value) == size && read.value.count == 2 &&
+			read.value.player[0] == P(5) && read.value.player[1] == P(9) && read.value.end[0] == waits.end[0] && read.value.end[1] == waits.end[1],
+			"read otherwise: %ld and %ld, not %ld and %ld", read.value.end[0], read.value.end[1], waits.end[0], waits.end[1]);
+		unknown_slot = 5;
+		CHECK(royale_gulag_waits_read(wire.buffer, size, player_of_slot, &read.value) == size && read.value.count == 1 &&
+			read.value.player[0] == P(9) && read.value.end[0] == waits.end[1], "an unknown player kept");
+		unknown_slot = -1;
+		CHECK(royale_gulag_waits_read(wire.buffer, size - 1, player_of_slot, &read.value) == NONE, "short bytes read");
+		wire.buffer[0] = 3;
+		CHECK(royale_gulag_waits_read(wire.buffer, sizeof(wire.buffer), player_of_slot, &read.value) == NONE, "three read");
+		wire.buffer[0] = 2;
+		wire.buffer[1] = 200;
+		CHECK(royale_gulag_waits_read(wire.buffer, size, player_of_slot, &read.value) == NONE, "a slot past the players read");
+		/* a line of 126 of one squad: all of them alone, two sent */
+		royale_gulag_queue_reset(&queue);
+		for (tick = 0; tick < 126; tick++)
+		{
+			queue.squad[tick] = 0;
+			enter(P(tick));
+		}
+		glassed();
+		CHECK(royale_gulag_waits_note(&queue, &waits) > ROYALE_GULAG_MAXIMUM_WAITS && waits.count == 2,
+			"%d sent of a long line", waits.count);
+		CHECK(royale_gulag_waits_write(&waits, wire.buffer, sizeof(wire.buffer)) == 11, "more than 11 bytes");
 		return 0;
 	}
 	fprintf(stderr, "no case %s\n", case_name);

@@ -536,6 +536,11 @@ if not valid), taken once the whole state is (take) */
 long royale_gulag_write_network_state(byte *buffer, long size);
 long royale_gulag_read_network_state(byte const *buffer, long size);
 void royale_gulag_take_network_state(void);
+/* (Glassed's) the line's players with nobody to fight and when each goes back:
+the host's bytes, and a client's read of them, held until the whole state is
+taken */
+long royale_gulag_write_waits(byte *buffer, long size);
+long royale_gulag_read_waits(byte const *buffer, long size);
 /* (gulag) the unit a GULAG player with no unit watches, NONE if none */
 long royale_gulag_spectate_unit(long player_index);
 /* (gulag, core's) spawn the player's unit at core's next tick, through the

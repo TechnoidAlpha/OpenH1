@@ -12,7 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from harness import CHECK_FAILED, build, constant, enum_with, function, mutated, read, run, structure  # noqa: E402
 
 CASES = ["client-squads", "died-squads", "results-still", "results-royale", "play-default", "results-leave",
-         "client-next", "royale-no-waits"]
+         "client-next", "royale-no-waits", "client-wait"]
 
 # a fault, the case that must catch it, and the check's message it must fail at
 NEGATIVE_CONTROLS = {
@@ -23,6 +23,9 @@ NEGATIVE_CONTROLS = {
     "client-next-unnoted": (("\tfor (index = 0; index < royale_gulag.queue.waiting_count; index++)\n"
                              "\t\troyale_gulag_note_squad(royale_gulag.queue.waiting[index]);\n", "\n"), "client-next",
                             "a client's plan is not the host's"),
+    # the waits read and left
+    "waits-not-taken": (("royale_gulag.waits = royale_gulag.received_waits;", ";"), "client-wait",
+                        "a client shows"),
     # Royale's line given Glassed's clocks
     "royale-clocked": (("royale_glassed() ? &clocks : NULL, &event);", "&clocks, &event);"), "royale-no-waits",
                        "Royale's line clocked"),
@@ -61,11 +64,13 @@ def generated(fault=None):
         enum_with(read("port/linux/game/royale_insertion.h"), "ROYALE_INSERTION_RIDE_GULAG = 0"),
         enum_with(header, "ROYALE_GULAG_EVENT_FIGHT"), structure(header, "royale_gulag_event"),
         structure(header, "royale_gulag_queue"),
-        structure(header, "royale_gulag_clocks"), structure(royale, "royale_bounds"), structure(royale, "royale_gulag_arena")])
+        structure(header, "royale_gulag_clocks"),
+        structure(header, "royale_gulag_waits"), structure(royale, "royale_bounds"), structure(royale, "royale_gulag_arena")])
     code = "\n".join([
         between(gulag, "/* ---- the line and the arena", "boolean royale_gulag_spawn_point("),
         *(function(gulag, name) for name in ("royale_gulag_player_of_slot", "royale_gulag_write_network_state",
-                                             "royale_gulag_read_network_state", "royale_gulag_take_network_state"))])
+                                             "royale_gulag_read_network_state", "royale_gulag_write_waits",
+                                             "royale_gulag_read_waits", "royale_gulag_take_network_state"))])
     return ("rules.inc", rules), ("generated.inc", mutated(code, *fault) if fault else code)
 
 

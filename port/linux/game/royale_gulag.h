@@ -28,6 +28,9 @@ nobody to fight waits from coming in, and the wait once the gulag is closed */
 #define ROYALE_GULAG_CLOSED_WAIT_SECONDS 5.0f
 /* a player's wait with no end set yet */
 #define ROYALE_GULAG_NO_END 0x7FFFFFFFL
+/* the most players in line with nobody to fight: those left once the line is
+paired are one squad's */
+#define ROYALE_GULAG_MAXIMUM_WAITS 2
 
 enum royale_gulag_event_type
 {
@@ -71,6 +74,15 @@ struct royale_gulag_clocks
 	long empty;
 };
 
+/* (Glassed's) the players in line with nobody to fight, as the host sends
+them */
+struct royale_gulag_waits
+{
+	short count;
+	long player[ROYALE_GULAG_MAXIMUM_WAITS];
+	long end[ROYALE_GULAG_MAXIMUM_WAITS]; /* the match tick each goes back */
+};
+
 void royale_gulag_queue_reset(struct royale_gulag_queue *queue);
 /* a player's first death for good: TRUE (and in line) if the gulag is open
 and they haven't used it */
@@ -91,6 +103,16 @@ first one behind who is not their squadmate, and so on. For each place in the
 line, the fights before theirs (0: the next to start), NONE for one with
 nobody to fight; fights_before holds ROYALE_MAXIMUM_PLAYERS */
 void royale_gulag_queue_plan(struct royale_gulag_queue const *queue, short *fights_before);
+/* (Glassed's) the waits of the line's players with nobody to fight and an end
+set, the first ROYALE_GULAG_MAXIMUM_WAITS of them; returns how many there are */
+short royale_gulag_waits_note(struct royale_gulag_queue const *queue, struct royale_gulag_waits *waits);
+/* their bytes for the host's state: the count, then each one's absolute index
+and end; the bytes written, 0 if size is too small */
+long royale_gulag_waits_write(struct royale_gulag_waits const *waits, byte *buffer, long size);
+/* a client's read of them: the bytes read, NONE if not valid; a player not
+here yet is left out */
+long royale_gulag_waits_read(byte const *buffer, long size, long (*player_of_slot)(long slot),
+	struct royale_gulag_waits *waits);
 /* a fighter died: the fight is over and their opponent (returned) won;
 NONE if they weren't fighting */
 long royale_gulag_queue_fighter_died(struct royale_gulag_queue *queue, long player_index);

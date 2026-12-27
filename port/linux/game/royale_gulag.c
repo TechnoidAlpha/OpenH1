@@ -435,6 +435,90 @@ long royale_gulag_queue_read(
 	return 3 + count + 4;
 }
 
+short royale_gulag_waits_note(
+	struct royale_gulag_queue const *queue,
+	struct royale_gulag_waits *waits)
+{
+	short fights_before[ROYALE_MAXIMUM_PLAYERS];
+	short place;
+	short found = 0;
+
+	csmemset(waits, 0, sizeof(*waits));
+	royale_gulag_queue_plan(queue, fights_before);
+	for (place = 0; place < queue->waiting_count; place++)
+	{
+		long end = queue->wait_end[DATUM_INDEX_TO_ABSOLUTE_INDEX(queue->waiting[place])];
+
+		if (fights_before[place] != NONE || end == ROYALE_GULAG_NO_END)
+			continue;
+		if (found < ROYALE_GULAG_MAXIMUM_WAITS)
+		{
+			waits->player[found] = queue->waiting[place];
+			waits->end[found] = end;
+			waits->count++;
+		}
+		found++;
+	}
+	return found;
+}
+
+long royale_gulag_waits_write(
+	struct royale_gulag_waits const *waits,
+	byte *buffer,
+	long size)
+{
+	short index;
+
+	if (size < 1 + 5 * waits->count)
+		return 0;
+	*buffer++ = (byte)waits->count;
+	for (index = 0; index < waits->count; index++)
+	{
+		unsigned long end = (unsigned long)waits->end[index];
+
+		*buffer++ = royale_gulag_queue_slot_byte(waits->player[index]);
+		*buffer++ = (byte)(end & 0xFF);
+		*buffer++ = (byte)((end >> 8) & 0xFF);
+		*buffer++ = (byte)((end >> 16) & 0xFF);
+		*buffer++ = (byte)((end >> 24) & 0xFF);
+	}
+	return 1 + 5 * waits->count;
+}
+
+long royale_gulag_waits_read(
+	byte const *buffer,
+	long size,
+	long (*player_of_slot)(long slot),
+	struct royale_gulag_waits *waits)
+{
+	short count;
+	short index;
+
+	if (size < 1)
+		return NONE;
+	count = buffer[0];
+	if (count > ROYALE_GULAG_MAXIMUM_WAITS || size < 1 + 5 * count)
+		return NONE;
+	csmemset(waits, 0, sizeof(*waits));
+	for (index = 0; index < count; index++)
+	{
+		byte const *at = buffer + 1 + 5 * index;
+		unsigned long end = (unsigned long)at[1] | ((unsigned long)at[2] << 8) | ((unsigned long)at[3] << 16) |
+			((unsigned long)at[4] << 24);
+		long player_index;
+
+		if (at[0] >= ROYALE_MAXIMUM_PLAYERS)
+			return NONE;
+		player_index = player_of_slot(at[0]);
+		if (player_index == NONE)
+			continue;
+		waits->player[waits->count] = player_index;
+		waits->end[waits->count] = (long)(end & 0x7FFFFFFFUL);
+		waits->count++;
+	}
+	return 1 + 5 * count;
+}
+
 /* ---- the game's side */
 
 /* a fighter this far past the arena's bounds goes back to their spawn */
@@ -469,6 +553,12 @@ static struct
 	struct royale_gulag_queue received;
 	long received_fight_start;
 	boolean have_received;
+	/* (Glassed's) who waits with nobody to fight and until when: the host's
+	own, a client's from the host; a client's read and not yet taken; and the
+	host's word of a third, said once */
+	struct royale_gulag_waits waits;
+	struct royale_gulag_waits received_waits;
+	boolean third_wait_told;
 	/* (by absolute index) each fighter's unit turned the arena's way */
 	long faced_unit[ROYALE_MAXIMUM_PLAYERS];
 	/* each side's unit given the kit (the host's) */
@@ -636,6 +726,9 @@ void royale_gulag_start(
 	csmemset(royale_gulag.faced_unit, 0xFF, sizeof(royale_gulag.faced_unit));
 	royale_gulag.fight_start = 0;
 	royale_gulag.have_received = FALSE;
+	csmemset(&royale_gulag.waits, 0, sizeof(royale_gulag.waits));
+	csmemset(&royale_gulag.received_waits, 0, sizeof(royale_gulag.received_waits));
+	royale_gulag.third_wait_told = FALSE;
 	royale_gulag.armed_unit[0] = NONE;
 	royale_gulag.armed_unit[1] = NONE;
 	{
@@ -733,6 +826,82 @@ static void royale_gulag_walls(
 	}
 }
 
+/* the seconds until a player with nobody to fight goes back, rounded up and
+never under 1; NONE for anyone else */
+static long royale_gulag_wait_seconds(
+	long player_index)
+{
+	long second = MAX(royale_seconds_to_ticks(1.0f), 1);
+	short index;
+
+	for (index = 0; index < royale_gulag.waits.count; index++)
+	{
+		if (royale_gulag.waits.player[index] == player_index)
+			return MAX((royale_gulag.waits.end[index] - royale_match_time() + second - 1) / second, 1L);
+	}
+	return NONE;
+}
+
+/* every machine: the waits as they change from those before */
+static void royale_gulag_log_waits(
+	struct royale_gulag_waits const *before)
+{
+	short index;
+	boolean changed = before->count != royale_gulag.waits.count;
+
+	for (index = 0; !changed && index < royale_gulag.waits.count; index++)
+	{
+		changed = before->player[index] != royale_gulag.waits.player[index] ||
+			before->end[index] != royale_gulag.waits.end[index];
+	}
+	for (index = 0; changed && index < royale_gulag.waits.count; index++)
+	{
+		platform_log("royale gulag: slot %ld goes back at match tick %ld if still alone",
+			(long)DATUM_INDEX_TO_ABSOLUTE_INDEX(royale_gulag.waits.player[index]), royale_gulag.waits.end[index]);
+	}
+}
+
+/* every machine, once a second: what its own player with nobody to fight is
+shown */
+static void royale_gulag_log_shown(
+	void)
+{
+	short local_player_index;
+
+	if (royale_match_time() % MAX(royale_seconds_to_ticks(1.0f), 1))
+		return;
+	for (local_player_index = 0; local_player_index < MAXIMUM_NUMBER_OF_LOCAL_PLAYERS; local_player_index++)
+	{
+		long player_index = local_player_get_player_index(local_player_index);
+		long seconds = player_index != NONE ? royale_gulag_wait_seconds(player_index) : NONE;
+
+		if (seconds != NONE)
+		{
+			platform_log("royale gulag: slot %ld shows %ld at match tick %ld",
+				(long)DATUM_INDEX_TO_ABSOLUTE_INDEX(player_index), seconds, royale_match_time());
+		}
+	}
+}
+
+/* (Glassed's host) who now waits with nobody to fight; none in a Royale game,
+or once the round is decided */
+static void royale_gulag_note_waits(
+	void)
+{
+	struct royale_gulag_waits before = royale_gulag.waits;
+
+	csmemset(&royale_gulag.waits, 0, sizeof(royale_gulag.waits));
+	if (royale_glassed() && royale_phase() != ROYALE_PHASE_RESULTS &&
+		royale_gulag_waits_note(&royale_gulag.queue, &royale_gulag.waits) > ROYALE_GULAG_MAXIMUM_WAITS &&
+		!royale_gulag.third_wait_told)
+	{
+		royale_gulag.third_wait_told = TRUE;
+		platform_log("royale gulag: more than %d with nobody to fight, the rest not sent, match tick %ld",
+			ROYALE_GULAG_MAXIMUM_WAITS, royale_match_time());
+	}
+	royale_gulag_log_waits(&before);
+}
+
 /* a default winner's new body, made this tick while others may be fighting,
 is out of the arena (seated in their Pelican, or moved) before the objects
 move: the log says so, or that it is not */
@@ -775,6 +944,7 @@ void royale_gulag_tick(
 	{
 		if (royale_gulag.queue.fighter[0] != NONE)
 			royale_gulag.queue.fight_ticks = MAX(royale_match_time() - royale_gulag.fight_start, 0);
+		royale_gulag_log_shown();
 		return;
 	}
 	/* (players who quit leave the line; a fighter's opponent wins) */
@@ -913,6 +1083,8 @@ void royale_gulag_tick(
 		royale_gulag_arm_fighters();
 		royale_gulag_walls();
 		royale_gulag_check_redeployed();
+		royale_gulag_note_waits();
+		royale_gulag_log_shown();
 	}
 }
 
@@ -1190,7 +1362,23 @@ long royale_gulag_read_network_state(
 		&royale_gulag.received_fight_start);
 
 	royale_gulag.have_received = read != NONE;
+	/* (none until the waits are read: a Royale state has none) */
+	csmemset(&royale_gulag.received_waits, 0, sizeof(royale_gulag.received_waits));
 	return read;
+}
+
+long royale_gulag_write_waits(
+	byte *buffer,
+	long size)
+{
+	return royale_gulag_waits_write(&royale_gulag.waits, buffer, size);
+}
+
+long royale_gulag_read_waits(
+	byte const *buffer,
+	long size)
+{
+	return royale_gulag_waits_read(buffer, size, royale_gulag_player_of_slot, &royale_gulag.received_waits);
 }
 
 void royale_gulag_take_network_state(
@@ -1218,6 +1406,12 @@ void royale_gulag_take_network_state(
 	royale_gulag.fight_start = royale_gulag.received_fight_start;
 	if (royale_gulag.queue.fighter[0] != NONE)
 		royale_gulag.queue.fight_ticks = MAX(royale_match_time() - royale_gulag.fight_start, 0);
+	{
+		struct royale_gulag_waits before = royale_gulag.waits;
+
+		royale_gulag.waits = royale_gulag.received_waits;
+		royale_gulag_log_waits(&before);
+	}
 }
 
 long royale_gulag_spectate_unit(

@@ -2402,6 +2402,7 @@ long royale_write_network_state(
 		long beacon_size = royale_beacon_write(royale.beacon_spent, royale.rules.squad_count, royale.calls, cursor,
 			(long)(end - cursor));
 		long glassed_size;
+		long waits_size;
 
 		if (!beacon_size)
 			return 0;
@@ -2410,6 +2411,11 @@ long royale_write_network_state(
 		if (!glassed_size)
 			return 0;
 		cursor += glassed_size;
+		/* (then the gulag's waits) */
+		waits_size = royale_gulag_write_waits(cursor, (long)(end - cursor));
+		if (!waits_size)
+			return 0;
+		cursor += waits_size;
 	}
 	/* (more of the discrete part goes here: the clock stays last) */
 	clock_size = royale_rules_write_clock(&royale.rules, cursor, (long)(end - cursor));
@@ -2466,6 +2472,10 @@ boolean royale_read_network_state(
 			return FALSE;
 		cursor += read;
 		read = glassed_ai_read_network_state(cursor, (long)(end - cursor));
+		if (read == NONE)
+			return FALSE;
+		cursor += read;
+		read = royale_gulag_read_waits(cursor, (long)(end - cursor));
 		if (read == NONE)
 			return FALSE;
 		cursor += read;

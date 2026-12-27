@@ -14,7 +14,7 @@ from harness import CHECK_FAILED, build, constant, enum_with, function, mutated,
 CASES = ["arrival-order", "once-per-match", "win-by-default", "time-up", "leave", "every-player", "network",
          "squadmates", "squadmates-alone", "open-rule", "played", "plan",
          "behind-a-fight", "room-empties", "empty-room", "mates-own-clocks", "someone-leaves", "surge-shortens",
-         "closes-mid-wait", "enemy-on-the-last-tick", "paired-past-the-limit", "wait-limits"]
+         "closes-mid-wait", "enemy-on-the-last-tick", "paired-past-the-limit", "wait-limits", "waits-network"]
 
 FUNCTIONS = ["royale_gulag_queue_reset", "royale_gulag_queue_enter", "royale_gulag_queue_pop",
              "royale_gulag_queue_take", "royale_gulag_queue_opponent_place", "royale_gulag_queue_plan",
@@ -22,6 +22,7 @@ FUNCTIONS = ["royale_gulag_queue_reset", "royale_gulag_queue_enter", "royale_gul
              "royale_gulag_queue_step", "royale_gulag_queue_side", "royale_gulag_queue_opponent",
              "royale_gulag_queue_place", "royale_gulag_queue_fighter_died", "royale_gulag_queue_leave",
              "royale_gulag_queue_slot_byte", "royale_gulag_queue_write", "royale_gulag_queue_read",
+             "royale_gulag_waits_note", "royale_gulag_waits_write", "royale_gulag_waits_read",
              "royale_gulag_open_rule", "royale_gulag_has_arena", "royale_gulag_played"]
 
 # the rules taken apart, and the case that must catch each
@@ -82,6 +83,12 @@ NEGATIVE_CONTROLS = {
     "limits-one-surge-late": (("short surge = MAX(surges_started, 0);", "short surge = MAX(surges_started - 1, 0);"),
                               "wait-limits"),
     "closed-ignored": (("if (closed)\n", "if (0)\n"), "wait-limits"),
+    # (Glassed) a wait's end not read, a third wait taken, a player past the limit
+    "wait-end-lost": (("waits->end[waits->count] = (long)(end & 0x7FFFFFFFUL);", "waits->end[waits->count] = 0;"),
+                      "waits-network"),
+    "third-wait-read": (("if (count > ROYALE_GULAG_MAXIMUM_WAITS ||", "if (count > ROYALE_GULAG_MAXIMUM_WAITS + 1 ||"),
+                        "waits-network"),
+    "slot-past-the-players": (("if (at[0] >= ROYALE_MAXIMUM_PLAYERS)", "if (0)"), "waits-network"),
     # (Glassed) the gulag shut for the endgame as Royale's is
     "glassed-endgame-shut": (("phase == ROYALE_PHASE_PLAY || phase == ROYALE_PHASE_ENDGAME);",
                               "phase == ROYALE_PHASE_PLAY);"), "open-rule"),
@@ -111,6 +118,7 @@ def generated(fault=None):
              + enum_with(header, "ROYALE_GULAG_EVENT_FIGHT") + "\n"
              + structure(header, "royale_gulag_event") + "\n"
              + structure(header, "royale_gulag_queue") + "\n" + structure(header, "royale_gulag_clocks") + "\n"
+             + structure(header, "royale_gulag_waits") + "\n"
              + code),)
 
 

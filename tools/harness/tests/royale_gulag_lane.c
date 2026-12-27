@@ -16,6 +16,7 @@ takes the code (rules.inc, generated.inc).
 #define VALID_INDEX(index, count) ((index) >= 0 && (index) < (count))
 #define csmemset memset
 #define TICKS_PER_SECOND 30
+#define MAXIMUM_NUMBER_OF_LOCAL_PLAYERS 4
 
 enum { _object_dead_bit = 2, _error_silent = 0 };
 struct player_datum { long unit_index; boolean quit_out_of_game; };
@@ -269,6 +270,32 @@ int main(int argc, char **argv)
 		/* (the third waits out the fight: Royale lets no one out during one) */
 		ticks(55 * TICKS_PER_SECOND);
 		CHECK(!fake_spawns[2] && royale_gulag.queue.wait_end[2] == ROYALE_GULAG_NO_END, "Royale's line clocked");
+		CHECK(!royale_gulag.waits.count, "Royale's line has waits");
+		return 0;
+	}
+	CASE("client-wait")
+	{
+		byte line[64], waits[16];
+		long line_size, waits_size, host, at;
+
+		/* one alone for three seconds, as the host sends it */
+		match(FALSE, TRUE);
+		royale_gulag_player_died(player(0), NONE);
+		ticks(3 * TICKS_PER_SECOND);
+		host = royale_gulag_wait_seconds(player(0));
+		CHECK(host == 17, "the host shows %ld", host);
+		CHECK(royale_gulag_wait_seconds(player(1)) == NONE, "a wait for one not in line");
+		line_size = royale_gulag_write_network_state(line, sizeof(line));
+		waits_size = royale_gulag_write_waits(waits, sizeof(waits));
+		CHECK(waits_size == 6, "the waits take %ld bytes", waits_size);
+		at = fake_time;
+		match(TRUE, TRUE);
+		fake_time = at;
+		CHECK(royale_gulag_read_network_state(line, line_size) == line_size &&
+			royale_gulag_read_waits(waits, waits_size) == waits_size, "not read");
+		royale_gulag_take_network_state();
+		CHECK(royale_gulag_wait_seconds(player(0)) == host, "a client shows %ld, the host %ld",
+			royale_gulag_wait_seconds(player(0)), host);
 		return 0;
 	}
 	fprintf(stderr, "no case %s\n", case_name);
