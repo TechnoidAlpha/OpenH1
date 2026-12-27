@@ -96,25 +96,36 @@ def who(fields):
 
 
 def split(lines):
-    """the matches of the lines, each from its start; the pool lines before a match's start are its own"""
+    """the matches of the lines, each from its start; the pool lines before a match's start are its own. A client
+    writes no event, so each of its matches is its pool lines alone"""
     matches = []
     waiting = []
+    hosted = client = None
     for line in lines:
         read = parse(line)
         if not read:
             continue
         tag, fields = read
-        match = matches[-1] if matches else None
         if tag == "event" and fields.get("kind") == "start":
-            matches.append({"events": [fields], "pools": waiting})
+            hosted = {"events": [fields], "pools": waiting}
+            matches.append(hosted)
             waiting = []
+            client = None
         elif tag == "event":
-            if match:
-                match["events"].append(fields)
-        elif not match or (fields.get("do") == "full" and number(fields, "p") < 0 and of_kind(match, "end")):
+            if hosted:
+                hosted["events"].append(fields)
+        elif fields.get("host") == "0":
+            # (the next match: its time starts again, or a pool's last line comes a second time)
+            if client is None or number(fields, "t") < number(client["pools"][-1], "t") or \
+                    any(said.get("do") == fields.get("do") == "most" and said.get("pool") == fields.get("pool")
+                        for said in client["pools"]):
+                client = {"events": [], "pools": []}
+                matches.append(client)
+            client["pools"].append(fields)
+        elif not hosted or (fields.get("do") == "full" and number(fields, "p") < 0 and of_kind(hosted, "end")):
             waiting.append(fields)
         else:
-            match["pools"].append(fields)
+            hosted["pools"].append(fields)
     return matches
 
 
@@ -371,7 +382,7 @@ CHECKERS = {1: check_1, 2: check_2, 3: check_3, 4: check_4, 5: check_5, 6: check
 
 
 def checked(match):
-    return {index: CHECKERS[index](match) for index in CHECKS}
+    return {index: CHECKERS[index](match) if match["events"] else None for index in CHECKS}
 
 
 # ---------- the summary
@@ -504,6 +515,8 @@ def table(match):
 
 
 def summary(match, index, count):
+    if not match["events"]:
+        return "\n".join([f"MATCH {index} of {count}   a client's: its pool lines alone", "", *pool_lines(match)])
     start = match["events"][0]
     ends = of_kind(match, "end")
     lines = [f"MATCH {index} of {count}   seed {start.get('match')}   {start.get('map')}   network {start.get('net')}   "
@@ -680,10 +693,11 @@ def main(arguments=None):
     if options.json:
         Path(options.json).write_text(json.dumps({"matches": [data(match) for _, match in chosen]}, indent=1),
                                       encoding="utf-8")
-    if options.plot:
+    drawn = [match for _, match in chosen if match["events"]]
+    if options.plot and drawn:
         box = tuple(float(value) for value in options.box.split(",")) if options.box else None
         # (one picture: the first of the matches chosen)
-        Path(options.plot).write_text(plot(chosen[0][1], island(), options.picture, box), encoding="utf-8")
+        Path(options.plot).write_text(plot(drawn[0], island(), options.picture, box), encoding="utf-8")
     failed = any(faults for _, match in chosen for faults in checked(match).values())
     return 1 if options.check and failed else 0
 

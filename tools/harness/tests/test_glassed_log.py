@@ -191,6 +191,36 @@ def test_the_pools_words():
                     ["t", "p", "do", "pool", "most", "of", "refused", "damage", "loses", "host"]]
 
 
+def client_pool(t, do, most=5):
+    keys = f"do={do} pool=effect most={most} of=2048" if do == "most" else "do=full pool=effect of=2048"
+    return f"glassed pool: v=1 t={t} p=-1 {keys} refused=0 damage=0 loses=damage host=0"
+
+
+def a_clients():
+    """two matches this machine joined: one with a full pool, the next one's time starting again"""
+    return [client_pool(100, "full"), client_pool(4000, "most"), client_pool(50, "full"), client_pool(3000, "most", 9),
+            client_pool(3600, "most", 7)]
+
+
+def pools_apart(module):
+    """how many pool lines each match has, a hosted one and then the client's three"""
+    return [len(match["pools"]) for match in module.split([*good_match(), *a_clients()])]
+
+
+def test_a_clients_pool_lines(tmp_path, capsys):
+    module = reader()
+    assert pools_apart(module) == [1, 2, 2, 1]
+    log = tmp_path / "halo.log"
+    log.write_text("\n".join(a_clients()), encoding="utf-8")
+    assert module.main([str(log), "--check"]) == 0
+    said = capsys.readouterr().out
+    assert "MATCH 3 of 3   a client's: its pool lines alone" in said and "effect 7 of 2048" in said, said
+
+
+def test_a_clients_lines_taken_for_the_hosts_is_seen():
+    assert pools_apart(reader(('fields.get("host") == "0"', 'fields.get("host") == "2"'))) == [4]
+
+
 PREFIXES = ["halo-linux: {}", "[2026-12-27 10:00:00] {}", '{{"time": "10:00", "message": "{}"}}']
 
 
