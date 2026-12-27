@@ -14,11 +14,13 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from harness import CHECK_FAILED, build, enum_with, function, mutated, read, run, structure  # noqa: E402
 
-CASES = ["record-at-death", "slot-swapped", "build-up", "build-in-and-out", "build-just-back", "build-back-hurt", "build-last-surge", "build-cleared", "build-wash", "each-their-own", "who-burns",
+CASES = ["record-at-death", "slot-swapped", "build-up", "build-no-surges", "build-in-and-out", "build-just-back", "build-back-hurt", "build-last-surge", "build-cleared", "build-wash", "each-their-own", "who-burns",
          "host-only", "plain-status", "royale-as-before"]
 
 # the code taken apart, and the case that must catch each fault
 NEGATIVE_CONTROLS = {
+    # no last surge read as one already started
+    "no-surges-flat": (("last_surge != NONE && tick >= last_surge", "tick >= last_surge"), "build-no-surges"),
     # the same all the way, as before
     "build-flat": (("if (ticks < fire->full_ticks)", "return 1.0f;\n\tif (ticks < fire->full_ticks)"), "build-up"),
     # never more than the whole of the stage's damage

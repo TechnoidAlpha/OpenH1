@@ -74,7 +74,8 @@ static real_vector3d const *global_down3d = &down;
 static boolean network_game_distributed_client(void) { return client; }
 static boolean royale_glassed(void) { return TRUE; }
 static long royale_match_time(void) { return royale_beam.ticks; }
-static long royale_beam_last_surge_start(void) { return LAST_SURGE; }
+static long last_surge = LAST_SURGE;
+static long royale_beam_last_surge_start(void) { return last_surge; }
 static enum royale_player_state royale_player_state(long index) { return states[DATUM_INDEX_TO_ABSOLUTE_INDEX(index)]; }
 static struct player_datum *player_try_and_get(long index) { return &players[DATUM_INDEX_TO_ABSOLUTE_INDEX(index)]; }
 /* (the test's) squads of two: slots 0 and 1, 2 and 3 ... */
@@ -248,6 +249,16 @@ int main(int argc, char **argv)
 		}
 		CHECK(near(ticks / 30.0, 24.7, 0.05), "a full player dead after %.2f s", ticks / 30.0);
 		CHECK(strstr(log_text, "slot 0 in the fire, sweep tick 0\n"), "%s", log_text);
+		return 0;
+	}
+	CASE("build-no-surges")
+	{
+		/* a file with no surges has no last one: the time in the fire counts */
+		last_surge = NONE;
+		world();
+		join(0, 1, TRUE);
+		run_ticks(900);
+		CHECK(share_of(0) == 2.0f, "with no surges, 30 s in: %.3f", share_of(0));
 		return 0;
 	}
 	CASE("build-in-and-out")
