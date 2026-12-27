@@ -2,6 +2,7 @@
 while it is open, fight in pairs in arrival order, a dead fighter's opponent wins, a lone player wins by default after
 the limit (never during a fight), a fight runs out of time, and a player who leaves keeps the line in order."""
 
+import re
 import sys
 from pathlib import Path
 
@@ -11,10 +12,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from harness import CHECK_FAILED, build, constant, enum_with, function, mutated, read, run, structure  # noqa: E402
 
 CASES = ["arrival-order", "once-per-match", "win-by-default", "time-up", "leave", "every-player", "network",
-         "squadmates", "squadmates-alone", "open-rule", "played", "plan"]
+         "squadmates", "squadmates-alone", "open-rule", "played", "plan",
+         "behind-a-fight", "room-empties", "empty-room", "mates-own-clocks", "someone-leaves", "surge-shortens",
+         "closes-mid-wait", "enemy-on-the-last-tick", "paired-past-the-limit", "wait-limits"]
 
 FUNCTIONS = ["royale_gulag_queue_reset", "royale_gulag_queue_enter", "royale_gulag_queue_pop",
              "royale_gulag_queue_take", "royale_gulag_queue_opponent_place", "royale_gulag_queue_plan",
+             "royale_gulag_wait_limits", "royale_gulag_queue_clock", "royale_gulag_queue_let_out",
              "royale_gulag_queue_step", "royale_gulag_queue_side", "royale_gulag_queue_opponent",
              "royale_gulag_queue_place", "royale_gulag_queue_fighter_died", "royale_gulag_queue_leave",
              "royale_gulag_queue_slot_byte", "royale_gulag_queue_write", "royale_gulag_queue_read",
@@ -51,6 +55,33 @@ NEGATIVE_CONTROLS = {
     # (Glassed) the next fight taken to be the first two places', whoever they are
     "plan-by-place": (("fights_before[place] = fights_before[other] = fights++;",
                        "fights_before[place] = place / 2, fights_before[other] = other / 2, fights++;"), "plan"),
+    # (Glassed) a clock that stands still while a fight is on
+    "fight-stops-the-clock": (("*end = MIN(*end, from + clocks->longest);",
+                               "if (queue->fighter[0] != NONE && *end != ROYALE_GULAG_NO_END) (*end)++; "
+                               "*end = MIN(*end, from + clocks->longest);"), "behind-a-fight"),
+    # (Glassed) the ends set again when a fight ends
+    "wait-starts-over": (("queue->fight_ticks = 0;\n\treturn winner;",
+                          "queue->fight_ticks = 0;\n\t{ short at; for (at = 0; at < ROYALE_MAXIMUM_PLAYERS; at++) "
+                          "queue->wait_end[at] = ROYALE_GULAG_NO_END; }\n\treturn winner;"), "room-empties"),
+    "empty-room-ignored": (("*end = MIN(*end, from + clocks->empty);", ";"), "empty-room"),
+    "first-in-line-only": (("if (empty)\n", "if (empty && place == 0)\n"), "mates-own-clocks"),
+    "leave-starts-over": (("queue->waiting[--queue->waiting_count] = NONE;\n\t\tqueue->alone_ticks = 0;",
+                           "queue->waiting[--queue->waiting_count] = NONE;\n\t\tqueue->alone_ticks = 0;\n\t\t"
+                           "for (index = 0; index < ROYALE_MAXIMUM_PLAYERS; index++) queue->wait_end[index] = "
+                           "ROYALE_GULAG_NO_END;"), "someone-leaves"),
+    "limit-lengthens": (("*end = MIN(*end, from + clocks->longest);", "*end = from + clocks->longest;"),
+                        "surge-shortens"),
+    "closed-lets-all-out": (("if (fights_before[place] == NONE &&\n", "if (1 &&\n"), "closes-mid-wait"),
+    "release-first": (("\tif (clocks)\n\t\troyale_gulag_queue_clock(queue, clocks);\n",
+                       "\tif (clocks)\n\t{\n\t\troyale_gulag_queue_clock(queue, clocks);\n"
+                       "\t\troyale_gulag_queue_let_out(queue, clocks->now, event);\n"
+                       "\t\tif (event->type != ROYALE_GULAG_EVENT_NONE)\n\t\t\treturn;\n\t}\n"),
+                      "enemy-on-the-last-tick"),
+    "paired-let-out": (("if (fights_before[place] == NONE &&\n", "if (fights_before[place] != 0x100 &&\n"),
+                       "paired-past-the-limit"),
+    "limits-one-surge-late": (("short surge = MAX(surges_started, 0);", "short surge = MAX(surges_started - 1, 0);"),
+                              "wait-limits"),
+    "closed-ignored": (("if (closed)\n", "if (0)\n"), "wait-limits"),
     # (Glassed) the gulag shut for the endgame as Royale's is
     "glassed-endgame-shut": (("phase == ROYALE_PHASE_PLAY || phase == ROYALE_PHASE_ENDGAME);",
                               "phase == ROYALE_PHASE_PLAY);"), "open-rule"),
@@ -71,13 +102,16 @@ def generated(fault=None):
     code = "\n".join(function(read("port/linux/game/royale_gulag.c"), name) for name in FUNCTIONS)
     if fault:
         code = mutated(code, *fault)
+    defines = "\n".join(re.findall(r"^#define ROYALE_GULAG_\w+.*$", header, re.M))
     players = constant(read("port/linux/game/royale.h") + read("port/linux/include/halo_port_limits.h"),
                        "ROYALE_MAXIMUM_PLAYERS")
-    return (("under_test.inc", f"#define ROYALE_MAXIMUM_PLAYERS {players}\n"
+    return (("under_test.inc", f"#define ROYALE_MAXIMUM_PLAYERS {players}\n{defines}\n"
+             + "#define ROYALE_GLASSED_MAXIMUM_GULAG_WAITS 8\n"
              + enum_with(read("port/linux/game/royale.h"), "ROYALE_PHASE_NONE = -1") + "\n"
              + enum_with(header, "ROYALE_GULAG_EVENT_FIGHT") + "\n"
              + structure(header, "royale_gulag_event") + "\n"
-             + structure(header, "royale_gulag_queue") + "\n" + code),)
+             + structure(header, "royale_gulag_queue") + "\n" + structure(header, "royale_gulag_clocks") + "\n"
+             + code),)
 
 
 @pytest.mark.parametrize("case", CASES)

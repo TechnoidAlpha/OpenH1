@@ -11,7 +11,8 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from harness import CHECK_FAILED, build, constant, enum_with, function, mutated, read, run, structure  # noqa: E402
 
-CASES = ["client-squads", "died-squads", "results-still", "results-royale", "play-default", "results-leave"]
+CASES = ["client-squads", "died-squads", "results-still", "results-royale", "play-default", "results-leave",
+         "client-next", "royale-no-waits"]
 
 # a fault, the case that must catch it, and the check's message it must fail at
 NEGATIVE_CONTROLS = {
@@ -19,6 +20,12 @@ NEGATIVE_CONTROLS = {
     "client-squads-unnoted": (("\tfor (index = 0; index < royale_gulag.queue.waiting_count; index++)\n"
                                "\t\troyale_gulag_note_squad(royale_gulag.queue.waiting[index]);\n", "\n"), "client-squads",
                               "a client has a squadmate as the first one's opponent"),
+    "client-next-unnoted": (("\tfor (index = 0; index < royale_gulag.queue.waiting_count; index++)\n"
+                             "\t\troyale_gulag_note_squad(royale_gulag.queue.waiting[index]);\n", "\n"), "client-next",
+                            "a client's plan is not the host's"),
+    # Royale's line given Glassed's clocks
+    "royale-clocked": (("royale_glassed() ? &clocks : NULL, &event);", "&clocks, &event);"), "royale-no-waits",
+                       "Royale's line clocked"),
     # Royale's line given squads, whose line has none
     "royale-squads-noted": (("if (royale_glassed() && VALID_INDEX(DATUM_INDEX_TO_ABSOLUTE_INDEX(player_index)",
                              "if (VALID_INDEX(DATUM_INDEX_TO_ABSOLUTE_INDEX(player_index)"), "client-squads",
@@ -48,12 +55,13 @@ def generated(fault=None):
     gulag = read("port/linux/game/royale_gulag.c")
     players = constant(royale + read("port/linux/include/halo_port_limits.h"), "ROYALE_MAXIMUM_PLAYERS")
     rules = "\n".join([
-        f"#define ROYALE_MAXIMUM_PLAYERS {players}", *re.findall(r"^#define ROYALE_GULAG_\w+_SECONDS.*$", header, re.M),
+        f"#define ROYALE_MAXIMUM_PLAYERS {players}", *re.findall(r"^#define ROYALE_GULAG_\w+.*$", header, re.M),
         enum_with(royale, "ROYALE_PHASE_NONE = -1"), enum_with(royale, "ROYALE_PLAYER_NONE = -1"),
         enum_with(royale, "ROYALE_BEAM_LINE = 0"),
         enum_with(read("port/linux/game/royale_insertion.h"), "ROYALE_INSERTION_RIDE_GULAG = 0"),
         enum_with(header, "ROYALE_GULAG_EVENT_FIGHT"), structure(header, "royale_gulag_event"),
-        structure(header, "royale_gulag_queue"), structure(royale, "royale_bounds"), structure(royale, "royale_gulag_arena")])
+        structure(header, "royale_gulag_queue"),
+        structure(header, "royale_gulag_clocks"), structure(royale, "royale_bounds"), structure(royale, "royale_gulag_arena")])
     code = "\n".join([
         between(gulag, "/* ---- the line and the arena", "boolean royale_gulag_spawn_point("),
         *(function(gulag, name) for name in ("royale_gulag_player_of_slot", "royale_gulag_write_network_state",

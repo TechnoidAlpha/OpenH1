@@ -57,6 +57,7 @@ void royale_gulag_queue_reset(
 		queue->waiting[index] = NONE;
 		queue->used[index] = FALSE;
 		queue->squad[index] = 0xFF;
+		queue->wait_end[index] = ROYALE_GULAG_NO_END;
 	}
 	queue->waiting_count = 0;
 	queue->fighter[0] = NONE;
@@ -78,6 +79,7 @@ boolean royale_gulag_queue_enter(
 		return FALSE;
 	}
 	queue->used[slot] = TRUE;
+	queue->wait_end[slot] = ROYALE_GULAG_NO_END;
 	queue->waiting[queue->waiting_count++] = player_index;
 	return TRUE;
 }
@@ -158,10 +160,78 @@ void royale_gulag_queue_plan(
 	}
 }
 
+void royale_gulag_wait_limits(
+	struct royale_glassed_config const *glassed,
+	short surges_started,
+	boolean closed,
+	real *longest,
+	real *empty)
+{
+	short surge = MAX(surges_started, 0);
+
+	*longest = ROYALE_GULAG_WAIT_SECONDS;
+	*empty = ROYALE_GULAG_ALONE_SECONDS;
+	/* (the island file's lists, by the surges started; the last holds) */
+	if (glassed && glassed->gulag_wait_count > 0)
+		*longest = glassed->gulag_wait_seconds[MIN(surge, glassed->gulag_wait_count - 1)];
+	if (glassed && glassed->gulag_alone_count > 0)
+		*empty = glassed->gulag_alone_seconds[MIN(surge, glassed->gulag_alone_count - 1)];
+	if (closed)
+	{
+		*longest = *empty = glassed && glassed->gulag_closed_wait_seconds > 0.0f ?
+			glassed->gulag_closed_wait_seconds : ROYALE_GULAG_CLOSED_WAIT_SECONDS;
+	}
+}
+
+/* (Glassed's) each one in line's end brought nearer: by the longest wait, and
+while there is no fight on or to start, by the empty gulag's. This tick is the
+first of the wait, as in Royale's count */
+static void royale_gulag_queue_clock(
+	struct royale_gulag_queue *queue,
+	struct royale_gulag_clocks const *clocks)
+{
+	boolean empty = queue->fighter[0] == NONE && royale_gulag_queue_opponent_place(queue) == NONE;
+	long from = clocks->now - 1;
+	short place;
+
+	for (place = 0; place < queue->waiting_count; place++)
+	{
+		long *end = &queue->wait_end[DATUM_INDEX_TO_ABSOLUTE_INDEX(queue->waiting[place])];
+
+		*end = MIN(*end, from + clocks->longest);
+		if (empty)
+			*end = MIN(*end, from + clocks->empty);
+	}
+}
+
+/* (Glassed's) the first in line with nobody to fight whose end has come goes
+back */
+static void royale_gulag_queue_let_out(
+	struct royale_gulag_queue *queue,
+	long now,
+	struct royale_gulag_event *event)
+{
+	short fights_before[ROYALE_MAXIMUM_PLAYERS];
+	short place;
+
+	royale_gulag_queue_plan(queue, fights_before);
+	for (place = 0; place < queue->waiting_count; place++)
+	{
+		if (fights_before[place] == NONE &&
+			queue->wait_end[DATUM_INDEX_TO_ABSOLUTE_INDEX(queue->waiting[place])] <= now)
+		{
+			event->type = ROYALE_GULAG_EVENT_WIN_BY_DEFAULT;
+			event->player[0] = royale_gulag_queue_take(queue, place);
+			return;
+		}
+	}
+}
+
 void royale_gulag_queue_step(
 	struct royale_gulag_queue *queue,
 	long alone_limit_ticks,
 	long fight_limit_ticks,
+	struct royale_gulag_clocks const *clocks,
 	struct royale_gulag_event *event)
 {
 	short opponent = royale_gulag_queue_opponent_place(queue);
@@ -169,6 +239,8 @@ void royale_gulag_queue_step(
 	event->type = ROYALE_GULAG_EVENT_NONE;
 	event->player[0] = NONE;
 	event->player[1] = NONE;
+	if (clocks)
+		royale_gulag_queue_clock(queue, clocks);
 	if (queue->fighter[0] != NONE)
 	{
 		queue->alone_ticks = 0;
@@ -197,17 +269,24 @@ void royale_gulag_queue_step(
 	/* (alone in line: no one there, in Glassed, but their squadmate) */
 	else if (queue->waiting_count >= 1)
 	{
-		if (++queue->alone_ticks >= alone_limit_ticks)
+		/* (Royale's: one clock, the first's) */
+		if (!clocks)
 		{
-			event->type = ROYALE_GULAG_EVENT_WIN_BY_DEFAULT;
-			event->player[0] = royale_gulag_queue_pop(queue);
-			queue->alone_ticks = 0;
+			if (++queue->alone_ticks >= alone_limit_ticks)
+			{
+				event->type = ROYALE_GULAG_EVENT_WIN_BY_DEFAULT;
+				event->player[0] = royale_gulag_queue_pop(queue);
+				queue->alone_ticks = 0;
+			}
 		}
 	}
 	else
 	{
 		queue->alone_ticks = 0;
 	}
+	/* (Glassed's: nothing else this tick, so one whose time has come goes) */
+	if (clocks && event->type == ROYALE_GULAG_EVENT_NONE)
+		royale_gulag_queue_let_out(queue, clocks->now, event);
 }
 
 short royale_gulag_queue_side(
@@ -380,6 +459,10 @@ static struct
 	arena to have a unit, then redeployed (at once, in the host's
 	postspawn: a client never sees that unit in the arena) */
 	boolean redeploy_on_spawn[ROYALE_MAXIMUM_PLAYERS];
+	/* (by absolute index, the host's) that player's body made this tick */
+	boolean redeployed[ROYALE_MAXIMUM_PLAYERS];
+	/* (by absolute index, the host's) the match tick each came into the line */
+	long entered[ROYALE_MAXIMUM_PLAYERS];
 	/* a client's: the fight's start (match time), and the host's line read
 	but not yet taken (royale_gulag_take_network_state) */
 	long fight_start;
@@ -408,6 +491,7 @@ static struct
 static void royale_gulag_arm_fighters(void);
 static void royale_gulag_face_fighters(void);
 static long royale_gulag_player_of_slot(long slot);
+static void royale_gulag_check_redeployed(void);
 
 /* whole digits at the cursor, no more than the most: FALSE for none or more */
 static boolean royale_gulag_test_number(
@@ -548,6 +632,7 @@ void royale_gulag_start(
 
 	royale_gulag_queue_reset(&royale_gulag.queue);
 	csmemset(royale_gulag.redeploy_on_spawn, 0, sizeof(royale_gulag.redeploy_on_spawn));
+	csmemset(royale_gulag.redeployed, 0, sizeof(royale_gulag.redeployed));
 	csmemset(royale_gulag.faced_unit, 0xFF, sizeof(royale_gulag.faced_unit));
 	royale_gulag.fight_start = 0;
 	royale_gulag.have_received = FALSE;
@@ -648,10 +733,37 @@ static void royale_gulag_walls(
 	}
 }
 
+/* a default winner's new body, made this tick while others may be fighting,
+is out of the arena (seated in their Pelican, or moved) before the objects
+move: the log says so, or that it is not */
+static void royale_gulag_check_redeployed(
+	void)
+{
+	short slot;
+
+	for (slot = 0; slot < ROYALE_MAXIMUM_PLAYERS; slot++)
+	{
+		long unit_index;
+		real_point3d origin;
+
+		if (!royale_gulag.redeployed[slot])
+			continue;
+		royale_gulag.redeployed[slot] = FALSE;
+		unit_index = royale_gulag_living_unit(royale_gulag_player_of_slot(slot));
+		if (unit_index == NONE)
+			continue;
+		object_get_origin(unit_index, &origin);
+		platform_log("royale gulag: slot %d's new body %s the arena before the objects move, match tick %ld", slot,
+			royale_gulag_inside(&origin, 0.0f) ? "still in" : "out of", royale_match_time());
+	}
+}
+
 void royale_gulag_tick(
 	void)
 {
 	struct royale_gulag_event event;
+	struct royale_gulag_clocks clocks;
+	boolean closed = FALSE;
 	short side;
 
 	if (!royale_active())
@@ -693,8 +805,20 @@ void royale_gulag_tick(
 	event.type = ROYALE_GULAG_EVENT_NONE;
 	if (!royale_glassed() || royale_phase() != ROYALE_PHASE_RESULTS)
 	{
+		if (royale_glassed())
+		{
+			real longest;
+			real empty;
+
+			closed = royale_beam_gulag_closed();
+			royale_gulag_wait_limits(royale_glassed_config_get(), royale_beam_surges_started(), closed, &longest,
+				&empty);
+			clocks.now = royale_match_time();
+			clocks.longest = royale_seconds_to_ticks(longest);
+			clocks.empty = royale_seconds_to_ticks(empty);
+		}
 		royale_gulag_queue_step(&royale_gulag.queue, royale_seconds_to_ticks(ROYALE_GULAG_ALONE_SECONDS),
-			royale_seconds_to_ticks(ROYALE_GULAG_FIGHT_SECONDS), &event);
+			royale_seconds_to_ticks(ROYALE_GULAG_FIGHT_SECONDS), royale_glassed() ? &clocks : NULL, &event);
 	}
 	if (event.type != ROYALE_GULAG_EVENT_NONE)
 	{
@@ -718,6 +842,13 @@ void royale_gulag_tick(
 		if (VALID_INDEX(slot, ROYALE_MAXIMUM_PLAYERS))
 			royale_gulag.redeploy_on_spawn[slot] = TRUE;
 		royale_gulag_spawn_fighter(event.player[0]);
+		if (royale_glassed() && VALID_INDEX(slot, ROYALE_MAXIMUM_PLAYERS))
+		{
+			long waited = clocks.now - royale_gulag.entered[slot];
+
+			platform_log("royale gulag: slot %ld waited %ld ticks with nobody to fight (limit %s), back at match tick "
+				"%ld", slot, waited, closed ? "closed" : waited >= clocks.longest ? "long" : "empty", clocks.now);
+		}
 		break;
 	}
 	case ROYALE_GULAG_EVENT_TIME_UP:
@@ -781,6 +912,7 @@ void royale_gulag_tick(
 	{
 		royale_gulag_arm_fighters();
 		royale_gulag_walls();
+		royale_gulag_check_redeployed();
 	}
 }
 
@@ -815,7 +947,10 @@ boolean royale_gulag_player_died(
 		return FALSE;
 	}
 	royale_gulag_note_squad(player_index);
-	return royale_gulag_queue_enter(&royale_gulag.queue, player_index, royale_gulag_open());
+	if (!royale_gulag_queue_enter(&royale_gulag.queue, player_index, royale_gulag_open()))
+		return FALSE;
+	royale_gulag.entered[DATUM_INDEX_TO_ABSOLUTE_INDEX(player_index)] = royale_match_time();
+	return TRUE;
 }
 
 boolean royale_gulag_spawn_point(
@@ -991,6 +1126,7 @@ void royale_gulag_postspawn(
 	if (redeploy)
 	{
 		royale_gulag.redeploy_on_spawn[slot] = FALSE;
+		royale_gulag.redeployed[slot] = royale_gulag_host();
 		royale_gulag_win(player_index);
 	}
 }
