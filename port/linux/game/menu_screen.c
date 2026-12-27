@@ -804,7 +804,7 @@ static char const *const screen_binding_names[] =
 	"lobby.bots", "lobby.bots.shown", "lobby.bots.some", "lobby.bots.locked", "lobby.bots.count.locked", "lobby.skill", "lobby.teams",
 	"lobby.hijack", "lobby.hijack.shown", "lobby.spartan_link", "lobby.spartan_link.shown", "lobby.battle", "lobby.battle.shown",
 	"lobby.scoring", "lobby.scoring.shown",
-	"lobby.status", "lobby.start", "lobby.host", "lobby.host.map", "lobby.host.mp", "lobby.guest", "lobby.access", "lobby.access.shown",
+	"lobby.status", "lobby.start", "lobby.host", "lobby.host.map", "lobby.map.kept", "lobby.host.mp", "lobby.guest", "lobby.access", "lobby.access.shown",
 	"lobby.settings", "lobby.controls", "lobby.waiting",
 	"lobby.team.change", "lobby.invite", "lobby.add", "lobby.chat", "lobby.details", "lobby.card", "lobby.inviting",
 	"lobby.panel.open", "lobby.card.name", "lobby.card.color", "lobby.card.ping", "lobby.card.platform",

@@ -80,6 +80,14 @@ NEGATIVE_CONTROLS = {
     # ... Glassed listed while it is off
     "listed-off": ((HOST, "if (royale_glassed_enabled() && host_game.gametype_count", "if (host_game.gametype_count"),
                    "lists", "off, 5 gametypes"),
+    # ... Duel left out of them
+    "duel-left-out": ((HOST, "if (duel_enabled() && host_game.gametype_count", "if (FALSE && host_game.gametype_count"),
+                      "lists", "Duel on, 5 gametypes"),
+    # ... Duel listed while it is off
+    "duel-listed-off": ((HOST, "if (duel_enabled() && host_game.gametype_count", "if (host_game.gametype_count"),
+                        "lists", "6 gametypes, the third"),
+    # ... Duel taking the maps of the gametype whose place it has
+    "duel-in-glassed-place": ((HOST, "\t\tgametype->glassed = FALSE;\n", ""), "lists", "Duel in Glassed's place"),
     # the playlist not read again as game.glassed changes
     "playlist-not-read-again": ((HOST, " &&\n\t\thost_game.playlist_glassed == royale_glassed_enabled())", ")"), "playlist",
                                 "Glassed on and refused"),
@@ -148,6 +156,23 @@ NEGATIVE_CONTROLS = {
     # ... and on a Legacy server
     "legacy-plays": ((ISLAND, "\tif (legacy)\n\t\treturn _glassed_island_entry_legacy;\n", ""), "rotation",
                      "b30:glassed not refused"),
+    # Duel off played as Slayer
+    "duel-off-plays": ((ISLAND, "\t\tif (!duel_enabled())\n", "\t\tif (FALSE)\n"), "rotation",
+                       "chillout:duel not refused"),
+    # ... and on a Legacy server
+    "duel-legacy-plays": ((ISLAND, "\t\telse if (legacy)\n", "\t\telse if (FALSE)\n"), "rotation",
+                          "chillout:duel not refused"),
+    # ... every gametype refused with it
+    "duel-off-refuses-all": ((ISLAND, " &&\n\t\toptions->mode == _game_mode_duel)", ")"), "rotation", "refused: Duel is"),
+    # ... Duel on teams with it, which is Team Slayer whatever game.duel says
+    "duel-off-refuses-teams": ((ISLAND, " && !variant->universal_variant.teams &&\n\t\toptions->mode == _game_mode_duel",
+                                " &&\n\t\toptions->mode == _game_mode_duel"), "rotation", "chillout:duel_teams"),
+    # ... said over the island's own reason
+    "duel-off-over-island": ((ISLAND, "if (!entry->rejected[0] && variant->game_engine_index", "if (variant->game_engine_index"),
+                             "rotation", "b30:duel not refused"),
+    # the playlist not read again as game.duel changes
+    "playlist-duel-not-read-again": ((HOST, " && host_game.playlist_duel == duel_enabled() &&", " &&"), "playlist",
+                                     "Duel on and refused"),
     # host_map's Glassed on a lobby the PC menus did not set up: the map rule off
     "host-map-unpicked": ((ISLAND, "too) */\n\tglassed_island.picked = TRUE;\n", "too) */\n"), "host-map-first",
                           "a map picked after host_map's Glassed took it"),
@@ -169,6 +194,11 @@ NEGATIVE_CONTROLS = {
     # a Legacy host's lobby set to the island, for Slayer
     "legacy-host": ((HOST, "if (!checked.rejected[0] && checked.island && !glassed_island_variant(&variant, &options))",
                      "if (FALSE)"), "host-map-legacy", "a Legacy game on the island"),
+    # ... for a Duel, in its game and in its lobby
+    "legacy-duel-game-ended": ((HOST, "if (!network_host_game_in_lobby() && !network_standard_hosting() && host_game_entry_duel",
+                                "if (FALSE && host_game_entry_duel"), "host-map-legacy", "a Legacy game ended for Duel"),
+    "legacy-duel-host": ((HOST, "if (!checked.rejected[0] && !network_standard_hosting() && host_game_entry_duel",
+                          "if (FALSE && host_game_entry_duel"), "host-map-legacy", "Duel in a Legacy lobby"),
     # the lobby's words of Slayer
     "kills-said": ((LOBBY, "\tcase _game_mode_glassed:\n", "\tcase NUMBER_OF_GAME_MODES:\n"), "lobby-words",
                    "Glassed's limits"),
@@ -210,6 +240,7 @@ def generated(fault=None):
             "network_host_game_playlist_after", "network_host_game_playlist_try", "network_host_game_lobby_takes",
             "network_host_game_entry_keeps", "network_host_game_variant_kept", "host_game_hosting_any",
             "network_host_game_cooperative", "network_host_game_hosting", "network_host_game_in_lobby", "host_game_entry",
+            "host_game_entry_duel",
             "host_game_apply_limits", "host_game_apply", "host_game_apply_entry", "host_game_apply_limits_to_lobby",
             "network_host_game_playlist", "network_host_game_cancel", "network_host_game_change",
             "host_game_apply_island_again", "network_host_game_lobby_take", "host_game_gametype_glassed", "host_game_map_listed", "host_game_lists_read",
@@ -248,6 +279,14 @@ WIRING = {
     "limits-hidden": (CONTROLS, "host_game_rows_read", "!glassed_island_hosting()", (
         "case _host_game_score_limit:", "case _host_game_time_limit:", "!glassed_island_hosting()",
         "case _host_game_lock_teams:")),
+    # the lobby's MAP, whose arrows and list would change only the map kept for the next gametype
+    "lobby-map-kept": (LOBBY, "pc_menu_lobby_action", 'if (!strncmp(name, "lobby map ", 10) && glassed_island_hosting())', (
+        'if (!strncmp(name, "lobby map ", 10) && glassed_island_hosting())', "return FALSE;",
+        'if (!strcmp(name, "lobby map pick"))', "host_lobby_open_map_picker(", 'if (!strncmp(name, "lobby map ", 10))',
+        "ui_widget_port_multiplayer_map_choose(next)")),
+    # ... and dimmed
+    "lobby-map-dimmed": (LOBBY, "pc_menu_lobby_value", "yes = glassed_island_hosting();", (
+        '!strcmp(name, "lobby.map.kept")', "yes = glassed_island_hosting();")),
     # ... and its MAPS, the chosen gametype's
     "maps-by-gametype": (CONTROLS, "host_entries_read", "network_host_game_gametype_maps(host_menu.gametype,", (
         "network_host_game_gametype_maps(host_menu.gametype, &host_menu.maps)",)),
@@ -291,3 +330,15 @@ def test_wiring(name):
     code = function(source(where), caller)
     assert wired(code, texts), f"{caller} of {where} no longer has {texts}"
     assert not wired(mutated(code, ours, ""), texts), f"the test cannot see {ours} gone from {caller}"
+
+
+def map_choice_faults(text):
+    """the lobby's MAP choice has the binding that dims it"""
+    choice = re.search(r'<choice label="MAP"[^>]*>', text)
+    return not choice or 'dim="lobby.map.kept"' not in choice.group(0)
+
+
+def test_lobby_map_choice_dims():
+    text = source("port/assets/menus/screens/lobby.xml")
+    assert not map_choice_faults(text)
+    assert map_choice_faults(mutated(text, ' dim="lobby.map.kept"', ""))

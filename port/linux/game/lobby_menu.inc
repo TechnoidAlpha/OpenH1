@@ -2241,6 +2241,9 @@ int pc_menu_lobby_value(char const *name, char *value, unsigned long size)
 		yes = controls->start && model->game != NULL;
 	else if (!strcmp(name, "lobby.host.mp"))
 		yes = controls->start && model->game && model->game->variant.game_engine_index != 0;
+	/* (Glassed's map is its gametype's: MAP dimmed, passed over by the focus) */
+	else if (!strcmp(name, "lobby.map.kept"))
+		yes = glassed_island_hosting();
 	else if (!strcmp(name, "lobby.guest"))
 		yes = !(controls->start && model->game != NULL);
 	else if (!strcmp(name, "lobby.access"))
@@ -2315,7 +2318,11 @@ int pc_menu_lobby_action(struct widget_instance *widget, struct event_record *ev
 			return TRUE;
 		return lobby_board_team(widget, controller, (short)(row / rows == 1 ? 1 : 0));
 	}
-	/* (host quick-edit MAP / MODE / ACCESS directly inside the lobby) */
+	/* (host quick-edit MAP / MODE / ACCESS directly inside the lobby; not
+	MAP while the gametype is Glassed, which brings its own: a step would
+	change only the map kept for the next gametype, unseen) */
+	if (!strncmp(name, "lobby map ", 10) && glassed_island_hosting())
+		return FALSE;
 	if (!strcmp(name, "lobby map pick"))
 	{
 		boolean widget_deleted = FALSE;

@@ -347,6 +347,23 @@ void glassed_island_check_entry(
 			entry->map_name, entry->map);
 		break;
 	}
+	/* (Duel as it is written, on any multiplayer map: where it cannot be
+	played, its gametype is plain Slayer too, everyone at once with a pistol) */
+	if (!entry->rejected[0] && variant->game_engine_index == game_engine_slayer && !variant->universal_variant.teams &&
+		options->mode == _game_mode_duel)
+	{
+		if (!duel_enabled())
+		{
+			snprintf(entry->rejected, sizeof(entry->rejected), "%s", halo_server_mode() ?
+				"Duel is off (game.duel = true in config.toml, then restart the server)" :
+				"Duel is off (game.duel = true turns it on)");
+		}
+		else if (legacy)
+		{
+			snprintf(entry->rejected, sizeof(entry->rejected),
+				"Duel is not a Legacy game's (server.game_mode: openh1_60, say)");
+		}
+	}
 }
 
 /* ---------- each frame */

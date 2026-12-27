@@ -52,6 +52,7 @@ is tools/harness/tests/test_host_game.py's.
 #include "network_standard.h"
 #include "network_host_controls.h"
 #include "game_modes.h"
+#include "duel.h"
 #include "royale.h"
 #include "glassed_island.h"
 #include "network_coop.h"
@@ -103,9 +104,10 @@ static struct
 	struct server_rotation playlist;
 	char playlist_text[SERVER_ROTATION_MAXIMUM_TEXT];
 	boolean playlist_read;
-	/* (game.glassed as it was when the playlist was read: it says whether a
-	Glassed entry can be played) */
+	/* (game.glassed and game.duel as they were when the playlist was read:
+	they say whether a Glassed or a Duel entry can be played) */
 	boolean playlist_glassed;
+	boolean playlist_duel;
 	/* its entry played last (NONE: none yet) */
 	long index;
 	/* a change asked for: now or after this game, and the playlist's entry
@@ -597,6 +599,21 @@ static boolean host_game_entry(
 	return TRUE;
 }
 
+/* whether the entry names Duel, free for all as it is written: in a Legacy
+game that is plain Slayer (a map alone keeps the lobby's gametype, whatever
+it is) */
+static boolean host_game_entry_duel(
+	struct server_entry const *entry)
+{
+	struct game_variant variant;
+	struct game_variant_options options;
+	char reason[SERVER_REASON_SIZE];
+
+	return entry->gametype[0] && server_gametype_build(entry->gametype, entry->rules, entry->rule_count, &variant,
+		&options, reason, sizeof(reason)) && variant.game_engine_index == game_engine_slayer &&
+		!variant.universal_variant.teams && options.mode == _game_mode_duel;
+}
+
 /* the lobby's limits set to those asked for (the host's variant and its
 options, the menus' too: network_game_server_variant_options) */
 static void host_game_apply_limits(
@@ -656,6 +673,8 @@ static boolean host_game_apply(
 	glassed_island_check_entry(&checked, &variant, &options);
 	if (!checked.rejected[0] && checked.island && !glassed_island_variant(&variant, &options))
 		snprintf(checked.rejected, sizeof(checked.rejected), "Glassed is not played in a Legacy game");
+	if (!checked.rejected[0] && !network_standard_hosting() && host_game_entry_duel(entry))
+		snprintf(checked.rejected, sizeof(checked.rejected), "Duel is not played in a Legacy game");
 	if (checked.rejected[0])
 	{
 		console_warning("host: %s cannot be played: %s", entry->text, checked.rejected);
@@ -733,7 +752,7 @@ struct server_rotation const *network_host_game_playlist(
 	char const *text = config_string("network.host_playlist");
 	long index;
 
-	if (host_game.playlist_read && !strcmp(text, host_game.playlist_text) &&
+	if (host_game.playlist_read && !strcmp(text, host_game.playlist_text) && host_game.playlist_duel == duel_enabled() &&
 		host_game.playlist_glassed == royale_glassed_enabled())
 		return &host_game.playlist;
 	snprintf(host_game.playlist_text, sizeof(host_game.playlist_text), "%s", text);
@@ -752,6 +771,7 @@ struct server_rotation const *network_host_game_playlist(
 		host_game.index = NONE;
 	host_game.playlist_read = TRUE;
 	host_game.playlist_glassed = royale_glassed_enabled();
+	host_game.playlist_duel = duel_enabled();
 	return &host_game.playlist;
 }
 
@@ -958,6 +978,11 @@ boolean network_host_game_change(
 	if (entry.island && !network_host_game_in_lobby() && !network_standard_hosting())
 	{
 		snprintf(reason, (size_t)reason_size, "Glassed is not played in a Legacy game");
+		return FALSE;
+	}
+	if (!network_host_game_in_lobby() && !network_standard_hosting() && host_game_entry_duel(&entry))
+	{
+		snprintf(reason, (size_t)reason_size, "Duel is not played in a Legacy game");
 		return FALSE;
 	}
 	/* (in the lobby: at once, whenever it was asked for) */
@@ -1479,6 +1504,16 @@ static void host_game_lists_read(
 		snprintf(gametype->name, sizeof(gametype->name), "glassed");
 		host_game_gametype_shown(gametype->name, NULL, 0, gametype->shown, NUMBEROF(gametype->shown));
 		gametype->glassed = TRUE;
+	}
+	/* (and Duel, while game.duel offers it, on the maps every gametype has) */
+	if (duel_enabled() && host_game.gametype_count < MAXIMUM_HOST_GAME_GAMETYPES)
+	{
+		struct host_game_gametype *gametype = &host_game.gametypes[host_game.gametype_count++];
+
+		snprintf(gametype->name, sizeof(gametype->name), "duel");
+		host_game_gametype_shown(gametype->name, NULL, 0, gametype->shown, NUMBEROF(gametype->shown));
+		/* (its place was Glassed's or a saved one's as the list was read before) */
+		gametype->glassed = FALSE;
 	}
 	{
 		static char names[MAXIMUM_HOST_GAME_GAMETYPES][SERVER_GAMETYPE_SIZE];

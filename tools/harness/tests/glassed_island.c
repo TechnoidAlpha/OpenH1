@@ -233,12 +233,13 @@ static boolean server_gametype_build(char const *gametype, struct server_rule co
 	struct game_variant *variant, struct game_variant_options *options, char *reason, long reason_size)
 {
 	short index = !strncmp(gametype, "glassed", 7) || !strcmp(gametype, "saved=ours") ? GLASSED :
-		!strcmp(gametype, "ctf") ? CTF : !strcmp(gametype, "royale") ? ROYALE : !strcmp(gametype, "duel") ? DUEL : SLAYER;
+		!strcmp(gametype, "ctf") ? CTF : !strcmp(gametype, "royale") ? ROYALE : !strncmp(gametype, "duel", 4) ? DUEL : SLAYER;
 
 	*variant = gametypes[index].variant;
 	*options = gametypes[index].options;
-	/* (glassed+teams=1: Slayer's engine with Glassed's mode, on teams) */
-	if (!strcmp(gametype, "glassed_teams"))
+	/* (glassed+teams=1: Slayer's engine with Glassed's mode, on teams; and
+	duel+teams=1) */
+	if (!strcmp(gametype, "glassed_teams") || !strcmp(gametype, "duel_teams"))
 		variant->universal_variant.teams = TRUE;
 	return TRUE;
 }
@@ -769,6 +770,7 @@ int main(int argc, char **argv)
 
 		/* Host Controls' MAPS: the island alone for Glassed, a saved one
 		too, and never for another */
+		duel_on = FALSE;
 		host(1);
 		ui_widget_port_gametype_choose(PICK(SLAYER));
 		count = network_host_game_gametypes(&gametypes);
@@ -789,6 +791,21 @@ int main(int argc, char **argv)
 		count = network_host_game_gametypes(&gametypes);
 		CHECK(count == 4 && !strcmp(gametypes[2].name, "saved=ours"), "off, %d gametypes", count);
 		CHECK(!strcmp(map_names(2), "bloodgulch chillout "), "off, a saved gametype's maps: %s", map_names(2));
+		/* (Duel after Glassed, on every map; and in its place with Glassed
+		off, on every map still) */
+		glassed_on = duel_on = island_here = TRUE;
+		now += HOST_GAME_LISTS_INTERVAL;
+		count = network_host_game_gametypes(&gametypes);
+		CHECK(count == 6 && !strcmp(gametypes[2].name, "glassed") && !strcmp(gametypes[3].name, "duel"),
+			"Duel on, %d gametypes, the fourth %s", count, gametypes[3].name);
+		CHECK(!strcmp(map_names(2), "b30 "), "Duel on, Glassed's maps: %s", map_names(2));
+		CHECK(!strcmp(map_names(3), "bloodgulch chillout "), "Duel's maps: %s", map_names(3));
+		CHECK(!strcmp(map_names(4), "b30 "), "Duel on, a saved Glassed's maps: %s", map_names(4));
+		glassed_on = FALSE;
+		now += HOST_GAME_LISTS_INTERVAL;
+		count = network_host_game_gametypes(&gametypes);
+		CHECK(count == 5 && !strcmp(gametypes[2].name, "duel"), "Duel alone, %d gametypes", count);
+		CHECK(!strcmp(map_names(2), "bloodgulch chillout "), "Duel in Glassed's place, its maps: %s", map_names(2));
 		return 0;
 	}
 	CASE("playlist")
@@ -805,6 +822,16 @@ int main(int argc, char **argv)
 		playlist = network_host_game_playlist();
 		CHECK(!playlist->entries[0].rejected[0], "Glassed on and refused: %s", playlist->entries[0].rejected);
 		CHECK(!playlist->entries[1].rejected[0], "CTF refused: %s", playlist->entries[1].rejected);
+		/* (and as game.duel does) */
+		snprintf(playlist_text, sizeof(playlist_text), "chillout:duel,chillout:ctf");
+		duel_on = FALSE;
+		playlist = network_host_game_playlist();
+		CHECK(strstr(playlist->entries[0].rejected, "game.duel") && !playlist->entries[1].rejected[0], "Duel off and played");
+		duel_on = TRUE;
+		playlist = network_host_game_playlist();
+		CHECK(!playlist->entries[0].rejected[0], "Duel on and refused: %s", playlist->entries[0].rejected);
+		snprintf(playlist_text, sizeof(playlist_text), "b30:glassed,chillout:ctf,chillout:glassed,b30:duel");
+		playlist = network_host_game_playlist();
 		CHECK(playlist->entries[2].rejected[0] && playlist->entries[3].rejected[0], "Glassed or Duel on the wrong map");
 		CHECK(network_host_game_lobby_take(FALSE) && glassed_island_hosting(), "the playlist's Glassed not taken");
 		CHECK(!strcmp(lobby_map(), GLASSED_ISLAND_LEVEL), "the playlist's Glassed on %s", lobby_map());
@@ -943,7 +970,20 @@ int main(int argc, char **argv)
 		server_mode = TRUE;
 		CHECK_REFUSED("b30:glassed", "Legacy");
 		CHECK_PLAYS("bloodgulch:ctf");
+		CHECK_REFUSED("chillout:duel", "Duel is not a Legacy game's");
+		CHECK_PLAYS("chillout:royale");
 		standard = TRUE;
+		CHECK_PLAYS("chillout:duel");
+		/* (Duel off: said, on a server how to start it again) */
+		duel_on = FALSE;
+		CHECK_REFUSED("chillout:duel", "then restart the server");
+		CHECK_PLAYS("chillout:duel_teams");
+		server_mode = FALSE;
+		CHECK_REFUSED("chillout:duel", "game.duel = true turns it on");
+		CHECK_REFUSED("b30:duel", "campaign level");
+		CHECK_PLAYS("chillout:ctf");
+		CHECK_PLAYS("b30:glassed");
+		duel_on = TRUE;
 		island_here = FALSE;
 		CHECK_REFUSED("b30:glassed", "no map b30");
 		return 0;
@@ -960,6 +1000,11 @@ int main(int argc, char **argv)
 		CHECK(!network_host_game_change("b30:duel", _host_game_now, NONE, reason, sizeof(reason)) &&
 			strstr(reason, "campaign level"), "Duel on the island: %s", reason);
 		CHECK_MAP(CHILL_OUT, "a refusal changed the map to %s", lobby_map());
+		duel_on = FALSE;
+		CHECK(!network_host_game_change("bloodgulch:duel", _host_game_now, NONE, reason, sizeof(reason)) &&
+			strstr(reason, "game.duel"), "Duel off: %s", reason);
+		CHECK_MAP(CHILL_OUT, "a refusal changed the map to %s", lobby_map());
+		duel_on = TRUE;
 		CHECK(!network_host_game_change("bloodgulch:glassed", _host_game_now, NONE, reason, sizeof(reason)) &&
 			strstr(reason, "only on The Silent Cartographer"), "Glassed elsewhere: %s", reason);
 		CHECK(network_host_game_change("b30:glassed", _host_game_now, NONE, reason, sizeof(reason)), "refused: %s", reason);
@@ -1015,10 +1060,27 @@ int main(int argc, char **argv)
 		CHECK(!network_host_game_change("b30:glassed", _host_game_now, NONE, reason, sizeof(reason)) &&
 			strstr(reason, "Legacy"), "a Legacy game ended for Glassed: %s", reason);
 		CHECK(!host_game.has_next, "Glassed waits for a Legacy game's end");
+		CHECK(!network_host_game_change("chillout:duel", _host_game_now, NONE, reason, sizeof(reason)) &&
+			strstr(reason, "Duel is not played in a Legacy game") && !host_game.has_next, "a Legacy game ended for Duel: %s",
+			reason);
+		/* (Duel in the lobby, by its name; the lobby's own map and gametype
+		stay, and a map alone is changed whatever the gametype) */
+		test_server.playing = FALSE;
+		logged[0] = 0;
+		CHECK(!network_host_game_change("chillout:duel", _host_game_now, NONE, reason, sizeof(reason)) &&
+			strstr(logged, "Duel is not played in a Legacy game"), "Duel in a Legacy lobby: %s", logged);
+		CHECK_MAP(BLOOD_GULCH, "a refused Duel changed the map to %s", lobby_map());
+		CHECK(network_host_game_change("chillout:duel_teams", _host_game_now, NONE, reason, sizeof(reason)),
+			"Duel on teams refused: %s", reason);
+		CHECK(network_host_game_change("chillout", _host_game_now, NONE, reason, sizeof(reason)), "a map alone refused: %s",
+			reason);
+		test_server.playing = TRUE;
 		CHECK(network_host_game_change("chillout:ctf", _host_game_after, NONE, reason, sizeof(reason)), "refused: %s", reason);
 		standard = TRUE;
 		CHECK(network_host_game_change("b30:glassed", _host_game_after, NONE, reason, sizeof(reason)) && host_game.has_next,
 			"refused in an OpenH1 game: %s", reason);
+		CHECK(network_host_game_change("chillout:duel", _host_game_after, NONE, reason, sizeof(reason)) && host_game.has_next,
+			"Duel refused in an OpenH1 game: %s", reason);
 		return 0;
 	}
 	CASE("lobby-words")

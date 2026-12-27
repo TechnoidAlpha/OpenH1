@@ -16395,6 +16395,10 @@ static struct gametype_option const gametype_options[] =
 	/* (up to 500, for big games: tools/port_settings.py's STRING_INSERTS) */
 	{ "kills_to_win_spinner", _option_long, VARIANT_FIELD(universal_variant.score_to_win), 0, 11,
 		{ 5, 10, 15, 25, 50, 75, 100, 150, 200, 250, 500 } },
+	/* (Duel's, whose score to win counts rounds: the new host screens' alone,
+	host_server_setup_menu.inc) */
+	{ "duel_rounds_spinner", _option_long, VARIANT_FIELD(universal_variant.score_to_win), 0, 8,
+		{ 1, 2, 3, 4, 5, 7, 10, 15 } },
 	/* team options */
 	{ "friendly_fire_spinner", _option_short, OPTIONS_FIELD(friendly_fire), 0, 4,
 		{ _friendly_fire_off, _friendly_fire_on, _friendly_fire_shields_only, _friendly_fire_explosives_only } },
@@ -16592,13 +16596,16 @@ static short gametype_option_shown(struct gametype_option const *option, short o
 	return index >= offered ? 0 : index;
 }
 
-/* whether OK keeps the option's value as it was: one the spinner does not
-offer (Glassed's MODE, a value a file or a server wrote), its spinner left
-where it showed it */
+/* whether OK keeps the option's value as it was: a MODE the spinner does not
+offer (Glassed's or Duel's, Royale's with its setting off), its spinner left
+where it showed it. MODE's alone: another row writes the item it shows, which
+the player saw as they pressed OK */
 static boolean gametype_option_kept(struct gametype_option const *option, short offered, short selected, long value)
 {
 	short index;
 
+	if (strncmp(option->spinner, "oce_mode_spinner", WIDGET_NAME_LENGTH))
+		return FALSE;
 	for (index = 0; index < offered; index++)
 	{
 		if (option->values[index] == value)
@@ -16623,6 +16630,13 @@ static char const *gametype_option_kept_name(struct gametype_option const *optio
 	return NULL;
 }
 
+/* whether a gametype's mode is played free for all alone, on teams plain
+Slayer under its name (game_modes_variant_mode): Glassed's or Duel's */
+static boolean gametype_free_for_all_only(struct game_variant_options const *options)
+{
+	return options->mode == _game_mode_glassed || options->mode == _game_mode_duel;
+}
+
 /* Glassed's squads as the host screens say them (its options'
 glassed_squad: 1 solos, else two) */
 static char const *gametype_glassed_squads_text(long glassed_squad)
@@ -16631,12 +16645,19 @@ static char const *gametype_glassed_squads_text(long glassed_squad)
 }
 
 /* a host screen row's text for an option of Glassed's or Duel's (a kept
-MODE's name, Glassed's squads), FALSE for the screen's own */
+MODE's name, Glassed's squads, Duel's rounds), FALSE for the screen's own */
 static boolean gametype_option_text_ours(struct gametype_option const *option, long value, char *text,
 	unsigned long size)
 {
 	char const *ours = gametype_option_kept_name(option, value);
 
+	/* (the number the match plays to, on the row's list or not: Host
+	Controls' SCORE LIMIT and a server give others; none is no limit) */
+	if (!strncmp(option->spinner, "duel_rounds_spinner", WIDGET_NAME_LENGTH))
+	{
+		snprintf(text, size, value > 0 ? "%ld" : "UNLIMITED", value);
+		return TRUE;
+	}
 	if (!ours && !strncmp(option->spinner, "gl_squad_spinner", WIDGET_NAME_LENGTH))
 		ours = gametype_glassed_squads_text(value);
 	if (!ours)
@@ -16890,10 +16911,13 @@ static boolean gametype_options_save(struct widget_instance *widget)
 	{
 		if (edit_options()->mode == _game_mode_infection)
 			edit_variant()->universal_variant.teams = TRUE;
-		else if (edit_options()->mode == _game_mode_gun_game || edit_options()->mode == _game_mode_royale ||
-			edit_options()->mode == _game_mode_glassed)
+		else if (edit_options()->mode == _game_mode_gun_game || edit_options()->mode == _game_mode_royale)
 			edit_variant()->universal_variant.teams = FALSE;
 	}
+	/* (Glassed's and Duel's too, by whichever screen: TEAM PLAY is on
+	another than MODE) */
+	if (edit_variant()->game_engine_index == game_engine_slayer && gametype_free_for_all_only(edit_options()))
+		edit_variant()->universal_variant.teams = FALSE;
 	return TRUE;
 }
 
