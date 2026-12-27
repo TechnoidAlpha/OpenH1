@@ -539,6 +539,34 @@ static void royale_audio_announcer_borrow(
 	}
 }
 
+/* the beacon tone's name and reach: a test's (HALO_ROYALE_BEACON_TONE=<a
+sound's name>, HALO_ROYALE_BEACON_TONE_REACH=<full within>:<heard to>, a
+network test's run alone), else the mode's */
+static char const *royale_audio_tone_name(
+	void)
+{
+	char const *test = royale_test_setting("HALO_ROYALE_BEACON_TONE");
+
+	return test && test[0] ? test : royale_audio_sound_names[_audio_beacon_tone];
+}
+
+static void royale_audio_tone_reach(
+	real *near_distance,
+	real *far_distance)
+{
+	char const *test = royale_test_setting("HALO_ROYALE_BEACON_TONE_REACH");
+	float near_value = 0.0f;
+	float far_value = 0.0f;
+
+	*near_distance = ROYALE_AUDIO_CALL_NEAR;
+	*far_distance = ROYALE_AUDIO_CALL_REACH;
+	if (test && sscanf(test, "%f:%f", &near_value, &far_value) == 2 && near_value > 0.0f && far_value > near_value)
+	{
+		*near_distance = near_value;
+		*far_distance = far_value;
+	}
+}
+
 /* the beacon tone's reach raised, for the game */
 static void royale_audio_call_take(
 	void)
@@ -552,8 +580,10 @@ static void royale_audio_call_take(
 	royale_audio.call_definition = definition;
 	royale_audio.call_distances[0] = definition->minimum_distance;
 	royale_audio.call_distances[1] = definition->maximum_distance;
-	definition->minimum_distance = ROYALE_AUDIO_CALL_NEAR;
-	definition->maximum_distance = ROYALE_AUDIO_CALL_REACH;
+	royale_audio_tone_reach(&definition->minimum_distance, &definition->maximum_distance);
+	platform_log("royale audio: the beacon tone %s was heard to %.1f, full within %.1f; now %.1f and %.1f",
+		royale_audio_tone_name(), royale_audio.call_distances[1], royale_audio.call_distances[0],
+		definition->maximum_distance, definition->minimum_distance);
 }
 
 static void royale_audio_call_give_back(
@@ -563,7 +593,7 @@ static void royale_audio_call_give_back(
 
 	royale_audio.call_definition = NULL;
 	/* (only into the same map's tags still loaded) */
-	if (!definition || tag_loaded(SOUND_DEFINITION_TAG, royale_audio_sound_names[_audio_beacon_tone]) !=
+	if (!definition || tag_loaded(SOUND_DEFINITION_TAG, royale_audio_tone_name()) !=
 		royale_audio.sounds[_audio_beacon_tone] ||
 		sound_definition_get(royale_audio.sounds[_audio_beacon_tone]) != definition)
 	{
@@ -602,7 +632,8 @@ void royale_audio_start(
 	csmemset(&royale_audio, 0, sizeof(royale_audio));
 	for (index = 0; index < NUMBER_OF_ROYALE_AUDIO_SOUNDS; index++)
 	{
-		royale_audio.sounds[index] = royale_audio_find(SOUND_DEFINITION_TAG, royale_audio_sound_names[index]);
+		royale_audio.sounds[index] = royale_audio_find(SOUND_DEFINITION_TAG, index == _audio_beacon_tone ?
+			royale_audio_tone_name() : royale_audio_sound_names[index]);
 		missing += royale_audio.sounds[index] == NONE;
 	}
 	for (index = 0; index < NUMBER_OF_ROYALE_AUDIO_MUSIC; index++)
