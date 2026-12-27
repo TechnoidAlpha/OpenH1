@@ -1,0 +1,5 @@
+a Glassed island file may have a [fire] table (royale_config.c's
+royale_config_set_fire: the host's fire deals a player more the longer they
+stay in it, and less for a while after a return), which joins the map config's
+hash after the boss when the file has one, so a machine whose file differs is
+told; nothing new is sent for it
