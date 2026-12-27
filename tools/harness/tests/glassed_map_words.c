@@ -74,7 +74,8 @@ static long local_player_get_player_index(short local_player_index) { return 0; 
 static struct player_datum *player_get(long player_index) { return &fake_player; }
 static void object_get_origin(long object_index, real_point3d *origin) { *origin = fake_place; }
 static long hud_get_font_index(void) { return 0; }
-static unsigned long system_milliseconds(void) { return 0; }
+static unsigned long fake_milliseconds;
+static unsigned long system_milliseconds(void) { return fake_milliseconds; }
 static boolean fake_logs;
 static long fake_log_lines, fake_clocks;
 static char fake_log[4][256];
@@ -160,7 +161,8 @@ struct glassed_map_view;
 struct glassed_map_sprite;
 static struct { char text[96]; real x, y, width; short justification; pixel32 color; } fake_text[64];
 static long fake_text_count;
-static struct { struct glassed_map_sprite const *sprite; real x, y, turn; pixel32 color; } fake_sprites[96];
+static struct { struct glassed_map_sprite const *sprite; real x, y, turn, height; pixel32 color; unsigned long alpha; }
+	fake_sprites[96];
 static long fake_sprite_count;
 static struct { struct bitmap_data *bitmap; real x[4], y[4]; pixel32 color; } fake_quads[4096];
 static long fake_quad_count;
@@ -196,6 +198,8 @@ static void glassed_map_sprite_draw(struct glassed_map_sprite const *sprite, rea
 	fake_sprites[fake_sprite_count].y = y;
 	fake_sprites[fake_sprite_count].turn = turn;
 	fake_sprites[fake_sprite_count].color = color & 0xFFFFFF;
+	fake_sprites[fake_sprite_count].height = size;
+	fake_sprites[fake_sprite_count].alpha = color >> 24;
 	fake_sprite_count++;
 }
 static void glassed_map_triangle(struct glassed_map_view const *view, real x, real y, real size)
@@ -1277,8 +1281,8 @@ int main(int argc, char **argv)
 			PLACE(60.0f, 0.0f);
 			CHECK(sprite_at(x, y, &color) == &glassed_map_beacon && color == GLASSED_MAP_BLUE, "a lit beacon in %06X", color);
 			PLACE(0.0f, 0.0f);
-			CHECK(sprite_at(x, y, &color) == &glassed_map_beacon && color == GLASSED_MAP_PALE, "a called beacon in %06X",
-				color);
+			CHECK(sprite_at(x, y, &color) == &glassed_map_beacon && color == GLASSED_MAP_BLUE,
+				"a called beacon in %06X as its beat starts", color);
 			PLACE(-60.0f, 0.0f);
 			CHECK(sprite_at(x, y, &color) == &glassed_map_beacon && color == GLASSED_MAP_GREY,
 				"a beacon the fire took in %06X", color);
@@ -1302,6 +1306,67 @@ int main(int argc, char **argv)
 			CHECK(fake_text[fake_said("POD 1:05")].x < fake_text[fake_said("POD FALLING")].x, "the pods' words swapped");
 			CHECK(fake_times_said("SAM  DOWNED") == 1, "a downed squadmate not said to be");
 		}
+		return 0;
+	}
+	CASE("beacon-beat")
+	{
+		/* a called beacon swells by 35 percent and fades from blue to pale
+		over 1.2 s; a quiet one and one the fire took are still */
+		static unsigned long const times[] = { 0, 300, 600, 900, 1200 };
+		static float const beats[] = { 0.0f, 0.5f, 1.0f, 0.5f, 0.0f };
+		struct glassed_map_layout const *layout = &fake_drawn.layout;
+		real base = 0.0f;
+		real x, y;
+		short time;
+
+		fake_fire(0.0f, 100 * TICKS);
+		fake_input.beacon_count = 3;
+		fake_input.beacon_x[0] = 60.0f;
+		fake_input.beacon_x[1] = 0.0f;
+		fake_input.beacon_x[2] = -60.0f;
+		fake_input.beacon_called[1] = fake_input.beacon_called[2] = TRUE;
+		fake_input.beacon_taken[2] = TRUE;
+		fake_model_make();
+		for (time = 0; time < 5; time++)
+		{
+			long index, quiet = 0, called = 0, taken = 0;
+			real called_height = 0.0f;
+			unsigned long pale = 0;
+
+			fake_milliseconds = times[time];
+			fake_draw(853.0f, 480.0f);
+			for (index = 0; index < fake_sprite_count; index++)
+			{
+				if (fake_sprites[index].sprite != &glassed_map_beacon || fake_sprites[index].x >= layout->map_x1)
+					continue;
+				PLACE(60.0f, 0.0f);
+				if (fabsf(fake_sprites[index].x - x) < 0.5f)
+				{
+					quiet++;
+					base = fake_sprites[index].height;
+				}
+				PLACE(0.0f, 0.0f);
+				if (fabsf(fake_sprites[index].x - x) < 0.5f)
+				{
+					called++;
+					called_height = fake_sprites[index].height;
+					if (fake_sprites[index].color == GLASSED_MAP_PALE)
+						pale = fake_sprites[index].alpha;
+				}
+				PLACE(-60.0f, 0.0f);
+				if (fabsf(fake_sprites[index].x - x) < 0.5f)
+				{
+					taken++;
+					CHECK(fake_sprites[index].color == GLASSED_MAP_GREY && fabsf(fake_sprites[index].height - base) < 0.01f,
+						"a beacon the fire took beats at %lu ms", times[time]);
+				}
+			}
+			CHECK(quiet == 1 && taken == 1, "%ld quiet and %ld taken at %lu ms", quiet, taken, times[time]);
+			CHECK(fabsf(called_height - base * (1.0f + 0.35f * beats[time])) < 0.05f, "a called beacon of height %f at %lu ms",
+				called_height, times[time]);
+			CHECK(fabsf((float)pale - 255.0f * beats[time]) < 2.0f, "a called beacon pale by %lu at %lu ms", pale, times[time]);
+		}
+		fake_milliseconds = 0;
 		return 0;
 	}
 	CASE("prize")

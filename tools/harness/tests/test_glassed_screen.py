@@ -64,8 +64,11 @@ NEGATIVE_CONTROLS = {
     "gulag-always": (("\tif (input->have_gulag)\n", "\tif (1)\n"), "model", "a gulag drawn in a match with none"),
     "gulag-untold": (("model->have_gulag = input->have_gulag;", ";"), "model", "says it has none"),
     # the beacons drawn for a player with no one to call back
-    "beacons-alone": (("input->have_squadmate && index < input->beacon_count", "index < input->beacon_count"), "model",
+    "beacons-alone": (("if (!input->have_squadmate && !input->beacon_called[index])", "if (0)"), "model",
                       "2 beacons drawn for a viewer with no squad-mate"),
+    # ... or a called beacon hidden from them too
+    "called-hidden": (("if (!input->have_squadmate && !input->beacon_called[index])", "if (!input->have_squadmate)"),
+                      "model", "0 beacons drawn for a viewer with no squad-mate"),
     # ... hidden from everyone before the squads are drawn, or shown to solos then
     "lobby-no-beacons": (("return drawn ? mate : !solos;", "return mate;"), "squadmate-had",
                          "no beacons before the squads of two are drawn"),

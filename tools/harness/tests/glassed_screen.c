@@ -524,16 +524,21 @@ int main(int argc, char **argv)
 		CHECK(!model.have_gulag, "the model of a match with no gulag says it has one");
 		for (index = 0; index < model.count; index++)
 			CHECK(model.markers[index].kind != GLASSED_SCREEN_MARKER_GULAG, "a gulag drawn in a match with none");
-		/* a viewer with no squad-mate to call back: no beacons, and the rest
-		as it was */
+		/* a viewer with no squad-mate to call back: the called beacon alone,
+		and the rest as it was */
 		input.have_squadmate = input.have_hunters = FALSE;
 		memset(kinds, 0, sizeof(kinds));
 		glassed_screen_model_make(&input, &model);
 		CHECK(!model.have_squadmate && !model.have_hunters, "the model says there is a squad-mate, or Hunters");
 		for (index = 0; index < model.count; index++)
 			kinds[model.markers[index].kind]++;
-		CHECK(!kinds[GLASSED_SCREEN_MARKER_BEACON], "%d beacons drawn for a viewer with no squad-mate",
+		CHECK(kinds[GLASSED_SCREEN_MARKER_BEACON] == 1, "%d beacons drawn for a viewer with no squad-mate",
 			kinds[GLASSED_SCREEN_MARKER_BEACON]);
+		for (index = 0; index < model.count; index++)
+		{
+			if (model.markers[index].kind == GLASSED_SCREEN_MARKER_BEACON)
+				CHECK(model.markers[index].index == 1, "a quiet beacon drawn for a viewer with no squad-mate");
+		}
 		CHECK(kinds[GLASSED_SCREEN_MARKER_POD] == 3, "%d pods with no beacons", kinds[GLASSED_SCREEN_MARKER_POD]);
 		return 0;
 	}

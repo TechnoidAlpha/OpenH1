@@ -128,7 +128,7 @@ struct glassed_screen_input
 	real ring_margin;
 	real ring_target_margin;
 	/* the beacons, drawn for a viewer with a squad-mate
-	(glassed_screen_has_squadmate) */
+	(glassed_screen_has_squadmate), and for any other where a call is held */
 	boolean have_squadmate;
 	short beacon_count;
 	real beacon_x[GLASSED_SCREEN_MAXIMUM_BEACONS];

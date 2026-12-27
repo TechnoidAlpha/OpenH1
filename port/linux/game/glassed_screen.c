@@ -9,7 +9,7 @@ or watching, never one in the gulag, out or not in the game:
 glassed_screen_squad_shown); the fire's ring point and
 its reach now and at its target (a ring's alone; its sweep done, all of
 the land); each beacon (for a viewer with a squad-mate to bring back:
-glassed_screen_has_squadmate), whether the fire took it, whether a call is held
+glassed_screen_has_squadmate; for any other, one a call is held at), whether the fire took it, whether a call is held
 at it, and whether the viewer's squad's call is spent; the gulag's centre
 and whether it is closed (none with the gametype's GULAG off:
 royale_gulag_played); the pods with their state and seconds to their
@@ -259,11 +259,14 @@ void glassed_screen_model_make(
 		model->target_radius = 0.0f;
 	}
 	/* the beacons: taken by the fire, a call held at one, the squad's call
-	spent; none for a viewer with no squad-mate, who can do nothing at one */
-	for (index = 0; input->have_squadmate && index < input->beacon_count && index < GLASSED_SCREEN_MAXIMUM_BEACONS; index++)
+	spent; for a viewer with no squad-mate, who can do nothing at one, only
+	those a call is held at (where the call's line points) */
+	for (index = 0; index < input->beacon_count && index < GLASSED_SCREEN_MAXIMUM_BEACONS; index++)
 	{
 		short before = model->count;
 
+		if (!input->have_squadmate && !input->beacon_called[index])
+			continue;
 		glassed_screen_add(model, input, GLASSED_SCREEN_MARKER_BEACON, index, input->beacon_x[index],
 			input->beacon_y[index]);
 		if (model->count == before)

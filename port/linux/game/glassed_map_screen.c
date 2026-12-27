@@ -87,6 +87,9 @@ view, the column so wide, in the HUD's units, its words so large */
 #define GLASSED_MAP_YOU 22.0f
 #define GLASSED_MAP_MATE 20.0f
 #define GLASSED_MAP_SPRITE 17.0f
+/* a called beacon's beat, and how much larger it grows at its height */
+#define GLASSED_MAP_BEAT_MILLISECONDS 1200
+#define GLASSED_MAP_BEAT_GROWTH 0.35f
 /* a line's width, a dash and the gap after it, the room about a marker
 that the lines leave */
 #define GLASSED_MAP_LINE_WIDTH 2.0f
@@ -961,6 +964,16 @@ static void glassed_map_names(
 	}
 }
 
+/* where a called beacon is in its beat, 0 to 1 and back over
+GLASSED_MAP_BEAT_MILLISECONDS */
+static real glassed_map_beat(
+	unsigned long milliseconds)
+{
+	real part = (real)(milliseconds % GLASSED_MAP_BEAT_MILLISECONDS) / (real)GLASSED_MAP_BEAT_MILLISECONDS;
+
+	return 0.5f - 0.5f * cosf(2.0f * GLASSED_MAP_PI * part);
+}
+
 /* a marker's own picture, its middle at x, y */
 static void glassed_map_marker(
 	struct glassed_map_view const *view,
@@ -971,6 +984,7 @@ static void glassed_map_marker(
 	real scale = view->layout.scale;
 	real height = GLASSED_MAP_SPRITE * scale;
 	pixel32 color;
+	real beat;
 	real turn;
 	short index;
 
@@ -992,11 +1006,17 @@ static void glassed_map_marker(
 			glassed_map_triangle(view, x, y, GLASSED_MAP_MATE * scale);
 		break;
 	case GLASSED_SCREEN_MARKER_BEACON:
-		color = glassed_map_color(view, TEST_FLAG(marker->flags, GLASSED_SCREEN_BEACON_CALLED_BIT) ? GLASSED_MAP_PALE :
-			GLASSED_MAP_BLUE, 1.0f);
+		color = glassed_map_color(view, GLASSED_MAP_BLUE, 1.0f);
+		beat = 0.0f;
 		if (TEST_FLAG(marker->flags, GLASSED_SCREEN_BEACON_TAKEN_BIT))
 			color = glassed_map_color(view, GLASSED_MAP_GREY, 0.8f);
+		else if (TEST_FLAG(marker->flags, GLASSED_SCREEN_BEACON_CALLED_BIT))
+			beat = glassed_map_beat(system_milliseconds());
+		/* (a called beacon swells, and fades from blue to pale and back) */
+		height *= 1.0f + GLASSED_MAP_BEAT_GROWTH * beat;
 		glassed_map_sprite_draw(&glassed_map_beacon, x, y, height, 0.0f, color);
+		if (beat > 0.0f)
+			glassed_map_sprite_draw(&glassed_map_beacon, x, y, height, 0.0f, glassed_map_color(view, GLASSED_MAP_PALE, beat));
 		break;
 	case GLASSED_SCREEN_MARKER_GULAG:
 		if (!TEST_FLAG(marker->flags, GLASSED_SCREEN_GULAG_CLOSED_BIT))
