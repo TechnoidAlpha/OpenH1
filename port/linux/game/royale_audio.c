@@ -8,9 +8,12 @@ Everything here is the map's own sounds (b30's, Silent Cartographer's):
   as the first squads land;
 - the final few squads (ENDGAME): the level's driving music
   (levels\b30\music\b30_05);
-- a call for a Pelican held at a beacon (Glassed): the level's control-panel
-  tone (sound\sfx\impulse\panel\activate_panel) at the beacon, its reach
-  raised for the game and given back after;
+- a call for a Pelican held at a beacon (Glassed): the Banshee's trail
+  (sound\sfx\vehicles\banshee_contrail, which nothing on the island plays:
+  a steady whine, most of it between 500 and 1500 Hz, over the fire's
+  rumble) at the beacon, one long sound kept while the call is held and
+  faded out when it stops, its reach raised for the game and given back
+  after;
 - the win (RESULTS): the level's extraction music
   (sound\sinomatixx_music\b30_extraction_music);
 - the announcer (sound\dialog\multiplayer1\...): a squad wiped, the final
@@ -31,11 +34,14 @@ player hears the same thing. Nothing here changes a rule. */
 #include "scenario/scenario.h"
 #include "sound/game_sound.h"
 #include "sound/sound_definitions.h"
+#include "sound/sound_manager.h"
 #include "tag_files/tag_groups.h"
 #include "royale_audio.h"
 #include "royale.h"
 
 void platform_log(char const *format, ...);
+/* (sound_manager.c's) whether a sound is still going */
+boolean sound_try_and_get(long sound_index);
 /* the port's zlib (world_sdf.c's) */
 int z_uncompress(unsigned char *destination, unsigned long *destination_size, const unsigned char *source,
 	unsigned long source_size);
@@ -74,8 +80,10 @@ static char const *const royale_audio_sound_names[NUMBER_OF_ROYALE_AUDIO_SOUNDS]
 	/* (two squads left: the last minute's call) */
 	"sound\\dialog\\multiplayer1\\one_minute_to_win",
 	"sound\\dialog\\multiplayer1\\game_over",
-	/* (a panel's: loud, low, swelling and falling; 1.1 s) */
-	"sound\\sfx\\impulse\\panel\\activate_panel",
+	/* (the Banshee's trail: a steady whine, 5 s, most of it between 500 and
+	1500 Hz. The panel's tone before it was nearly all under 100 Hz, where
+	the fire's rumble is, and was lost in it) */
+	"sound\\sfx\\vehicles\\banshee_contrail",
 };
 
 static char const *const royale_audio_music_names[NUMBER_OF_ROYALE_AUDIO_MUSIC] =
@@ -97,9 +105,32 @@ this long after the first ends */
 #define ROYALE_AUDIO_VOICE_SCALE 1.0f
 #define ROYALE_AUDIO_MUSIC_GAIN 1.0f
 /* the beacon tone's reach (world units): full loudness within the first,
-heard out to the second (the sound's class gives it 5) */
-#define ROYALE_AUDIO_CALL_NEAR 8.0f
+falling as that over the distance past it, heard out to the second (the
+sound's own are 10 and 40) */
+#define ROYALE_AUDIO_CALL_NEAR 15.0f
 #define ROYALE_AUDIO_CALL_REACH 60.0f
+/* the beacons a tone can sound at (glassed_screen.h's), and how long a
+beacon's tone is kept after a call's last pulse there (a pulse comes every
+GLASSED_SCREEN_CALL_PULSE_TICKS, 36, while the call is held) */
+#define ROYALE_AUDIO_CALL_BEACONS 8
+#define ROYALE_AUDIO_CALL_KEEP_TICKS 45
+
+/* a beacon's tone: whether one was started and not yet ended, its sound, and
+the tick of the call's last pulse */
+struct royale_audio_call_tone
+{
+	boolean ringing;
+	long sound;
+	long last;
+};
+
+/* what a tick does with a beacon's tone */
+enum
+{
+	_royale_audio_call_tone_keep = 0,
+	_royale_audio_call_tone_start,
+	_royale_audio_call_tone_stop,
+};
 
 /* ---------- the module's state */
 
@@ -121,6 +152,8 @@ static struct
 	/* the beacon tone's own reach, while a game has it raised (NULL: not) */
 	struct sound_definition *call_definition;
 	real call_distances[2];
+	/* each beacon's tone */
+	struct royale_audio_call_tone call_tones[ROYALE_AUDIO_CALL_BEACONS];
 } royale_audio;
 
 enum
@@ -229,9 +262,17 @@ static void royale_audio_stop_all(
 	void)
 {
 	short music;
+	short beacon;
 
 	for (music = 0; music < NUMBER_OF_ROYALE_AUDIO_MUSIC; music++)
 		royale_audio_music_stop(music);
+	/* (a call's tone still going: a sound that has ended is passed over) */
+	for (beacon = 0; beacon < ROYALE_AUDIO_CALL_BEACONS; beacon++)
+	{
+		if (royale_audio.call_tones[beacon].ringing)
+			sound_stop_impulse(royale_audio.call_tones[beacon].sound);
+		royale_audio.call_tones[beacon].ringing = FALSE;
+	}
 }
 
 
@@ -573,20 +614,87 @@ static void royale_audio_call_give_back(
 	definition->maximum_distance = royale_audio.call_distances[1];
 }
 
+/* a called beacon's tone is one long sound, kept up by the call's pulses:
+what a tick does with it. A pulse (the call is still held, at tick now)
+starts the sound if none is going there, and otherwise only keeps it. With
+no pulse for ROYALE_AUDIO_CALL_KEEP_TICKS the call is over, held to its end
+or let go, and a sound still going is to be faded out; one that has played
+out is only forgotten. playing: the tone's sound is still going */
+static short royale_audio_call_tone_step(
+	struct royale_audio_call_tone *tone,
+	long now,
+	boolean pulse,
+	boolean playing)
+{
+	if (pulse)
+	{
+		tone->last = now;
+		if (tone->ringing && playing)
+			return _royale_audio_call_tone_keep;
+		tone->ringing = TRUE;
+		return _royale_audio_call_tone_start;
+	}
+	if (!tone->ringing)
+		return _royale_audio_call_tone_keep;
+	if (!playing)
+	{
+		tone->ringing = FALSE;
+		return _royale_audio_call_tone_keep;
+	}
+	if (now >= tone->last && now - tone->last <= ROYALE_AUDIO_CALL_KEEP_TICKS)
+		return _royale_audio_call_tone_keep;
+	tone->ringing = FALSE;
+	return _royale_audio_call_tone_stop;
+}
+
+/* each tick: a beacon's tone whose call has stopped is faded out */
+static void royale_audio_call_tick(
+	void)
+{
+	long now = royale_match_time();
+	short beacon;
+
+	for (beacon = 0; beacon < ROYALE_AUDIO_CALL_BEACONS; beacon++)
+	{
+		struct royale_audio_call_tone *tone = &royale_audio.call_tones[beacon];
+
+		if (royale_audio_call_tone_step(tone, now, FALSE, tone->ringing && sound_try_and_get(tone->sound)) ==
+			_royale_audio_call_tone_stop)
+		{
+			sound_stop_impulse(tone->sound);
+			platform_log("royale audio: t%ld the call's tone at beacon %d stops", now, beacon);
+		}
+	}
+}
+
 /* ---------- public code */
 
 void royale_audio_beacon_tone(
+	short beacon,
 	real_point3d const *position)
 {
+	struct royale_audio_call_tone *tone;
 	struct sound_location location;
+	long now;
 
-	if (!royale_audio.started || royale_audio.sounds[_audio_beacon_tone] == NONE)
+	if (!royale_audio.started || royale_audio.sounds[_audio_beacon_tone] == NONE || beacon < 0 ||
+		beacon >= ROYALE_AUDIO_CALL_BEACONS)
+	{
 		return;
+	}
+	tone = &royale_audio.call_tones[beacon];
+	now = royale_match_time();
+	if (royale_audio_call_tone_step(tone, now, TRUE, tone->ringing && sound_try_and_get(tone->sound)) !=
+		_royale_audio_call_tone_start)
+	{
+		return;
+	}
 	location.position = *position;
 	location.forward = *global_up3d;
 	location.translational_velocity = *global_zero_vector3d;
 	scenario_location_from_point(&location.game_location, position);
-	unattached_impulse_sound_new(royale_audio.sounds[_audio_beacon_tone], &location, 1.0f);
+	tone->sound = unattached_impulse_sound_new(royale_audio.sounds[_audio_beacon_tone], &location, 1.0f);
+	platform_log("royale audio: t%ld the call's tone at beacon %d starts", now, beacon);
 }
 
 void royale_audio_start(
@@ -649,6 +757,7 @@ void royale_audio_tick(
 
 	if (!royale_audio.started || !royale_active())
 		return;
+	royale_audio_call_tick();
 	phase = royale_phase();
 	phase_time = royale_phase_time();
 	squads_alive = royale_squads_alive();

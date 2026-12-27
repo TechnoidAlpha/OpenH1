@@ -261,7 +261,8 @@ boolean glassed_screen_pod_arrow_shown(short local_player_index, short pod, real
 
 /* ---------- the beacon calls */
 
-/* a tone at a beacon at most this often while a call is held there; a call's
+/* a tone's pulse at a beacon this often while a call is held there
+(royale_audio.c keeps one long sound up by them); a call's
 line once, after it has been held this long, and only if its squad's last
 line was this long ago; a call held this far past its whole hold is stale (a
 client whose host has gone quiet) and sounds no tone */
