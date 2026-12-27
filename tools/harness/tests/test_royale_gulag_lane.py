@@ -12,10 +12,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from harness import CHECK_FAILED, build, constant, enum_with, function, mutated, read, run, structure  # noqa: E402
 
 CASES = ["client-squads", "died-squads", "results-still", "results-royale", "play-default", "results-leave",
-         "client-next", "royale-no-waits", "client-wait", "told"]
+         "client-next", "royale-no-waits", "client-wait", "told", "tick-hands"]
 
 # a fault, the case that must catch it, and the check's message it must fail at
 NEGATIVE_CONTROLS = {
+    # the wait rule not handed the surges started, or that the gulag has closed
+    "surges-unhanded": (("royale_beam_surges_started(), closed, &longest,", "0, closed, &longest,"), "tick-hands",
+                        "with two surges started"),
+    "closing-unhanded": (("royale_beam_surges_started(), closed, &longest,", "royale_beam_surges_started(), FALSE, &longest,"),
+                         "tick-hands", "with the gulag closed"),
     # the squads left as the network's read has them, none given: the host alone knows
     "client-squads-unnoted": (("\tfor (index = 0; index < royale_gulag.queue.waiting_count; index++)\n"
                                "\t\troyale_gulag_note_squad(royale_gulag.queue.waiting[index]);\n", "\n"), "client-squads",

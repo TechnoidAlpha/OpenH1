@@ -45,7 +45,7 @@ static enum royale_phase fake_phase;
 static long fake_time;
 static short fake_squads[PLAYERS];
 static long fake_spawns[PLAYERS];
-static struct royale_glassed_config const fake_ring = { ROYALE_BEAM_RING, 3 };
+static struct royale_glassed_config fake_ring = { ROYALE_BEAM_RING, 3 };
 
 /* a player's datum index: an identifier over their slot */
 static long player(long slot) { return (long)((0x101 + slot) << 16 | slot); }
@@ -60,7 +60,8 @@ static long royale_seconds_to_ticks(real seconds) { return (long)(seconds * TICK
 static struct royale_glassed_config const *royale_glassed_config_get(void) { return fake_glassed ? &fake_ring : NULL; }
 static boolean fake_closed;
 static boolean royale_beam_gulag_closed(void) { return fake_closed; }
-static short royale_beam_surges_started(void) { return 0; }
+static short fake_surges;
+static short royale_beam_surges_started(void) { return fake_surges; }
 static char const *royale_test_setting(char const *name) { return NULL; }
 static short royale_squad_of(long player_index) { return fake_squads[slot_of(player_index)]; }
 static enum royale_player_state royale_player_state(long player_index) { return ROYALE_PLAYER_GULAG; }
@@ -348,6 +349,27 @@ int main(int argc, char **argv)
 			ticks(21 * TICKS_PER_SECOND);
 			CHECK(strstr(told, slot ? "limit 0 closed;" : "limit 0 empty;"), "%s: %s", slot ? "closed" : "empty", told);
 		}
+		return 0;
+	}
+	CASE("tick-hands")
+	{
+		/* one alone with two surges started is held that far down the island
+		file's list, and once the gulag closes by its closed wait */
+		fake_ring.gulag_alone_count = 3;
+		fake_ring.gulag_alone_seconds[0] = 20.0f;
+		fake_ring.gulag_alone_seconds[1] = 15.0f;
+		fake_ring.gulag_alone_seconds[2] = 10.0f;
+		fake_ring.gulag_closed_wait_seconds = 4.0f;
+		fake_surges = 2;
+		match(FALSE, TRUE);
+		royale_gulag_player_died(player(0), NONE);
+		ticks(1);
+		CHECK(royale_gulag.queue.wait_end[0] == fake_time - 1 + 10 * TICKS_PER_SECOND,
+			"with two surges started the wait ends %ld ticks on", royale_gulag.queue.wait_end[0] - fake_time);
+		fake_closed = TRUE;
+		ticks(1);
+		CHECK(royale_gulag.queue.wait_end[0] == fake_time - 1 + 4 * TICKS_PER_SECOND,
+			"with the gulag closed the wait ends %ld ticks on", royale_gulag.queue.wait_end[0] - fake_time);
 		return 0;
 	}
 	CASE("client-wait")

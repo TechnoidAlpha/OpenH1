@@ -91,7 +91,8 @@ weapon. The start kit goes to a unit of the lobby or the drop, again to one
 that fell out of its Pelican with none; a gulag fighter's and a gulag
 winner's weapons, and a redeployed one's, are theirs (a rider keeps what
 they hold: a winner comes down with the gulag's pistol and the rounds left
-in it) */
+in it). That is Royale's: Glassed owes every way back the start kit
+(royale_loot_owe_kit) */
 short royale_loot_kit_action(short phase, short state, boolean kitted, boolean armed);
 
 /* the lobby's and the drop's sweep: a loose item is the map's own (deleted)

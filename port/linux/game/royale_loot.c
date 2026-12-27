@@ -264,7 +264,8 @@ short royale_loot_kit_action(
 	boolean kitted,
 	boolean armed)
 {
-	/* (the gulag gives its own, and a winner keeps it) */
+	/* (the gulag gives its own, and in Royale a winner keeps it: Glassed owes
+	them the start kit, royale_loot_owe_kit) */
 	if (state == ROYALE_PLAYER_GULAG)
 		return kitted ? ROYALE_LOOT_KIT_LEAVE : ROYALE_LOOT_KIT_KEEP;
 	if (!kitted)
