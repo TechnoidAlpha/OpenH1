@@ -9,7 +9,8 @@ their squad always drawn, first, with them on; no enemies of the Covenant until 
 until that player hurts one; a hit between the two sides' AI a share of its damage; the fight started by a player on
 the ground within the radius; their test's switch strict. The Covenant's sight test's switch strict; a guard's squad told of
 an enemy player on the ground near it in its clear sight, not yet acknowledged, and of no other. The boss: its test's
-switch strict; the prize placed only once every unit is dead, and once; the feed's line only for the boss's fall, and
+switch strict; the prize placed only once every unit is dead, once, and never when the fire took the last; a client's
+reading of a fall by the fire; the feed's line only for the boss's fall, and
 once, and on a client not for a fall already in the first state it takes (a late joiner's); its killer the latest
 player's hit just before the death. The drops: a weapon's rounds never past the loot's nor
 what it held, a battery at least half used, a type of grenade one at most."""
@@ -25,14 +26,15 @@ from harness import CHECK_FAILED, build, function, mutated, read, run  # noqa: E
 
 CASES = ["names", "strict", "bounds", "none", "kill", "kill_bounds", "teams", "team_slots", "off", "squads_draw", "squads_wanted",
          "bot_fight", "squads_forced", "bot_marines", "marines_enemy", "marines_damage", "marines_start", "marines_test", "sight_test", "sight_tell", "sight_in_front", "boxes_out",
-         "boss_test", "boss_prize", "boss_feed", "boss_feed_taken", "boss_killer", "drops"]
+         "boss_test", "boss_prize", "boss_fire_took", "boss_feed", "boss_feed_taken", "boss_killer", "drops"]
 
 # the interface the cases call, and the helpers it calls
 FUNCTIONS = ["glassed_ai_test_parse", "glassed_ai_kill_parse", "glassed_ai_player_team", "glassed_ai_squads_wanted", "glassed_ai_squads_draw",
              "glassed_ai_bot_may_fight", "glassed_ai_provoked", "glassed_ai_marines_enemy", "glassed_ai_marines_damage",
              "glassed_ai_marines_start", "glassed_ai_marines_test_parse",
              "glassed_ai_sight_test_parse", "glassed_ai_sight_tell", "glassed_ai_sight_in_front", "glassed_ai_boxes_out",
-             "glassed_ai_boss_test_parse", "glassed_ai_boss_prize_due", "glassed_ai_boss_feed_due", "glassed_ai_boss_feed_taken",
+             "glassed_ai_boss_test_parse", "glassed_ai_boss_prize_due", "glassed_ai_boss_fire_took",
+             "glassed_ai_boss_feed_due", "glassed_ai_boss_feed_taken",
              "glassed_ai_boss_killer",
              "glassed_ai_drop_rounds", "glassed_ai_drop_age", "glassed_ai_drop_grenades"]
 HELPERS = ["glassed_ai_rules_name_character", "glassed_ai_rules_seconds", "glassed_ai_rules_field"]
@@ -159,11 +161,21 @@ NEGATIVE_CONTROLS = {
     # the boss test's second 0 taken: a stand at second -1
     "boss-test-second-zero": ((" || *value ||\n\t\ttest.second < 1)", " || *value)"), "boss_test", "second 0 taken"),
     # the prize placed while one Hunter lives
-    "prize-while-one-lives": (("return count > 0 && dead >= count && !placed;", "return count > 0 && dead > 0 && !placed;"),
+    "prize-while-one-lives": (("return count > 0 && dead >= count && !placed && !fire;",
+                               "return count > 0 && dead > 0 && !placed && !fire;"),
                               "boss_prize", "a prize placed while one Hunter lives"),
     # the prize placed twice
-    "prize-twice": (("return count > 0 && dead >= count && !placed;", "return count > 0 && dead >= count;"), "boss_prize",
-                    "a prize placed twice"),
+    "prize-twice": (("return count > 0 && dead >= count && !placed && !fire;", "return count > 0 && dead >= count && !fire;"),
+                    "boss_prize", "a prize placed twice"),
+    # a prize in the burnt ground, for a boss no player ended
+    "prize-anyway": (("dead >= count && !placed && !fire;", "dead >= count && !placed;"), "boss_prize",
+                     "a prize placed when the fire took the last Hunter"),
+    # (a client's) the prize not looked at: a fall off a cliff, which leaves one, told as the fire's
+    "fire-prize-unasked": (("return down && killer == NONE && prize == NONE;", "return down && killer == NONE;"),
+                           "boss_fire_took", "a fall that left a prize read as the fire's"),
+    # (a client's) the killer not looked at
+    "fire-killer-unasked": (("return down && killer == NONE && prize == NONE;", "return down && prize == NONE;"),
+                            "boss_fire_took", "a player's kill read as the fire's"),
     # a feed line for an ordinary AI kill
     "feed-ordinary-kill": (("return boss && count > 0 && dead >= count && !told;",
                             "return (!boss || (count > 0 && dead >= count)) && !told;"), "boss_feed",

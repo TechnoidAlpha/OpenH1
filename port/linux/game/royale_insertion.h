@@ -4,7 +4,9 @@ In the INSERTION phase Pelicans fly straight paths across the map, each from
 a direction drawn from the game's seeded random, at the map's drop height,
 with squads aboard in their troop bays. A player jumps out with jump (or by
 leaving the seat) whenever they like over the play area; anyone still aboard
-when their Pelican leaves the play area is put out. Spartans fall with no
+when their Pelican leaves the play area is put out (in a Glassed game, whose
+play area reaches out to sea, at the last point of the ride over land, and
+straight down). Spartans fall with no
 parachute: while FALLING a player steers in the air and takes no falling
 damage, and lands with a heavy impact (screen shake, dust).
 
@@ -123,6 +125,9 @@ next surge, before the spot farthest ahead is taken */
 more than the drop within the reach of it (world units) */
 #define ROYALE_INSERTION_STEADY_DROP 3.0f
 #define ROYALE_INSERTION_STEADY_REACH 4.0f
+/* (Glassed's drop) land is ground above this: the sea lies at 0, and its bed,
+under it, stops a ray from above as land does (world units) */
+#define ROYALE_INSERTION_SEA_LEVEL 0.0f
 /* (Glassed's ride back) a rider still aboard is put out this far past the
 spot (world units) */
 #define ROYALE_INSERTION_RIDE_PAST 1.0f
@@ -143,6 +148,9 @@ short royale_insertion_ring_spot_steady(real const *margins, boolean const *stea
 of the ground found around it (count heights, -REAL_MAX where none) lower
 than its own by more than ROYALE_INSERTION_STEADY_DROP */
 boolean royale_insertion_spot_steady(real ground, real const *around, short count);
+/* (Glassed's drop) whether a point is dry, steady land: its ground and all the
+ground found around it above the sea, and steady (as above) */
+boolean royale_insertion_spot_dry(real ground, real const *around, short count);
 
 /* a path across the play area: from a direction drawn from *seed, through a
 point near its middle, beyond its edges by the margin, at height */

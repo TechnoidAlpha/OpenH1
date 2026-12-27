@@ -15,8 +15,8 @@ never a turret's or a passenger's, as in Halo 2. The reach is about Halo 2's
 side of a seat entered from a side, and a vehicle moving past is boarded,
 as long as it is not too fast or coming at the jacker (vehicle_hijack.h's
 VEHICLE_HIJACK_MAXIMUM_SPEED, VEHICLE_HIJACK_WALK_SPEED). An enemy is
-another team's (free for all: anyone else's; the campaign: the Covenant's,
-never a marine or another player).
+another team's (free for all: anyone else's, but never a squad-mate's in a
+Glassed game; the campaign: the Covenant's, never a marine or another player).
 
 The vault lands where the seat is when it comes down: its landing is kept
 in the vehicle's frame, and the jacker holds on there, moving with it, until
@@ -114,6 +114,7 @@ let go.
 #include "infection.h"
 #include "network_hijack.h"
 #include "network_standard.h"
+#include "royale.h"
 #include "vehicle_hijack.h"
 
 /* network_game_globals.c's */
@@ -493,7 +494,9 @@ static boolean vehicle_hijack_seat_offered_to_unit(
 	struct vehicle_hijack_seat_facts facts;
 
 	facts.rule = network_standard_vehicle_hijack();
-	facts.enemy = game_team_is_enemy(unit->object.owner_team_index, rider->object.owner_team_index);
+	/* (a Glassed game's squad-mates are on teams of their own, and no enemies) */
+	facts.enemy = game_team_is_enemy(unit->object.owner_team_index, rider->object.owner_team_index) &&
+		!royale_glassed_mates(unit->unit.player_index, rider->unit.player_index);
 	facts.rider_alive = !TEST_FLAG(rider->object.damage_flags, _object_dead_bit) &&
 		rider->object.type == _object_type_biped;
 	facts.opence = vehicle_hijack_player_is_opence(unit->unit.player_index) ||

@@ -81,6 +81,9 @@ boolean royale_squad_alive(short squad);
 long royale_squad_member(short squad, short seat);
 /* the other player of the player's squad, NONE if none */
 long royale_squadmate_of(long player_index);
+/* (Glassed's) two players of one squad: they share a vehicle's seats, and
+neither hijacks the other (units.c, vehicle_hijack.c) */
+boolean royale_glassed_mates(long player_index, long other_index);
 /* squads with a player in the game, and those still alive */
 short royale_squad_count(void);
 short royale_squads_alive(void);

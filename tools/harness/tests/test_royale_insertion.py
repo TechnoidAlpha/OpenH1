@@ -1,7 +1,8 @@
 """Royale's insertion (port/linux/game/royale_insertion.c): the Pelicans' paths from seeded random directions across
 the play area, their jump windows (and a Pelican over the play area, as a client tells one), air control in the free fall, the landing rule, and the redeploy's safe area.
 Glassed's rides back: a second ride flying the same way as one that came in less than the gap before comes in behind it,
-its path begun further out."""
+its path begun further out. Glassed's drop: whoever is still aboard is put out at the last point of the ride over dry,
+steady land, on each of the island file's flights either way, and falls straight down."""
 import re
 import sys
 from pathlib import Path
@@ -9,11 +10,12 @@ from pathlib import Path
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from harness import CHECK_FAILED, build, function, mutated, read, run
+from harness import CHECK_FAILED, build, function, mutated, read, run, structure
 
 CASES = ['crosses', 'seeded', 'point', 'window', 'air', 'landed', 'landed-ground', 'spent', 'hopper',
          'steady', 'safe', 'ring-spot',
-         'ring-spot-steady', 'spot-steady', 'ride-path', 'ride-window', 'ride-start', 'over']
+         'ring-spot-steady', 'spot-steady', 'ride-path', 'ride-window', 'ride-start', 'over', 'spot-dry',
+         'leave-over-land', 'put-out']
 FUNCTIONS = ['path_length', 'line_box2d', 'royale_insertion_path_draw', 'royale_insertion_path_speed',
              'royale_insertion_path_point', 'royale_insertion_path_window', 'royale_insertion_air_control',
              'royale_insertion_landed', 'royale_insertion_landed_on_ground', 'royale_insertion_fall_spent',
@@ -21,7 +23,8 @@ FUNCTIONS = ['path_length', 'line_box2d', 'royale_insertion_path_draw', 'royale_
              'royale_insertion_steady', 'royale_insertion_safe_area',
              'royale_insertion_redeploy_point', 'royale_insertion_ring_spot', 'royale_insertion_ring_spot_steady',
              'royale_insertion_spot_steady', 'royale_insertion_ride_path', 'royale_insertion_ride_window',
-             'royale_insertion_ride_start', 'royale_insertion_ride_lead', 'royale_insertion_over_play_area']
+             'royale_insertion_ride_start', 'royale_insertion_ride_lead', 'royale_insertion_over_play_area',
+             'royale_insertion_spot_dry', 'insertion_ground_around', 'insertion_leave_over_land', 'insertion_put_out']
 CONTROLS = [
     # (no margin: the Pelicans start over the island)
     ('line_box2d(cx, cy, dx, dy, bounds, ROYALE_INSERTION_PATH_MARGIN, &t0, &t1)',
@@ -103,7 +106,33 @@ CONTROLS = [
     ('\tpath->start.y -= direction.j * back;\n', '\tpath->start.y += direction.j * back;\n', 'ride-start'),
     # (the jump window past the island's edge)
     ('*leave_ticks = (long)floorf(t1 / per_tick);', '*leave_ticks = (long)floorf(t1 / per_tick) + 10;', 'window'),
+    # (Glassed's drop: the sea's bed, solid to a ray from above, taken for land)
+    ('#define ROYALE_INSERTION_SEA_LEVEL 0.0f', '#define ROYALE_INSERTION_SEA_LEVEL (-REAL_MAX)', 'leave-over-land'),
+    # (Glassed's drop: the first land of the ride, not the last)
+    ('for (ticks = pelican->leave_ticks; ticks >= pelican->enter_ticks; ticks -= INSERTION_LAND_STEP_TICKS)',
+     'for (ticks = pelican->enter_ticks; ticks <= pelican->leave_ticks; ticks += INSERTION_LAND_STEP_TICKS)',
+     'leave-over-land'),
+    # (Glassed's drop: land too narrow to be steady passed over for the sea)
+    ('\t\tif (land_ticks == NONE && ground > ROYALE_INSERTION_SEA_LEVEL)\n\t\t\tland_ticks = ticks;\n', '',
+     'leave-over-land'),
+    # (Glassed's drop: the water's edge taken: the squad's outer seats over the sea)
+    ('if (!(around[index] > ROYALE_INSERTION_SEA_LEVEL))', 'if (0)', 'spot-dry'),
+    # (Glassed's drop: the Pelican's speed kept, which carries them out to sea)
+    ('\t\tobject_get(unit_index)->object.translational_velocity.i = 0.0f;\n'
+     '\t\tobject_get(unit_index)->object.translational_velocity.j = 0.0f;\n', '\t\t;\n', 'put-out'),
+    # (Royale's riders let go straight down too)
+    ('if (royale_glassed() && unit_index != NONE)', 'if (unit_index != NONE)', 'put-out'),
 ]
+
+
+def flights():
+    """the island file's flights: the start's x and y, the end's x and y, the speed"""
+    text = read('port/assets/glassed/b30.toml')
+    found = re.findall(r'^\[\[flight_path\]\]\s*?\nstart = \[([-\d.]+), ([-\d.]+), [-\d.]+\]\s*?\n'
+                       r'end = \[([-\d.]+), ([-\d.]+), [-\d.]+\]\s*?\nspeed = ([-\d.]+)', text, re.M)
+    assert len(found) == text.count('[[flight_path]]') > 0
+    return 'static real const flights[][5] = {' + ', '.join('{ ' + ', '.join(f'{number}f' for number in flight) + ' }'
+                                                           for flight in found) + ' };\n'
 
 
 def generated(fault=None):
@@ -117,8 +146,13 @@ def generated(fault=None):
         ''.join(re.findall(r'^#define ROYALE_INSERTION_\w+ .*\n', header, re.M)),
     ]) + '\n'
     source = read('port/linux/game/royale_insertion.c')
+    config += '\n'.join([
+        ''.join(re.findall(r'^#define INSERTION_(?:STEADY_DIRECTIONS|LAND_STEP_TICKS) .*\n', source, re.M)),
+        structure(source, 'insertion_pelican'), flights()])
     code = '\n'.join(function(source, name) for name in FUNCTIONS)
-    if fault:
+    if fault and fault[0] in config:
+        config = mutated(config, *fault)
+    elif fault:
         code = mutated(code, *fault)
     return (('config.inc', config), ('under_test.inc', code))
 
@@ -173,3 +207,23 @@ def test_the_fall_asks_whether_it_is_spent():
 
 def test_the_fall_not_asking_is_seen():
     assert not spent_asked(mutated(function(read('port/linux/game/royale_insertion.c'), 'insertion_fall'), FALL_SPENT, ''))
+
+
+# who is let go how (insertion_fly), and where the drop's point is found (insertion_board, Glassed's alone, before the
+# window is told)
+DROP_CALLS = {
+    'the ride over: put out': ('insertion_fly', 'else if (ticks >= pelican->leave_ticks || pelican->done || '
+                               'pelican->object_index == NONE)\n\t\t{\n\t\t\tinsertion_put_out(iterator.datum_index, pelican);'),
+    'a jump keeps its carry': ('insertion_fly', '((jump_down && !state->jump_was_down) || state->jump_requested))\n\t\t{\n'
+                               '\t\t\tinsertion_jump(iterator.datum_index, pelican);'),
+    'a seat left keeps it too': ('insertion_fly', '/* (out by the action button, or the seat lost) */\n'
+                                 '\t\t\tinsertion_jump(iterator.datum_index, pelican);'),
+    'the point over land': ('insertion_board', 'if (royale_glassed())\n\t\t\tinsertion_leave_over_land(pelican);\n'),
+}
+
+
+@pytest.mark.parametrize('what', DROP_CALLS)
+def test_the_drop_asks_the_rules(what):
+    name, call = DROP_CALLS[what]
+    text = function(read('port/linux/game/royale_insertion.c'), name)
+    assert text.count(call) == 1, f'{what}: {name} no longer has {call!r} once'

@@ -7,6 +7,7 @@
 #define MAX(a,b) ((a)>(b)?(a):(b))
 #define PIN(n,floor,ceiling) ((n)<(floor) ? (floor) : MIN((n),(ceiling)))
 #define REAL_MAX 3.4028235e38f
+#define NUMBEROF(a) (sizeof(a) / sizeof((a)[0]))
 #include "config.inc"
 
 /* the game's seeded random's shape: a sequence of its own from the seed */
@@ -14,6 +15,32 @@ static real real_seed_random_range(unsigned long *seed, real lower, real upper)
 {
 	*seed = *seed * 1664525UL + 1013904223UL;
 	return lower + (upper - lower) * (real)((*seed >> 8) & 0xFFFF) / 65536.0f;
+}
+
+/* (Glassed's drop) a flat island of one box or none, two units over the sea,
+its bed half a unit under it all round, as solid to a ray as the land; a
+rider's unit, and a jump that carries it on as the game's does */
+static struct royale_bounds land;
+static real land_height = 2.0f;
+static boolean glassed = TRUE;
+static struct { struct { real_vector3d translational_velocity; } object; } rider;
+static int jumps;
+
+static boolean royale_glassed(void) { return glassed; }
+static long insertion_player_unit(long player_index) { return player_index; }
+#define object_get(index) (&rider)
+
+static real insertion_ground_top(real x, real y)
+{
+	return x >= land.minimum.x && x <= land.maximum.x && y >= land.minimum.y && y <= land.maximum.y ? land_height : -0.5f;
+}
+
+static void insertion_jump(long player_index, struct insertion_pelican *pelican)
+{
+	jumps++;
+	rider.object.translational_velocity.i = 0.15f;
+	rider.object.translational_velocity.j = -0.1f;
+	rider.object.translational_velocity.k = -0.02f;
 }
 
 #include "under_test.inc"
@@ -595,6 +622,137 @@ static void case_over(void)
 	}
 }
 
+/* (Glassed's drop, royale_insertion_spot_dry) dry and steady: the ground and
+all of it round about above the sea, whose bed is ground too */
+static void case_spot_dry(void)
+{
+	real flat[4] = { 2.0f, 2.2f, 1.8f, 4.0f };
+	real shore[4] = { 0.6f, 0.4f, -0.2f, 0.8f };
+	real bed[4] = { -0.5f, -0.4f, -0.6f, -0.5f };
+	real ledge[4] = { 10.0f, 10.0f, 10.0f - ROYALE_INSERTION_STEADY_DROP - 0.1f, 10.0f };
+	real none[4] = { 2.0f, 2.0f, -REAL_MAX, 2.0f };
+
+	CHECK(royale_insertion_spot_dry(2.0f, flat, 4), "%s", "flat land not dry");
+	CHECK(!royale_insertion_spot_dry(-0.5f, bed, 4), "%s", "the sea's bed dry");
+	CHECK(!royale_insertion_spot_dry(-0.5f, flat, 4), "%s", "a pool among dry land dry");
+	CHECK(!royale_insertion_spot_dry(0.5f, shore, 4), "%s", "the water's edge dry");
+	CHECK(!royale_insertion_spot_dry(10.0f, ledge, 4), "%s", "land beside a deadly drop taken");
+	CHECK(!royale_insertion_spot_dry(2.0f, none, 4), "%s", "no ground beside it dry");
+	CHECK(!royale_insertion_spot_dry(-REAL_MAX, none, 4), "%s", "no ground at all dry");
+}
+
+/* the land's own part of the box, or its part a reach in from the water */
+static boolean over_land(real_point3d const *p, real in)
+{
+	return p->x >= land.minimum.x + in && p->x <= land.maximum.x - in && p->y >= land.minimum.y + in &&
+		p->y <= land.maximum.y - in;
+}
+
+/* (Glassed's drop) each of the island's flights, either way: the window
+closes at the last point of the ride a reach in from the water, not where the
+Pelican leaves the bounds, out over the sea; over land too narrow for that,
+at the last of it; with no land, where it did */
+static void case_leave_over_land(void)
+{
+	struct royale_bounds bounds = { { -95.0f, -90.0f, -1.0f }, { 108.0f, 80.0f, 120.0f } };
+	int flown = 0;
+	int index;
+
+	for (index = 0; index < 2 * (int)NUMBEROF(flights); index++)
+	{
+		real const *flight = flights[index / 2];
+		struct insertion_pelican pelican;
+		real_point3d position;
+		real_vector3d velocity;
+		long leave;
+		long last_dry = NONE;
+		long last_land = NONE;
+		long tick;
+		int width;
+
+		memset(&pelican, 0, sizeof(pelican));
+		pelican.path.start.x = flight[index & 1 ? 2 : 0];
+		pelican.path.start.y = flight[index & 1 ? 3 : 1];
+		pelican.path.end.x = flight[index & 1 ? 0 : 2];
+		pelican.path.end.y = flight[index & 1 ? 1 : 3];
+		pelican.path.start.z = pelican.path.end.z = 60.0f;
+		pelican.path.speed = flight[4];
+		CHECK(royale_insertion_path_window(&pelican.path, &bounds, &pelican.enter_ticks, &pelican.leave_ticks),
+			"flight %d misses the bounds", index);
+		leave = pelican.leave_ticks;
+		/* (the land well inside the bounds; then a strip of it three units
+		wide, across this flight's middle) */
+		for (width = 0; width < 2; width++)
+		{
+			long wanted;
+
+			land.minimum.x = -70.0f; land.maximum.x = 85.0f;
+			land.minimum.y = -65.0f; land.maximum.y = 62.0f;
+			if (width == 1 && fabsf(pelican.path.end.x - pelican.path.start.x) > 1.0f)
+			{
+				land.minimum.x = -1.5f; land.maximum.x = 1.5f;
+			}
+			else if (width == 1)
+			{
+				land.minimum.y = -1.5f; land.maximum.y = 1.5f;
+			}
+			last_dry = last_land = NONE;
+			for (tick = pelican.enter_ticks; tick <= leave; tick++)
+			{
+				royale_insertion_path_point(&pelican.path, tick, &position, &velocity);
+				if (over_land(&position, ROYALE_INSERTION_STEADY_REACH))
+					last_dry = tick;
+				if (over_land(&position, 0.0f))
+					last_land = tick;
+			}
+			wanted = width == 1 ? last_land : last_dry;
+			CHECK(last_land != NONE && (last_dry == NONE) == (width == 1), "flight %d: the test's land %d", index, width);
+			CHECK(!over_land((royale_insertion_path_point(&pelican.path, leave, &position, &velocity), &position), 0.0f),
+				"flight %d: the bounds' edge over land, nothing to see", index);
+			pelican.leave_ticks = leave;
+			insertion_leave_over_land(&pelican);
+			royale_insertion_path_point(&pelican.path, pelican.leave_ticks, &position, &velocity);
+			CHECK(over_land(&position, 0.0f), "flight %d: put out over the sea at (%.1f, %.1f)", index, position.x,
+				position.y);
+			CHECK(pelican.leave_ticks >= pelican.enter_ticks, "flight %d: put out before the bounds", index);
+			CHECK(pelican.leave_ticks <= wanted && pelican.leave_ticks > wanted - INSERTION_LAND_STEP_TICKS,
+				"flight %d, land %d: put out at tick %ld, the last good one %ld", index, width, pelican.leave_ticks, wanted);
+		}
+		/* (no land: as it was) */
+		land.minimum.x = land.minimum.y = 1000.0f;
+		land.maximum.x = land.maximum.y = 1001.0f;
+		pelican.leave_ticks = leave;
+		insertion_leave_over_land(&pelican);
+		CHECK(pelican.leave_ticks == leave, "flight %d: with no land put out at %ld, not %ld", index, pelican.leave_ticks,
+			leave);
+		flown++;
+	}
+	CHECK(flown >= 16, "%d flights flown", flown);
+}
+
+/* (Glassed's drop) put out at the ride's end: straight down, not on out to
+sea with the Pelican's speed. Royale's riders keep it */
+static void case_put_out(void)
+{
+	struct insertion_pelican pelican;
+
+	memset(&pelican, 0, sizeof(pelican));
+	glassed = TRUE;
+	insertion_put_out(1, &pelican);
+	CHECK(jumps == 1, "%d jumps", jumps);
+	CHECK(rider.object.translational_velocity.i == 0.0f && rider.object.translational_velocity.j == 0.0f,
+		"put out carried on at %f, %f", rider.object.translational_velocity.i, rider.object.translational_velocity.j);
+	CHECK(rider.object.translational_velocity.k == -0.02f, "%s", "the fall itself changed");
+	glassed = FALSE;
+	insertion_put_out(1, &pelican);
+	CHECK(jumps == 2 && rider.object.translational_velocity.i == 0.15f && rider.object.translational_velocity.j == -0.1f,
+		"%s", "a Royale rider's carry lost");
+	/* (a rider with no unit left) */
+	glassed = TRUE;
+	insertion_put_out(NONE, &pelican);
+	CHECK(jumps == 3 && rider.object.translational_velocity.i == 0.15f, "%s", "no unit, one moved");
+}
+
 int main(int argc, char **argv)
 {
 	const char *name = argc > 1 ? argv[1] : "";
@@ -617,6 +775,9 @@ int main(int argc, char **argv)
 	else if (!strcmp(name, "ride-window")) case_ride_window();
 	else if (!strcmp(name, "ride-start")) case_ride_start();
 	else if (!strcmp(name, "over")) case_over();
+	else if (!strcmp(name, "spot-dry")) case_spot_dry();
+	else if (!strcmp(name, "leave-over-land")) case_leave_over_land();
+	else if (!strcmp(name, "put-out")) case_put_out();
 	else
 	{
 		fprintf(stderr, "no case %s\n", name);

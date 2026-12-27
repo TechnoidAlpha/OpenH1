@@ -395,9 +395,18 @@ boolean glassed_ai_boss_test_parse(
 boolean glassed_ai_boss_prize_due(
 	short count,
 	short dead,
-	boolean placed)
+	boolean placed,
+	boolean fire)
 {
-	return count > 0 && dead >= count && !placed;
+	return count > 0 && dead >= count && !placed && !fire;
+}
+
+boolean glassed_ai_boss_fire_took(
+	boolean down,
+	long killer,
+	long prize)
+{
+	return down && killer == NONE && prize == NONE;
 }
 
 boolean glassed_ai_boss_feed_due(

@@ -1,5 +1,6 @@
 """The real wire state of Glassed's AI (port/linux/game/glassed_ai.c): the fight, the provoked slots and the boss read
-back as written, NONE as NONE; a killer in any player slot read; a short buffer, a fall or fight other than 0 or 1, or a
+back as written, NONE as NONE; a killer in any player slot read; the Hunters' fall by the fire told from any other by what
+is sent already; a short buffer, a fall or fight other than 0 or 1, or a
 killer past the players refused, nothing taken."""
 
 import re
@@ -11,7 +12,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from harness import CHECK_FAILED, build, function, mutated, read, run  # noqa: E402
 
-CASES = ["round-trip", "killer-slots", "refused"]
+CASES = ["round-trip", "killer-slots", "fire-fall", "refused"]
 
 # the code taken apart, and the case that must catch each fault
 NEGATIVE_CONTROLS = {
@@ -19,6 +20,8 @@ NEGATIVE_CONTROLS = {
     "killer-team-bound": (("boss[1] > ROYALE_MAXIMUM_PLAYERS)", "boss[1] > GLASSED_AI_TEAM_SLOTS)"), "killer-slots"),
     # the killer read off by one
     "killer-off-by-one": (("boss[1] == 0 ? NONE : (long)boss[1] - 1", "boss[1] == 0 ? NONE : (long)boss[1]"), "round-trip"),
+    # a fall that left a prize read as the fire's
+    "fire-prize-unasked": (("return down && killer == NONE && prize == NONE;", "return down && killer == NONE;"), "fire-fall"),
     # a unit past the boss's count sent as it stands
     "units-past-count": (("index < glassed_ai.boss_count ? glassed_ai.boss_unit[index] : NONE",
                           "glassed_ai.boss_unit[index]"), "round-trip"),
@@ -45,6 +48,7 @@ def generated(fault=None):
     ])
     code = "\n".join(function(source, name) for name in ["glassed_ai_write_four", "glassed_ai_read_four",
                                                          "glassed_ai_write_network_state", "glassed_ai_read_network_state"])
+    code += "\n" + function(read("port/linux/game/glassed_ai_rules.c"), "glassed_ai_boss_fire_took")
     if fault:
         code = mutated(code, *fault)
     return (("under_test_header.inc", header), ("under_test.inc", code))

@@ -85,7 +85,8 @@ struct vehicle_hijack_seat_facts
 {
 	/* the game's rule (network_standard_vehicle_hijack) */
 	boolean rule;
-	/* the rider is the jacker's enemy (game_team_is_enemy), and alive */
+	/* the rider is the jacker's enemy (game_team_is_enemy; a Glassed game's
+	squad-mate is none), and alive */
 	boolean enemy;
 	boolean rider_alive;
 	/* either of them a player of an OpenCE machine (a mixed game's), whose

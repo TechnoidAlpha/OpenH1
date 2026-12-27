@@ -510,11 +510,22 @@ int main(int argc, char **argv)
 	}
 	else CASE("boss_prize")
 	{
-		CHECK(glassed_ai_boss_prize_due(2, 2, FALSE), "no prize when both Hunters are dead");
-		CHECK(!glassed_ai_boss_prize_due(2, 1, FALSE), "a prize placed while one Hunter lives");
-		CHECK(!glassed_ai_boss_prize_due(2, 0, FALSE), "a prize placed while both Hunters live");
-		CHECK(!glassed_ai_boss_prize_due(2, 2, TRUE), "a prize placed twice");
-		CHECK(!glassed_ai_boss_prize_due(0, 0, FALSE), "a prize placed with no boss");
+		CHECK(glassed_ai_boss_prize_due(2, 2, FALSE, FALSE), "no prize when both Hunters are dead");
+		CHECK(!glassed_ai_boss_prize_due(2, 1, FALSE, FALSE), "a prize placed while one Hunter lives");
+		CHECK(!glassed_ai_boss_prize_due(2, 0, FALSE, FALSE), "a prize placed while both Hunters live");
+		CHECK(!glassed_ai_boss_prize_due(2, 2, TRUE, FALSE), "a prize placed twice");
+		CHECK(!glassed_ai_boss_prize_due(0, 0, FALSE, FALSE), "a prize placed with no boss");
+		CHECK(!glassed_ai_boss_prize_due(2, 2, FALSE, TRUE), "a prize placed when the fire took the last Hunter");
+	}
+	else CASE("boss_fire_took")
+	{
+		/* (a client's, from the host's state: a fall, the killer's slot, the
+		prize) only a fall by no player that left no prize is the fire's */
+		CHECK(glassed_ai_boss_fire_took(TRUE, NONE, NONE), "the fire's fall not read");
+		CHECK(!glassed_ai_boss_fire_took(TRUE, NONE, 0x00A3002BL), "a fall that left a prize read as the fire's");
+		CHECK(!glassed_ai_boss_fire_took(TRUE, 0, NONE), "a player's kill read as the fire's");
+		CHECK(!glassed_ai_boss_fire_took(TRUE, 5, 0x00A3002BL), "a player's kill with its prize read as the fire's");
+		CHECK(!glassed_ai_boss_fire_took(FALSE, NONE, NONE), "a boss still standing read as the fire's");
 	}
 	else CASE("boss_feed")
 	{

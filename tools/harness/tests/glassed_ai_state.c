@@ -5,7 +5,8 @@ The real wire state of Glassed's AI (port/linux/game/glassed_ai.c's
 glassed_ai_write_network_state and glassed_ai_read_network_state, on the
 game's struct stood in for below): the fight, the provoked slots and the
 boss (its fall, the killer, the prize, its units and their deaths) read back
-as written, NONE as NONE; a killer in any player slot, 0 to 127, read; a
+as written, NONE as NONE; a killer in any player slot, 0 to 127, read; the
+fire's fall (no killer, no prize) told from every other by those alone; a
 short buffer, a fall or a fight other than 0 or 1, or a killer past the
 players refused, with nothing taken. test_glassed_ai_state.py takes the code
 (under_test.inc).
@@ -119,6 +120,24 @@ int main(int argc, char **argv)
 			host_state(slot);
 			CHECK(round_trip() && glassed_ai.state_boss_killer == slot, "a killer in slot %ld cut the client off", slot);
 		}
+		return 0;
+	}
+	CASE("fire-fall")
+	{
+		/* (what a client makes of the state it was sent: glassed_ai_boss_take) */
+#define FIRE_TOOK() glassed_ai_boss_fire_took(glassed_ai.state_boss_down, glassed_ai.state_boss_killer, glassed_ai.state_prize)
+		host_state(NONE);
+		glassed_ai.prize = NONE;
+		CHECK(round_trip() && FIRE_TOOK(), "the fire's fall lost on the way");
+		host_state(NONE);
+		CHECK(round_trip() && !FIRE_TOOK(), "a fall that left a prize arrived as the fire's");
+		host_state(0);
+		glassed_ai.prize = NONE;
+		CHECK(round_trip() && !FIRE_TOOK(), "a kill by the player in slot 0 arrived as the fire's");
+		host_state(NONE);
+		glassed_ai.prize = NONE;
+		glassed_ai.boss_down = FALSE;
+		CHECK(round_trip() && !FIRE_TOOK(), "a boss still standing arrived as the fire's");
 		return 0;
 	}
 	CASE("refused")

@@ -28,6 +28,9 @@ between their eyes), in front of it, not in active camouflage and not yet
 acknowledged, is told of that player as b30's
 scripts tell an encounter: an actor took a player keeping still in plain
 view as unseen and never fired.
+The fire (the host's, glassed_ai_fire): the glassing beam burns the squads,
+the Marines and the boss behind its front as it burns players, awake or
+asleep, each once a second on a tick of its own, and each death by it is told.
 
 The boss (the island file's [[boss]], with the Covenant on): the host
 places its encounter (b30's two Hunters at the valley lid) after the squads
@@ -37,10 +40,13 @@ player whose hit came last, within half a second of it); when every one is
 dead it places, once, one item of Glassed's loot of the file's prize tier
 at the last one's body (royale_loot_place_prize), loot as any other from
 then on, and puts one line in the feed on each local player's screen, "<the
-killer> killed the Hunters" or "The Hunters died" (no player's hit: the
-fire, a fall, the beam, the AI). The host's state carries the units, their
-deaths, the killer and the prize (royale.c), so a client shows the same
-line and logs the same deaths. Every machine tells the prize seen and
+killer> killed the Hunters" or "The Hunters died" (no player's hit: a fall,
+the AI). When the fire's hit ends the last of them, whoever hurt it before,
+there is no killer and no prize, and the line is "THE FIRE TOOK THE HUNTERS".
+The host's state carries the units, their deaths, the killer and the prize
+(royale.c), so a client shows the same line (a fall with neither killer nor
+prize is the fire's: glassed_ai_boss_fire_took) and logs the same deaths.
+Every machine tells the prize seen and
 taken. HALO_GLASSED_BOSS_TEST=<slot>:<second> has the host stand that player
 beside the boss a second before, deal each living unit of it a killing hit
 as that player's (the damage path, not a delete) at the second, retried for
@@ -172,6 +178,7 @@ they are.
 #include "text/unicode.h"
 #include "units/units.h"
 #include "royale.h"
+#include "royale_beam.h"
 #include "royale_map.h"
 #include "glassed_ai_rules.h"
 #include "glassed_ai.h"
@@ -259,6 +266,8 @@ static struct
 	short tracked_count;
 	long tracked_unit[GLASSED_AI_MAXIMUM_TRACKED];
 	boolean tracked_ended[GLASSED_AI_MAXIMUM_TRACKED];
+	/* (the host's) the fire's hit ended it */
+	boolean tracked_fire[GLASSED_AI_MAXIMUM_TRACKED];
 	/* the test kill: made (on kill_time), the unit and the weapon it held,
 	the wait for an awake unit told, the late death told */
 	boolean killed;
@@ -320,7 +329,8 @@ static struct
 	/* the boss (every machine's: a client's from the host's state): its
 	units, each one's last place and death (match tick, NONE while it
 	lives), its fall (the feed's line shown), the killer (a slot, NONE for
-	none), the prize (the object, NONE for none; where it was placed; seen
+	none), whether the fire took the last of it (then no killer and no
+	prize), the prize (the object, NONE for none; where it was placed; seen
 	and taken told), and a unit's walk into a blocked box told */
 	struct royale_glassed_boss const *boss_config;
 	short boss_count;
@@ -330,6 +340,7 @@ static struct
 	boolean boss_in_box[GLASSED_AI_BOSS_UNITS];
 	boolean boss_down;
 	long boss_killer;
+	boolean boss_fire;
 	boolean prize_placed;
 	long prize;
 	real_point3d prize_point;
@@ -349,7 +360,7 @@ static struct
 } glassed_ai;
 
 static void glassed_ai_boss_place(void);
-static void glassed_ai_boss_death(long unit_index, struct unit_datum *unit);
+static void glassed_ai_boss_death(long unit_index, struct unit_datum *unit, boolean fire);
 
 static void glassed_ai_clear(
 	void)
@@ -630,6 +641,30 @@ static void glassed_ai_place(
 	glassed_ai_log_actors(index);
 }
 
+/* (the host's, each tick) the fire over the followed units, as over players:
+each behind the front takes a second's share once a second, on a tick of its
+own. So a unit is not made to flinch thirty times a second, and a front that
+passes them all at once ends three of them in a tick at the most, never a
+whole squad's deaths and drops together */
+static void glassed_ai_fire(
+	void)
+{
+	long time = royale_match_time();
+	short tracked;
+
+	for (tracked = 0; tracked < glassed_ai.tracked_count; tracked++)
+	{
+		if ((time + tracked) % TICKS_PER_SECOND != 0 || glassed_ai.tracked_ended[tracked])
+			continue;
+		if (royale_beam_burn_unit(glassed_ai.tracked_unit[tracked], 1.0f))
+		{
+			glassed_ai.tracked_fire[tracked] = TRUE;
+			platform_log("glassed ai: t%ld the fire took unit %ld", time,
+				glassed_ai_absolute(glassed_ai.tracked_unit[tracked]));
+		}
+	}
+}
+
 /* each followed unit's death, or its loss as a biped, once, on its tick */
 static void glassed_ai_deaths(
 	void)
@@ -650,13 +685,13 @@ static void glassed_ai_deaths(
 			glassed_ai.tracked_ended[tracked] = TRUE;
 			platform_log("glassed ai: unit %ld no longer a biped at match tick %ld",
 				glassed_ai_absolute(glassed_ai.tracked_unit[tracked]), royale_match_time());
-			glassed_ai_boss_death(glassed_ai.tracked_unit[tracked], NULL);
+			glassed_ai_boss_death(glassed_ai.tracked_unit[tracked], NULL, glassed_ai.tracked_fire[tracked]);
 			continue;
 		}
 		if (!TEST_FLAG(unit->object.damage_flags, _object_dead_bit))
 			continue;
 		glassed_ai.tracked_ended[tracked] = TRUE;
-		glassed_ai_boss_death(glassed_ai.tracked_unit[tracked], unit);
+		glassed_ai_boss_death(glassed_ai.tracked_unit[tracked], unit, glassed_ai.tracked_fire[tracked]);
 		for (attacker = 0; attacker < MAXIMUM_ATTACKERS_PER_UNIT; attacker++)
 		{
 			if (unit->unit.attackers[attacker].damage_inflicted > 0.0f && (most == NONE ||
@@ -2062,10 +2097,12 @@ static void glassed_ai_boss_place(
 }
 
 /* the feed's line on every local player's screen, and in the log, when the
-boss falls: who killed its last unit (a slot), or none */
+boss falls: the fire that took its last unit, or who killed it (a slot), or
+none */
 static void glassed_ai_boss_feed(
 	long unit_index,
-	long killer)
+	long killer,
+	boolean fire)
 {
 	struct data_iterator iterator;
 	struct player_datum *player;
@@ -2089,7 +2126,9 @@ static void glassed_ai_boss_feed(
 		name[index] = 0;
 		break;
 	}
-	if (name[0])
+	if (fire)
+		usnprintf(text, NUMBEROF(text) - 1, L"THE FIRE TOOK THE HUNTERS");
+	else if (name[0])
 		usnprintf(text, NUMBEROF(text) - 1, L"%s killed the Hunters", name);
 	else
 		usnprintf(text, NUMBEROF(text) - 1, L"The Hunters died");
@@ -2108,11 +2147,13 @@ static void glassed_ai_boss_feed(
 
 /* (the host's, the tick a followed unit's death or loss shows) a unit of
 the boss's: its death's match tick, the player whose hit killed it
-(glassed_ai_boss_killer), and, the last of them, the boss's fall in the
-feed (glassed_ai_boss_feed_due) */
+(glassed_ai_boss_killer; none when the fire's did, however lately a player
+hit it), and, the last of them, the boss's fall in the feed
+(glassed_ai_boss_feed_due) */
 static void glassed_ai_boss_death(
 	long unit_index,
-	struct unit_datum *unit)
+	struct unit_datum *unit,
+	boolean fire)
 {
 	long players[MAXIMUM_ATTACKERS_PER_UNIT];
 	long times[MAXIMUM_ATTACKERS_PER_UNIT];
@@ -2137,12 +2178,13 @@ static void glassed_ai_boss_death(
 			}
 			killer = glassed_ai_boss_killer(players, times, damages, MAXIMUM_ATTACKERS_PER_UNIT,
 				(long)unit->unit.time_of_death);
-			slot = killer == NONE ? NONE : glassed_ai_absolute(players[killer]);
+			slot = fire || killer == NONE ? NONE : glassed_ai_absolute(players[killer]);
 		}
 		platform_log("glassed ai: t%ld the boss: Hunter unit %ld died at match tick %ld, second %ld, killed by %s %ld;"
 			" its body at (%.2f %.2f %.2f)%s; %d of %d dead", royale_match_time(), glassed_ai_absolute(unit_index),
 			glassed_ai.boss_death[index], glassed_ai.boss_death[index] / TICKS_PER_SECOND,
-			slot == NONE ? "no player" : "player", slot, glassed_ai.boss_point[index].x, glassed_ai.boss_point[index].y,
+			fire ? "the fire, player" : slot == NONE ? "no player" : "player", slot, glassed_ai.boss_point[index].x,
+			glassed_ai.boss_point[index].y,
 			glassed_ai.boss_point[index].z, glassed_ai_in_a_box(&glassed_ai.boss_point[index]) ? ", INSIDE a blocked box" :
 				"", (int)glassed_ai_boss_dead(), (int)glassed_ai.boss_count);
 	}
@@ -2150,13 +2192,15 @@ static void glassed_ai_boss_death(
 	{
 		glassed_ai.boss_down = TRUE;
 		glassed_ai.boss_killer = slot;
-		glassed_ai_boss_feed(unit_index, slot);
+		glassed_ai.boss_fire = fire;
+		glassed_ai_boss_feed(unit_index, slot, fire);
 	}
 }
 
 /* (the host's, each tick) the boss's living units' places (and a walk into
 a box, once), and once every one is dead the prize placed
-(glassed_ai_boss_prize_due) at the last one's body, put out of any box */
+(glassed_ai_boss_prize_due: none when the fire took the last) at the last
+one's body, put out of any box */
 static void glassed_ai_boss_tick(
 	void)
 {
@@ -2183,8 +2227,11 @@ static void glassed_ai_boss_tick(
 				glassed_ai.boss_point[index].x, glassed_ai.boss_point[index].y, glassed_ai.boss_point[index].z);
 		}
 	}
-	if (!glassed_ai_boss_prize_due(glassed_ai.boss_count, glassed_ai_boss_dead(), glassed_ai.prize_placed))
+	if (!glassed_ai_boss_prize_due(glassed_ai.boss_count, glassed_ai_boss_dead(), glassed_ai.prize_placed,
+		glassed_ai.boss_fire))
+	{
 		return;
+	}
 	glassed_ai.prize_placed = TRUE;
 	last = glassed_ai_boss_last();
 	point = glassed_ai.boss_point[last == NONE ? 0 : last];
@@ -2347,8 +2394,11 @@ static void glassed_ai_boss_take(
 
 		glassed_ai.boss_down = TRUE;
 		glassed_ai.boss_killer = glassed_ai.state_boss_killer;
+		glassed_ai.boss_fire = glassed_ai_boss_fire_took(glassed_ai.state_boss_down, glassed_ai.state_boss_killer,
+			glassed_ai.state_prize);
 		if (news)
-			glassed_ai_boss_feed(last == NONE ? NONE : glassed_ai.boss_unit[last], glassed_ai.boss_killer);
+			glassed_ai_boss_feed(last == NONE ? NONE : glassed_ai.boss_unit[last], glassed_ai.boss_killer,
+				glassed_ai.boss_fire);
 		else
 		{
 			platform_log("glassed ai: t%ld the boss fell before this machine's first state of it: no feed line",
@@ -2478,7 +2528,8 @@ static void glassed_ai_boss_test_second(
 }
 
 /* the gametype's Covenant, each tick from the drop: the host draws and
-places the squads and tells each unit's death and each player's; every
+places the squads, burns those behind the fire, and tells each unit's death
+and each player's; every
 machine (a client finding the units as they reach it) counts them at second
 60 and at RESULTS, and in a network test logs each unit each second */
 static void glassed_ai_covenant_tick(
@@ -2496,6 +2547,7 @@ static void glassed_ai_covenant_tick(
 			glassed_ai_squads_place();
 		if (glassed_ai.placed)
 		{
+			glassed_ai_fire();
 			glassed_ai_deaths();
 			glassed_ai_player_deaths();
 		}

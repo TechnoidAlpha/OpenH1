@@ -18,6 +18,11 @@ void royale_beam_render(void);
 it, safe); out of the map's bounds counts as behind */
 real royale_beam_depth(real_point3d const *point);
 
+/* (glassed_ai.c's, the host's) a unit no player has, burnt by so many seconds
+of the fire in one hit: nothing unless the fire burns players now (PLAY and
+ENDGAME) and the unit lives, behind the front. TRUE when this ended it */
+boolean royale_beam_burn_unit(long unit_index, real seconds);
+
 /* the HUD's (royale_hud.c): the beam's stage as every machine has it (from
 the synced match clock); FALSE while no beam sweeps */
 struct royale_beam_hud_state
