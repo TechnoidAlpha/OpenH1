@@ -527,6 +527,13 @@ int main(int argc, char **argv)
 		CHECK(!glassed_ai_boss_fire_took(TRUE, 5, 0x00A3002BL), "a player's kill with its prize read as the fire's");
 		CHECK(!glassed_ai_boss_fire_took(FALSE, NONE, NONE), "a boss still standing read as the fire's");
 	}
+	else CASE("fire_share")
+	{
+		CHECK(glassed_ai_fire_share(TRUE) == GLASSED_AI_BOSS_FIRE_SHARE, "a boss's unit burnt at the plain rate");
+		CHECK(glassed_ai_fire_share(FALSE) == 1.0f, "a squad's or a Marine's unit burnt at the boss's share");
+		CHECK(GLASSED_AI_BOSS_FIRE_SHARE > 0.0f && GLASSED_AI_BOSS_FIRE_SHARE < 1.0f,
+			"the boss's share %f, not between none and the plain rate", GLASSED_AI_BOSS_FIRE_SHARE);
+	}
 	else CASE("boss_feed")
 	{
 		CHECK(glassed_ai_boss_feed_due(TRUE, 2, 2, FALSE), "no feed line for the boss's fall");

@@ -317,8 +317,12 @@ int main(int argc, char **argv)
 
 	CASE("burns")
 	{
+		long hunter_ticks = (long)(TICKS_PER_SECOND / (0.03f * GLASSED_AI_BOSS_FIRE_SHARE));
+		int seconds;
+
 		/* (an Elite, a Marine and two Hunters behind the front, one of each
-		ahead of it: 0.03 of a unit's whole health a second, as a player's) */
+		ahead of it: 0.03 of a unit's whole health a second, as a player's,
+		the Hunters the boss's share of it) */
 		set_up(0.03f);
 		follow(-10.0f, 100.0f, 100.0f, _glassed_ai_group_squad);
 		follow(-10.0f, 80.0f, 0.0f, _glassed_ai_group_marines);
@@ -327,15 +331,29 @@ int main(int argc, char **argv)
 		follow(10.0f, 100.0f, 100.0f, _glassed_ai_group_squad);
 		follow(10.0f, 80.0f, 0.0f, _glassed_ai_group_marines);
 		follow(10.0f, 200.0f, 400.0f, _glassed_ai_group_boss);
-		while (match_time < 1000 + 40 * TICKS_PER_SECOND)
-			tick();
-		for (index = 0; index < 4; index++)
+		glassed_ai.boss_unit[0] = 2;
+		glassed_ai.boss_unit[1] = 3;
+		glassed_ai.boss_count = 2;
+		for (seconds = 1; seconds <= 40; seconds++)
+		{
+			for (index = 0; index < TICKS_PER_SECOND; index++)
+				tick();
+			for (index = 2; index < 4; index++)
+			{
+				real fallen = (units[index].body + units[index].shield - units[index].left) /
+					(units[index].body + units[index].shield);
+
+				CHECK(fabs(fallen - seconds * 0.03f * GLASSED_AI_BOSS_FIRE_SHARE) < 0.0005f,
+					"Hunter %ld has lost %f of its health after %d s", index, fallen, seconds);
+			}
+		}
+		for (index = 0; index < 2; index++)
 		{
 			CHECK(units[index].died != NONE, "unit %ld behind the front alive after 40 s", index);
 			CHECK(units[index].died - 1000 >= 33 * TICKS_PER_SECOND && units[index].died - 1000 <= 35 * TICKS_PER_SECOND,
 				"unit %ld dead after %ld ticks, not 34 s", index, units[index].died - 1000);
 		}
-		for (; index < 7; index++)
+		for (index = 4; index < 7; index++)
 			CHECK(units[index].hits == 0, "unit %ld ahead of the front hit %d times", index, units[index].hits);
 		/* (the front reaches one: burnt from then on) */
 		royale_beam.status.front = 20.0f;
@@ -343,6 +361,14 @@ int main(int argc, char **argv)
 			tick();
 		CHECK(units[4].hits == 1 && units[6].hits == 1, "the front over them, %d and %d hits in a second", units[4].hits,
 			units[6].hits);
+		/* (the Hunters end in the end, the share's reciprocal as long after) */
+		while (match_time < 1000 + hunter_ticks + 3 * TICKS_PER_SECOND)
+			tick();
+		for (index = 2; index < 4; index++)
+		{
+			CHECK(units[index].died != NONE && units[index].died - 1000 >= hunter_ticks - 2 * TICKS_PER_SECOND,
+				"Hunter %ld dead after %ld ticks, not about %ld", index, units[index].died - 1000, hunter_ticks);
+		}
 		return 0;
 	}
 	CASE("once-a-second")

@@ -1,6 +1,6 @@
 """The real fire on Glassed's own AI (glassed_ai.c's glassed_ai_fire, royale_beam.c's royale_beam_burn_unit and the hit
-it shares with the players' fire): the Covenant, the Marines and the Hunters behind the front die in the time a player
-does and those ahead of it are not touched; each is hit once a second on a tick of its own, so a front that takes them
+it shares with the players' fire): the Covenant and the Marines behind the front die in the time a player
+does, the Hunters in the boss's share of the rate, and those ahead of it are not touched; each is hit once a second on a tick of its own, so a front that takes them
 all ends three in a tick at most; never a unit a player has, never on a client, and only while the fire burns players
 (PLAY and ENDGAME). And the Hunters' fall by it: the last of them taken by the fire leaves no prize and names no player,
 the feed says so, and a client that takes the host's state shows the same line; the last by a player, or by anything else,
@@ -25,6 +25,11 @@ NEGATIVE_CONTROLS = {
     "each-tick": (("(time + tracked) % TICKS_PER_SECOND != 0 || ", ""), "once-a-second"),
     # the fire everywhere
     "ahead-of-the-fire": (("\tif (royale_beam_depth(&position) <= 0.0f)\n\t\treturn FALSE;\n", ""), "burns"),
+    # the fire's hit not asked of the rule: the Hunters burnt as fast as the rest
+    "share-unasked": (("glassed_ai_fire_share(glassed_ai_boss_index(glassed_ai.tracked_unit[tracked]) != NONE)",
+                       "1.0f"), "burns"),
+    # every unit asked for as the boss's
+    "everyone-the-boss": (("glassed_ai_boss_index(glassed_ai.tracked_unit[tracked]) != NONE", "TRUE"), "burns"),
     # a tick's share of the fire a second
     "a-tick-share": (("royale_beam.status.damage_per_second * seconds", "royale_beam.status.damage_per_second / 30.0f"),
                      "burns"),
@@ -79,10 +84,10 @@ def generated(fault=None):
     ]) + "\n"
     code = "\n".join([function(rules, name) for name in [
         "glassed_ai_boss_prize_due", "glassed_ai_boss_fire_took", "glassed_ai_boss_feed_due", "glassed_ai_boss_feed_taken",
-        "glassed_ai_boss_killer"]] +
+        "glassed_ai_boss_killer", "glassed_ai_fire_share"]] +
                      [function(beam, name) for name in ["royale_beam_hit", "royale_beam_burn_unit"]] +
                      [function(ai, name) for name in [
-                         "glassed_ai_absolute", "glassed_ai_tracked_unit", "glassed_ai_fire", "glassed_ai_boss_index",
+                         "glassed_ai_absolute", "glassed_ai_tracked_unit", "glassed_ai_boss_index", "glassed_ai_fire",
                          "glassed_ai_boss_dead", "glassed_ai_boss_last", "glassed_ai_boss_feed", "glassed_ai_boss_death",
                          "glassed_ai_deaths", "glassed_ai_boss_tick", "glassed_ai_boss_take", "glassed_ai_write_four",
                          "glassed_ai_read_four", "glassed_ai_write_network_state", "glassed_ai_read_network_state"]])
