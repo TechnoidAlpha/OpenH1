@@ -1358,25 +1358,50 @@ The last squad with anyone left wins.
 - The fire. A glassing beam stands off one side of the island, a new one each
   match, and the burning ground grows from it. It creeps, and four times it
   surges: at 2:30, 4:00, 5:30 and 6:45 from the start of play. By 7:30
-  everything burns. It hurts more after each surge.
+  everything burns. It hurts more after each surge. It also hurts more the
+  longer you stay in it: half its damage at first, all of it after 4 seconds,
+  then from 10 seconds more and more, up to double at 20. Once you are out,
+  that count holds for 6 seconds, then runs down a second for each second. From
+  the last surge the fire deals its plain damage, however long you stay. The
+  screen's edges glow red when the fire is within about 120 m of you. The
+  map's edge gives no glow, but outside the map you burn as in the fire, with
+  the same red screen.
 - The gulag. Your first death sends you there, once a match: a fight of one
   against one with pistols. Win and a Pelican brings you back; lose and you
   are out. After 60 seconds the one with the most health and shields wins.
-  With nobody to fight for 20 seconds, you go back. It closes at the third
-  surge.
+  With nobody to fight, you go back after a wait. It is 45 seconds at most
+  from when you came in, 35 after the first surge and 25 after the second,
+  even while two others fight. While no fight is on, it is 20, 15 or 10
+  seconds at most. The screen counts it down. If someone you can fight comes
+  in first, you fight them; your squad-mate never counts. It closes at the
+  third surge: nobody new goes in, those with a fight to come still have it,
+  and anyone else goes back within 5 seconds.
+- Coming back. From the gulag or by a beacon, you have what you started with:
+  a pistol and two magazines, no grenades, and full health and shields. For
+  your first 10 seconds on the ground the fire hurts you half as much. That
+  ends sooner if you hurt a player of another squad, or at the last surge.
 - Beacons. Three Pelican beacons stand on the beaches. If your squad-mate is
   out, stand at one and hold the action button for four seconds: a Pelican
   brings them back. A squad has one call a match. Letting go, being hit or
   stepping away breaks the call, and a beacon is gone once the fire reaches
-  it.
+  it. A call is no secret. While you hold it the beacon gives one long, high
+  whine, at its loudest within about 90 m and heard to about 180 m, and it
+  beats on everyone's map. After half a second the other squads' players still
+  in the fight read "A SQUAD IS CALLING A PELICAN", at most once in 20 seconds
+  for one squad's calls.
 - The Covenant. Three to five of the level's own squads guard the island, more
   of them in a bigger game. Two Hunters hold the valley in the middle: kill
-  both and a rare weapon or a power-up drops by the last one. Four Marines
-  fight at a crashed Pelican. They leave players alone, until you hurt one.
-  The fire burns the squads and the Marines as it burns you. It burns the
-  Hunters much more slowly. Left alone, they usually last until about two
-  thirds of the way through the match. If the fire takes the last Hunter,
-  nothing drops.
+  both and a rare weapon or a power-up drops by the last one. A line tells
+  everyone it is on the ground, and the map marks it as PRIZE until somebody
+  takes it. Four Marines fight at a crashed Pelican. They leave players alone,
+  until you hurt one. They and the Covenant there fire at each other from the
+  drop, but do each other no harm until a person on the ground is within about
+  120 m. Then the fight is real, until 10 seconds after the last person
+  leaves. Bots do not count, except in a match with no people. The fire burns
+  the squads and the Marines at its plain rate, however long they stand in it.
+  It burns the Hunters much more slowly. Left alone, they usually last until
+  about two thirds of the way through the match. If the fire takes the last
+  Hunter, nothing drops.
 - Vehicles. Three Warthogs and three Ghosts, in new places each match. The
   fire destroys the empty ones. Squad-mates share a Warthog's seats. Only an
   enemy can hijack yours.
@@ -1386,11 +1411,31 @@ The last squad with anyone left wins.
 
 New Server Setup's rules choose squads of two or solos, and turn the gulag,
 the vehicles, the Covenant (with its Hunters) and the Marines off. The
-island's file, `port/assets/glassed/b30.toml`, holds its places and times.
+island's file, `port/assets/glassed/b30.toml`, holds its places and times,
+with the fire's build-up (`[fire]`) and the gulag's waits.
 `NETCODE.md` has what it sends. A dedicated server's rotation, a playlist and
 `host_map` name it `b30:glassed`, and nothing else plays on the island.
 The pause menu on the island needs the default menus (`display.menus = "pc"`
 and `display.menu_engine = "new"`); with others, START opens nothing there.
+
+The host's log has a line that starts `glassed event:` for each thing that
+happens in a match: the match's settings, who is a bot, each landing, each
+death with its cause and place, the gulag, the beacons, the Hunters and their
+prize, the Marines' fight, and the places and results. A player is a slot
+number in them, never a name. Every machine also writes `glassed pool:` lines
+about its own fixed-size pools (effects, objects, AI, particles, sounds and
+others). One says a pool is full, and whether damage, an object, AI, a picture
+or a sound is lost by it: at once the first time, then at most every 10
+seconds for each pool. At the results, one for each pool says the most it held.
+
+`debug.match_log` names a file that both kinds of line are also added to. It
+is never cleared, so it keeps every match. Give a plain file name, such as
+`"matches.log"`, not a full path: it is put in the data folder. As a match
+starts, the log says whether the file could be opened.
+`python tools/glassed_log.py matches.log` prints a summary of each match in
+such a file, or in the game's log, with checks that each match adds up (that
+every player has one result, say). With `--check` it exits with 1 if any of
+them fails. `--plot deaths.svg` draws the deaths on the island.
 
 ## Duel
 
@@ -1928,6 +1973,7 @@ the setting for one start of the game. It has priority over the file.
 | `debug.network_test_lobby_cues` | none | `HALO_NETWORK_TEST_LOBBY_CUES` | Console lines a test's host runs in its first lobby, at their seconds of its setup, before `debug.network_test_start` starts the game (`"<second> <line>\|..."`). |
 | `debug.bot_trace` | `0` | `HALO_BOT_TRACE` | Every this many seconds, each bot's state is written to the log: where it is and where it goes, its path, its target and its weapon. `0`: never. |
 | `debug.play_log` | `""` | `HALO_PLAY_LOG` | A file to write every player's state to, about 60 times a second (`port/linux/game/play_log.c`): where each is, how it moves and aims, its controls, weapon and health; for studying how people play beside the bots. A relative name is in the data folder (the macOS app's, which can write nowhere else). `tools/play_log/` reports on one: `aim.py` (reactions, turning, firing), `fights.py` (the aim and blows metric by metric, people against the bots of each skill), `movement.py` (strafing, jumps, crouching, retreats, spacing), `travel.py` (teleporters, vehicles). |
+| `debug.match_log` | `""` | `HALO_MATCH_LOG` | A file that a Glassed game's `glassed event:` and `glassed pool:` lines are also added to the end of; it is never cleared. Give a relative name, not a full path: it is in the data folder. Empty: none. `tools/glassed_log.py` reads it (refer to "Glassed"). |
 | `debug.bot_player` | `false` | `HALO_BOT_PLAYER` (set) | In a local game with bots (`bots.count`), a bot of its own plays the first player too, and its view is drawn as the player's: footage of a fighter without a person at the controls. |
 | `debug.bot_player_skill` | `false` | `HALO_BOT_PLAYER_SKILL` (set) | With `debug.bot_player`, the player's bot aims and fights as the other bots do at `bots.skill` (their reactions, flicks, tracking lag, misses and blows), not with the steady hand of the trailer's footage: footage of the bots' aim from behind a bot's eyes. |
 | `debug.bot_player_weapon` | `""` | `HALO_BOT_PLAYER_WEAPON` | With `debug.bot_player`, a weapon (part of its tag's name: `sniper`, `rocket`) the player's bot goes for wherever on the map it lies, and keeps; with a sniper rifle it looks through the scope at a distance. |

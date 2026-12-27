@@ -465,8 +465,14 @@ AI's gate and puts each player on team 10 + slot (glassed_ai.c), so the
 network version was raised with it; a build from before it would keep the
 gate shut and the slot teams. A third flag leaves out its Marines (b30's
 own, at the crashed Pelican, which the host places beside the Covenant's
-squads while both flags are clear). A Glassed game's Royale network state
-carries three parts after the config's hash, each of which raised the
+squads while both flags are clear). A Glassed island file's `[fire]` table
+(how the fire on a player builds up, and is lighter after a return) joins the
+map config's hash after the boss when the file has one
+(`royale_glassed_config_hash` in royale_config.c), so a machine whose table
+differs from the host's is told; the host alone deals the fire's damage, and
+the table itself is not sent. The gulag's waits in that file are the host's
+alone and are not in the hash. A Glassed game's Royale network state
+carries four parts after the config's hash, each of which raised the
 network version. First the Pelican beacons' calls (`royale_beacon_write` in
 royale.c): a byte for the squads' count, a bit for each squad whose one
 call is spent (in whole bytes), a byte for the count of the calls being
@@ -474,11 +480,20 @@ held, then 6 bytes a call (the caller's slot, the beacon, and the match
 tick it began in 4, the low byte first). Then the Marines': a byte for
 their fight and 15 for the players they have turned on (zero while they are
 out), which every machine's game_team_is_enemy reads. Then the two Hunters'
-22 bytes: a byte for both being dead, one for the killer's slot plus 1 (0
-for none), 4 for their prize, then for each Hunter 4 for its unit and 4 for
-the match tick it died (`glassed_ai_write_network_state` in glassed_ai.c has
-both). Both dead with no killer and no prize is the fire's doing, and a
-client's feed says so. No reserved
+22 bytes: a byte of two bits (1 for both being dead, 2 for their prize once
+taken, so a machine that joins later marks none on its map), one for the
+killer's slot plus 1 (0 for none), 4 for their prize, then for each Hunter 4
+for its unit and 4 for the match tick it died
+(`glassed_ai_write_network_state` in glassed_ai.c has both). Both dead with no
+killer and no prize is the fire's doing, and a client's feed says so. Last,
+before the clock, the gulag's waiting players who have nobody to fight
+(`royale_gulag_waits_write` in royale_gulag.c): a byte for their count, 2 at
+most, then 5 bytes each (the player's slot, and the match tick their wait
+ends in 4, the low byte first), so every machine counts the same wait down. A
+called beacon's tone, its line on the other squads' screens and its beat on
+the map send nothing: each machine works them out from the calls above.
+Nor does the red glow at the screen's edges, which each machine draws from
+the fire's front as it has it. No reserved
 byte is left, and five bits of this one: an option after them changes what
 is sent. Its mode's own value
 (`_game_mode_glassed`) is new on the wire too: a client learns the mode
