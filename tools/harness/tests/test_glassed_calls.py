@@ -1,7 +1,8 @@
 """Glassed's calls in the game's own code, where the rules' tests (test_glassed_ai_rules.py and the screen's) cannot see:
 the Marines' fight asks the drop's clock and not the players, the host works out each tick whether a person is near and
 tells each side again, and a hit on the two groups is asked whether it is held before its share is taken. The prize's
-line asks whether the prize is marked, not whether the Hunters fell, and the map's log names its marker."""
+line asks whether the prize is marked, not whether the Hunters fell, and the map's log names its marker. The beacon
+tone's reach is raised only in a Glassed game, and put back in the start and the reset."""
 
 import re
 import sys
@@ -14,7 +15,8 @@ from harness import function, mutated, read  # noqa: E402
 
 AI = "port/linux/game/glassed_ai.c"
 SCREEN = "port/linux/game/glassed_screen.c"
-FILES = (AI, SCREEN)
+AUDIO = "port/linux/game/royale_audio.c"
+FILES = (AI, SCREEN, AUDIO)
 
 # what must be there, each once and in this order: the file, the function, the lines, and what is wrong without them
 ORDERS = [
@@ -38,6 +40,14 @@ ORDERS = [
      "the prize's line does not ask the prize"),
     (SCREEN, "glassed_screen_log_model", ('{ "you", "squad", "beacon", "gulag", "pod", "hunter", "prize" };',),
      "a marker's kind has no name in the log"),
+    (SCREEN, "glassed_screen_calls_tick", ("glassed_screen_call_step(", "royale_audio_beacon_tone(&position);",
+                                           "glassed_screen_call_told(", "A SQUAD IS CALLING A PELICAN"),
+     "a call's tone or line is not asked of the rules"),
+    (AUDIO, "royale_audio_start", ("royale_audio_call_give_back();", "csmemset(&royale_audio, 0",
+                                   "if (royale_glassed())\n\t\troyale_audio_call_take();"),
+     "the tone's reach is not raised in a Glassed game alone, or not put back first"),
+    (AUDIO, "royale_audio_reset", ("royale_audio_call_give_back();", "csmemset(&royale_audio, 0"),
+     "the tone's reach is not put back at the reset"),
 ]
 
 
@@ -77,6 +87,11 @@ NEGATIVE_CONTROLS = {
     "line-by-the-fall": (AI, "glassed_ai_prize_line_due(royale_match_time(), glassed_ai.prize_since, marked,",
                          "glassed_ai_prize_line_due(royale_match_time(), glassed_ai.prize_since, glassed_ai.boss_down,",
                          "does not ask the prize"),
+    "tone-unasked": (SCREEN, "royale_audio_beacon_tone(&position);", ";", "tone or line"),
+    "reach-in-royale": (AUDIO, "if (royale_glassed())\n\t\troyale_audio_call_take();", "royale_audio_call_take();",
+                        "Glassed game alone"),
+    "reach-kept-at-start": (AUDIO, "royale_audio_call_give_back();\n\tcsmemset(&royale_audio, 0, sizeof(royale_audio));"
+                            "\n\tfor", "csmemset(&royale_audio, 0, sizeof(royale_audio));\n\tfor", "Glassed game alone"),
     "prize-unnamed": (SCREEN, '"hunter", "prize" };', '"hunter" };', "no name in the log"),
 }
 

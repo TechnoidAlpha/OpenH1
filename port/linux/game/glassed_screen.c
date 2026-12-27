@@ -70,6 +70,7 @@ plain values: tools/harness/tests/test_glassed_screen.py. */
 #include "glassed_ai.h"
 #include "glassed_screen.h"
 #include "royale.h"
+#include "royale_audio.h"
 #include "royale_beam.h"
 #include "royale_loot.h"
 #include <math.h>
@@ -1080,6 +1081,17 @@ static void glassed_screen_calls_tick(
 	}
 	glassed_screen_call_step(&glassed_screen.calls, now, phase == ROYALE_PHASE_PLAY || phase == ROYALE_PHASE_ENDGAME,
 		royale_seconds_to_ticks(ROYALE_BEACON_CALL_SECONDS), held, count, &due);
+	for (index = 0; index < due.tone_count; index++)
+	{
+		real_point3d position;
+
+		if (!royale_glassed_beacon(due.tone_beacon[index], &position))
+			continue;
+		position.z += 0.5f;
+		royale_audio_beacon_tone(&position);
+		platform_log("glassed screen: t%ld call tone at beacon %d (%.1f, %.1f, %.1f)", now, due.tone_beacon[index],
+			position.x, position.y, position.z);
+	}
 	for (index = 0; index < due.line_count; index++)
 	{
 		struct glassed_screen_call const *call = &due.line[index];

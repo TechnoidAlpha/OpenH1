@@ -38,6 +38,9 @@ def problems(files):
     for part in ("glassed_ai", "glassed_screen", "glassed_map"):
         if f"\t{part}_reset();" not in reset:
             found.append(f"royale_reset does not reset {part}")
+    # (the beacon tone's raised reach, given back before the sounds are forgotten)
+    if "royale_audio_call_give_back();" not in function(files["royale_audio.c"], "royale_audio_reset"):
+        found.append("royale_audio_reset keeps the tone's reach raised")
     engine = files["game_engine.c"]
     for name in ("game_engine_initialize_for_new_map", "game_engine_dispose_from_old_map"):
         if "royale_reset();" not in function(engine, name):
@@ -65,6 +68,8 @@ NEGATIVE_CONTROLS = {
     "glassed-ai-not-reset": ("royale.c", "\tglassed_ai_reset();\n", ""),
     "glassed-screen-not-reset": ("royale.c", "\tglassed_screen_reset();\n", ""),
     "glassed-map-not-reset": ("royale.c", "\tglassed_map_reset();\n", ""),
+    "tone-not-given-back": ("royale_audio.c", "\troyale_audio_call_give_back();\n\t/* (the map's sounds are let go",
+                            "\t/* (the map's sounds are let go"),
     "no-reset-at-end": ("game_engine.c", "\troyale_map_restore();\n\troyale_reset();\n", "\troyale_map_restore();\n"),
     "beam-render-ungated": ("royale_beam.c", "\tif (!royale_active())\n\t\treturn;\n\troyale_beam_render_fire();",
                             "\troyale_beam_render_fire();"),
