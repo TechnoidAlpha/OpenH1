@@ -233,12 +233,13 @@ static boolean server_gametype_build(char const *gametype, struct server_rule co
 	struct game_variant *variant, struct game_variant_options *options, char *reason, long reason_size)
 {
 	short index = !strncmp(gametype, "glassed", 7) || !strcmp(gametype, "saved=ours") ? GLASSED :
-		!strcmp(gametype, "ctf") ? CTF : !strcmp(gametype, "royale") ? ROYALE : !strcmp(gametype, "duel") ? DUEL : SLAYER;
+		!strcmp(gametype, "ctf") ? CTF : !strcmp(gametype, "royale") ? ROYALE : !strncmp(gametype, "duel", 4) ? DUEL : SLAYER;
 
 	*variant = gametypes[index].variant;
 	*options = gametypes[index].options;
-	/* (glassed+teams=1: Slayer's engine with Glassed's mode, on teams) */
-	if (!strcmp(gametype, "glassed_teams"))
+	/* (glassed+teams=1: Slayer's engine with Glassed's mode, on teams; and
+	duel+teams=1) */
+	if (!strcmp(gametype, "glassed_teams") || !strcmp(gametype, "duel_teams"))
 		variant->universal_variant.teams = TRUE;
 	return TRUE;
 }
@@ -969,6 +970,7 @@ int main(int argc, char **argv)
 		/* (Duel off: said, on a server how to start it again) */
 		duel_on = FALSE;
 		CHECK_REFUSED("chillout:duel", "then restart the server");
+		CHECK_PLAYS("chillout:duel_teams");
 		server_mode = FALSE;
 		CHECK_REFUSED("chillout:duel", "game.duel = true turns it on");
 		CHECK_REFUSED("b30:duel", "campaign level");
@@ -1051,10 +1053,27 @@ int main(int argc, char **argv)
 		CHECK(!network_host_game_change("b30:glassed", _host_game_now, NONE, reason, sizeof(reason)) &&
 			strstr(reason, "Legacy"), "a Legacy game ended for Glassed: %s", reason);
 		CHECK(!host_game.has_next, "Glassed waits for a Legacy game's end");
+		CHECK(!network_host_game_change("chillout:duel", _host_game_now, NONE, reason, sizeof(reason)) &&
+			strstr(reason, "Duel is not played in a Legacy game") && !host_game.has_next, "a Legacy game ended for Duel: %s",
+			reason);
+		/* (Duel in the lobby, by its name; the lobby's own map and gametype
+		stay, and a map alone is changed whatever the gametype) */
+		test_server.playing = FALSE;
+		logged[0] = 0;
+		CHECK(!network_host_game_change("chillout:duel", _host_game_now, NONE, reason, sizeof(reason)) &&
+			strstr(logged, "Duel is not played in a Legacy game"), "Duel in a Legacy lobby: %s", logged);
+		CHECK_MAP(BLOOD_GULCH, "a refused Duel changed the map to %s", lobby_map());
+		CHECK(network_host_game_change("chillout:duel_teams", _host_game_now, NONE, reason, sizeof(reason)),
+			"Duel on teams refused: %s", reason);
+		CHECK(network_host_game_change("chillout", _host_game_now, NONE, reason, sizeof(reason)), "a map alone refused: %s",
+			reason);
+		test_server.playing = TRUE;
 		CHECK(network_host_game_change("chillout:ctf", _host_game_after, NONE, reason, sizeof(reason)), "refused: %s", reason);
 		standard = TRUE;
 		CHECK(network_host_game_change("b30:glassed", _host_game_after, NONE, reason, sizeof(reason)) && host_game.has_next,
 			"refused in an OpenH1 game: %s", reason);
+		CHECK(network_host_game_change("chillout:duel", _host_game_after, NONE, reason, sizeof(reason)) && host_game.has_next,
+			"Duel refused in an OpenH1 game: %s", reason);
 		return 0;
 	}
 	CASE("lobby-words")

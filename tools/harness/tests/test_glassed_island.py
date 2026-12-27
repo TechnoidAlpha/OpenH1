@@ -159,6 +159,9 @@ NEGATIVE_CONTROLS = {
                           "chillout:duel not refused"),
     # ... every gametype refused with it
     "duel-off-refuses-all": ((ISLAND, " &&\n\t\toptions->mode == _game_mode_duel)", ")"), "rotation", "refused: Duel is"),
+    # ... Duel on teams with it, which is Team Slayer whatever game.duel says
+    "duel-off-refuses-teams": ((ISLAND, " && !variant->universal_variant.teams &&\n\t\toptions->mode == _game_mode_duel",
+                                " &&\n\t\toptions->mode == _game_mode_duel"), "rotation", "chillout:duel_teams"),
     # ... said over the island's own reason
     "duel-off-over-island": ((ISLAND, "if (!entry->rejected[0] && variant->game_engine_index", "if (variant->game_engine_index"),
                              "rotation", "b30:duel not refused"),
@@ -186,6 +189,11 @@ NEGATIVE_CONTROLS = {
     # a Legacy host's lobby set to the island, for Slayer
     "legacy-host": ((HOST, "if (!checked.rejected[0] && checked.island && !glassed_island_variant(&variant, &options))",
                      "if (FALSE)"), "host-map-legacy", "a Legacy game on the island"),
+    # ... for a Duel, in its game and in its lobby
+    "legacy-duel-game-ended": ((HOST, "if (!network_host_game_in_lobby() && !network_standard_hosting() && host_game_entry_duel",
+                                "if (FALSE && host_game_entry_duel"), "host-map-legacy", "a Legacy game ended for Duel"),
+    "legacy-duel-host": ((HOST, "if (!checked.rejected[0] && !network_standard_hosting() && host_game_entry_duel",
+                          "if (FALSE && host_game_entry_duel"), "host-map-legacy", "Duel in a Legacy lobby"),
     # the lobby's words of Slayer
     "kills-said": ((LOBBY, "\tcase _game_mode_glassed:\n", "\tcase NUMBER_OF_GAME_MODES:\n"), "lobby-words",
                    "Glassed's limits"),
@@ -227,6 +235,7 @@ def generated(fault=None):
             "network_host_game_playlist_after", "network_host_game_playlist_try", "network_host_game_lobby_takes",
             "network_host_game_entry_keeps", "network_host_game_variant_kept", "host_game_hosting_any",
             "network_host_game_cooperative", "network_host_game_hosting", "network_host_game_in_lobby", "host_game_entry",
+            "host_game_entry_duel",
             "host_game_apply_limits", "host_game_apply", "host_game_apply_entry", "host_game_apply_limits_to_lobby",
             "network_host_game_playlist", "network_host_game_cancel", "network_host_game_change",
             "host_game_apply_island_again", "network_host_game_lobby_take", "host_game_gametype_glassed", "host_game_map_listed", "host_game_lists_read",

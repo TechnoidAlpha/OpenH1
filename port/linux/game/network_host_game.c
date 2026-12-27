@@ -599,6 +599,21 @@ static boolean host_game_entry(
 	return TRUE;
 }
 
+/* whether the entry names Duel, free for all as it is written: in a Legacy
+game that is plain Slayer (a map alone keeps the lobby's gametype, whatever
+it is) */
+static boolean host_game_entry_duel(
+	struct server_entry const *entry)
+{
+	struct game_variant variant;
+	struct game_variant_options options;
+	char reason[SERVER_REASON_SIZE];
+
+	return entry->gametype[0] && server_gametype_build(entry->gametype, entry->rules, entry->rule_count, &variant,
+		&options, reason, sizeof(reason)) && variant.game_engine_index == game_engine_slayer &&
+		!variant.universal_variant.teams && options.mode == _game_mode_duel;
+}
+
 /* the lobby's limits set to those asked for (the host's variant and its
 options, the menus' too: network_game_server_variant_options) */
 static void host_game_apply_limits(
@@ -658,6 +673,8 @@ static boolean host_game_apply(
 	glassed_island_check_entry(&checked, &variant, &options);
 	if (!checked.rejected[0] && checked.island && !glassed_island_variant(&variant, &options))
 		snprintf(checked.rejected, sizeof(checked.rejected), "Glassed is not played in a Legacy game");
+	if (!checked.rejected[0] && !network_standard_hosting() && host_game_entry_duel(entry))
+		snprintf(checked.rejected, sizeof(checked.rejected), "Duel is not played in a Legacy game");
 	if (checked.rejected[0])
 	{
 		console_warning("host: %s cannot be played: %s", entry->text, checked.rejected);
@@ -961,6 +978,11 @@ boolean network_host_game_change(
 	if (entry.island && !network_host_game_in_lobby() && !network_standard_hosting())
 	{
 		snprintf(reason, (size_t)reason_size, "Glassed is not played in a Legacy game");
+		return FALSE;
+	}
+	if (!network_host_game_in_lobby() && !network_standard_hosting() && host_game_entry_duel(&entry))
+	{
+		snprintf(reason, (size_t)reason_size, "Duel is not played in a Legacy game");
 		return FALSE;
 	}
 	/* (in the lobby: at once, whenever it was asked for) */
