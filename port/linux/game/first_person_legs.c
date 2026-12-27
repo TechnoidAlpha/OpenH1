@@ -304,13 +304,15 @@ static boolean first_person_legs_enabled(
 
 /* the player's own unit, seen from inside it: its legs drawn (on foot,
 alive, not hidden; in the VR mode, in a seat too: first_person_legs_vr_
-seated) */
+seated). Not for a unit of no local player, as a squad-mate's watched in
+Glassed or Royale: their body is not drawn about the camera */
 boolean first_person_legs_wanted(
 	long object_index)
 {
 	struct object_datum *object = object_try_and_get(object_index);
 
-	if (!first_person_legs_enabled(object_index) || !object || object->object.type != _object_type_biped ||
+	if (first_person_legs_local_player(object_index) == NONE || !first_person_legs_enabled(object_index) ||
+		!object || object->object.type != _object_type_biped ||
 		TEST_FLAG(object->object.damage_flags, _object_dead_bit) ||
 		TEST_FLAG(object->object.flags, _object_invisible_bit))
 	{
