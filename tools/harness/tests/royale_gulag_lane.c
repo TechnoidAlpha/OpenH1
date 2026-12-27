@@ -25,6 +25,7 @@ struct data_iterator { long datum_index, next; };
 
 struct royale_map_config { struct royale_gulag_arena gulag; };
 struct royale_glassed_config { short beam_shape, surge_stages; };
+struct game_variant_options { boolean royale_gulag; };
 
 /* ---------- the match */
 #define PLAYERS 8
@@ -76,6 +77,10 @@ static struct unit_datum *unit_get(long unit_index) { return NULL; }
 static void unit_kill(long unit_index) { }
 static void object_get_origin(long object_index, real_point3d *origin) { }
 static void player_teleport(long player_index, long other, real_point3d const *point) { }
+/* (the screens' question, whether the match has a gulag: no one asks it here) */
+static struct game_variant_options const fake_options = { TRUE };
+static struct royale_map_config const *royale_map_config_get(void) { return NULL; }
+static struct game_variant_options const *game_variant_options_get(void) { return &fake_options; }
 
 #include "generated.inc"
 
