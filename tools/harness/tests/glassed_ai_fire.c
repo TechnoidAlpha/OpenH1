@@ -198,8 +198,10 @@ static void glassed_events_prize(struct royale_rules const *rules, char const *w
 	snprintf(told + strlen(told), sizeof(told) - strlen(told), "prize %s %ld;", what, slot);
 }
 static char const *tag_get_name(long index) { return "a rocket launcher"; }
-static struct unit_datum *glassed_ai_living_player_unit(struct player_datum const *player) { return NULL; }
-static real distance3d(real_point3d const *a, real_point3d const *b) { return 0.0f; }
+static real distance3d(real_point3d const *a, real_point3d const *b)
+{
+	return sqrtf((a->x - b->x) * (a->x - b->x) + (a->y - b->y) * (a->y - b->y) + (a->z - b->z) * (a->z - b->z));
+}
 static long royale_loot_place_prize(short tier, unsigned long seed, real_point3d const *position, char const **name)
 {
 	prizes++;
@@ -658,6 +660,24 @@ int main(int argc, char **argv)
 		prize_here = FALSE;
 		glassed_ai_prize_watch();
 		CHECK(!strcmp(told, "prize gone -1;"), "a prize gone: %s", told);
+		/* used up, two living players within 2 of where it lay: the nearer
+		one's */
+		set_up(0.03f);
+		glassed_ai.boss_config = &boss;
+		boss_fallen(BY_A_PLAYER);
+		for (index = 0; index < 2; index++)
+		{
+			holder = follow(10.0f, 100.0f, 0.0f, _glassed_ai_group_squad);
+			units[holder].object.position = glassed_ai.prize_point;
+			units[holder].object.position.x += index == 0 ? 1.5f : 0.5f;
+			players[index].unit_index = holder;
+		}
+		told[0] = 0;
+		prize_here = TRUE;
+		glassed_ai_prize_watch();
+		prize_here = FALSE;
+		glassed_ai_prize_watch();
+		CHECK(!strcmp(told, "prize taken 1;"), "a prize used up: %s", told);
 		/* the fire takes the last: no prize */
 		told[0] = 0;
 		boss_fallen(BY_THE_FIRE);

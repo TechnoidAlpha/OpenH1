@@ -25,6 +25,8 @@ NEGATIVE_CONTROLS = {
     "placing-untold": (('glassed_events_prize(royale_rules_now(), glassed_ai.prize != NONE ? "placed" : "none", name,',
                         'untold(royale_rules_now(), "", name,'), "told"),
     "taking-untold": (('glassed_events_prize(royale_rules_now(), "taken",', 'untold(royale_rules_now(), "taken",'), "told"),
+    "gone-untold": (("glassed_events_prize(royale_rules_now(), nearest != NONE",
+                     "untold(royale_rules_now(), nearest != NONE"), "told"),
     "no-prize-untold": (('glassed_events_prize(royale_rules_now(), "none",', 'untold(royale_rules_now(), "none",'), "told"),
     # the feed's line logged as the screens have it, the player's name in it
     "name-in-the-line": (("if (!fire && name[0])", "if (!fire && name[0] == 1)"), "last-hunter"),
@@ -116,8 +118,8 @@ def generated(fault=None):
         "glassed_ai_boss_killer", "glassed_ai_fire_share", "glassed_ai_prize_marked", "glassed_ai_prize_line_due"]] +
                      [function(beam, name) for name in ["royale_beam_hit", "royale_beam_burn_unit"]] +
                      [function(ai, name) for name in [
-                         "glassed_ai_absolute", "glassed_ai_tracked_unit", "glassed_ai_boss_index", "glassed_ai_fire",
-                         "glassed_ai_boss_dead", "glassed_ai_boss_last", "glassed_ai_boss_feed", "glassed_ai_boss_death",
+                         "glassed_ai_absolute", "glassed_ai_living_player_unit", "glassed_ai_tracked_unit",
+                         "glassed_ai_boss_index", "glassed_ai_fire", "glassed_ai_boss_dead", "glassed_ai_boss_last", "glassed_ai_boss_feed", "glassed_ai_boss_death",
                          "glassed_ai_deaths", "glassed_ai_boss_tick", "glassed_ai_boss_take", "glassed_ai_write_four",
                          "glassed_ai_read_four", "glassed_ai_write_network_state", "glassed_ai_read_network_state",
                          "glassed_ai_unit_group", "glassed_ai_prize_place", "glassed_ai_prize_mark",
