@@ -356,6 +356,21 @@ int main(int argc, char **argv)
 			CHECK(logged == burnt, "step %ld (to state %d): the log says %d, the fire %d", index, path[index], logged, burnt);
 		}
 		CHECK(returns == 4, "%ld returns on the path", returns);
+		/* (two changes in one tick, the log told of each and the fire stepping
+		once: one let out of the gulag in the drop, stood and at once dropped
+		from the sky, as royale_gulag_win does it) */
+		set(0, ROYALE_RULES_GULAG, _glassed_events_by_lane);
+		royale_beam_burn_step(&fire, &burn, ROYALE_PLAYER_GULAG, FALSE, FALSE);
+		glassed_events.slots[0].way = _glassed_events_way_drop;
+		burn.back = 0;
+		royale_rules_set_state(&rules, &(struct royale_rules_settings){ 0 }, 0, ROYALE_RULES_ALIVE);
+		glassed_events_scan(&rules, slot_player, _glassed_events_by_lane);
+		royale_rules_set_state(&rules, &(struct royale_rules_settings){ 0 }, 0, ROYALE_RULES_FALLING);
+		glassed_events_scan(&rules, slot_player, _glassed_events_by_lane);
+		royale_beam_burn_step(&fire, &burn, ROYALE_PLAYER_FALLING, FALSE, FALSE);
+		CHECK(rules.slots[0].state == ROYALE_RULES_FALLING && glassed_events.slots[0].way == _glassed_events_way_gulag &&
+			burn.back > 0, "two changes in a tick: state %d, the log's way %d, the fire %d", rules.slots[0].state,
+			glassed_events.slots[0].way, burn.back > 0);
 		/* (watching never comes straight back to falling or alive: the rules
 		refuse it, and a beacon's return is aboard) */
 		rules.slots[0].state = ROYALE_RULES_SPECTATING;

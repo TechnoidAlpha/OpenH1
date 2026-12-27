@@ -62,6 +62,11 @@ NEGATIVE_CONTROLS = {
                     "death-fire"),
     "a-beacons-return-unseen": ("if (before == ROYALE_RULES_SPECTATING && after == ROYALE_RULES_IN_PELICAN)",
                                 "if (before == ROYALE_RULES_SPECTATING && after == ROYALE_RULES_FALLING)", "returns-agree"),
+    # one stood and dropped on one tick: the second change takes the first one's return back
+    "the-drop-forgets-the-return": ("\tif (after == ROYALE_RULES_FALLING)\n\t\tentry->air_since = now;",
+                                    "\tif (before == ROYALE_RULES_ALIVE && after == ROYALE_RULES_FALLING)\n"
+                                    "\t\tentry->way = _glassed_events_way_drop;\n"
+                                    "\tif (after == ROYALE_RULES_FALLING)\n\t\tentry->air_since = now;", "returns-agree"),
     "limit-kept": ('how == _glassed_events_how_alone && entry->limit ? entry->limit : "none"',
                    'entry->limit ? entry->limit : "none"', "gulag-times"),
     # a followed unit's death: the Covenant's side left out, any unit told, or the hold not kept
