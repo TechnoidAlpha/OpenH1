@@ -18,7 +18,10 @@ bounds) takes the stage's damage per second, a share each tick, from the
 host (a client's would be the host's twice). Downed players too; not the
 gulag's, nor those in a Pelican. Glassed's own Covenant and Marines burn at
 the same rate, the Hunters much more slowly, each hit once a second
-(royale_beam_burn_unit, asked by glassed_ai.c).
+(royale_beam_burn_unit, asked by glassed_ai.c). (Glassed's) A player takes
+more the longer they stay in it (the island file's [fire] table), until the
+last surge; the AI does not. A player just back from the GULAG or by a
+beacon takes less for a while, until they hurt a player of another squad.
 
 What is seen and heard (each machine's own, nothing simulated):
 - columns of energy at the front, from the ground to far up the sky, drawn
@@ -626,6 +629,34 @@ static char const *const royale_beam_damage_names[] =
 	"globals\\distance",
 };
 
+/* (Glassed's) the fire on a player (the island file's [fire] table), its
+seconds as ticks */
+struct royale_beam_fire
+{
+	boolean on; /* the file has the table (else the stage's damage alone) */
+	real start_share;
+	real top_share;
+	long full_ticks;
+	long rise_ticks;
+	long top_ticks;
+	long cool_ticks;
+	real back_share;
+	long back_ticks;
+};
+
+/* each slot's time in the fire, on every machine (only the host deals by
+it) */
+struct royale_beam_burn
+{
+	long holder; /* the player it counts for */
+	short state; /* theirs on the last tick */
+	long inside; /* the count: ticks in the fire */
+	long outside; /* ticks since they were last in it */
+	long heat; /* the count the last tick's share was taken from */
+	real share; /* the last tick's, of the stage's damage */
+	long back; /* just back: ticks of the lighter fire left */
+};
+
 static struct
 {
 	boolean running;
@@ -665,6 +696,10 @@ static struct
 	real column_ground[ROYALE_BEAM_COLUMNS];
 	unsigned long effect_seed;
 } royale_beam;
+
+/* (apart from the sweep's state above, with each slot's time) */
+static struct royale_beam_fire royale_beam_fire;
+static struct royale_beam_burn royale_beam_burns[ROYALE_MAXIMUM_PLAYERS];
 
 /* (Glassed's sealed doors) each glowing side's columns, at most
 ROYALE_BEAM_SEAM_POINTS a spacing apart, how far outside the side they
@@ -766,6 +801,22 @@ static long royale_beam_first_cosmetic_effect(
 	return NONE;
 }
 
+static void royale_beam_fire_set(
+	struct royale_beam_fire *fire,
+	struct royale_glassed_fire const *file,
+	real ticks_per_second)
+{
+	fire->on = TRUE;
+	fire->start_share = file->start_share;
+	fire->top_share = file->top_share;
+	fire->full_ticks = (long)(file->full_seconds * ticks_per_second + 0.5f);
+	fire->rise_ticks = (long)(file->rise_seconds * ticks_per_second + 0.5f);
+	fire->top_ticks = (long)(file->top_seconds * ticks_per_second + 0.5f);
+	fire->cool_ticks = (long)(file->cool_seconds * ticks_per_second + 0.5f);
+	fire->back_share = file->back_share;
+	fire->back_ticks = (long)(file->back_seconds * ticks_per_second + 0.5f);
+}
+
 void royale_beam_start(
 	struct royale_map_config const *config)
 {
@@ -775,6 +826,8 @@ void royale_beam_start(
 
 	csmemset(&royale_beam, 0, sizeof(royale_beam));
 	csmemset(&royale_beam_doors, 0, sizeof(royale_beam_doors));
+	csmemset(&royale_beam_fire, 0, sizeof(royale_beam_fire));
+	csmemset(royale_beam_burns, 0, sizeof(royale_beam_burns));
 	royale_beam.play_start = NONE;
 	royale_beam.hum = NONE;
 	for (index = 0; index < ROYALE_MAXIMUM_PLAYERS; index++)
@@ -892,6 +945,9 @@ void royale_beam_start(
 	royale_beam.ticks_per_second = (real)royale_seconds_to_ticks(100.0f) / 100.0f;
 	if (royale_beam.ticks_per_second <= 0.0f)
 		royale_beam.ticks_per_second = 30.0f;
+	/* (the fire's own seconds: the test's speed moves the front, not them) */
+	if (glassed && glassed->fire_count > 0)
+		royale_beam_fire_set(&royale_beam_fire, &glassed->fire, royale_beam.ticks_per_second);
 	royale_beam.effect_seed = royale_match_seed() ^ 0x676C6173UL;
 
 	royale_beam.contrail = royale_beam_first_tag(CONTRAIL_DEFINITION_TAG,
@@ -1285,6 +1341,171 @@ static boolean royale_beam_state_burns(
 	return state == ROYALE_PLAYER_ALIVE || state == ROYALE_PLAYER_DOWNED;
 }
 
+/* the share of the stage's damage a player takes after so many ticks in the
+fire: rising to all of it, holding there, then rising to the most */
+static real royale_beam_build_share(
+	struct royale_beam_fire const *fire,
+	long ticks)
+{
+	if (ticks < fire->full_ticks)
+		return fire->start_share + (1.0f - fire->start_share) * (real)ticks / (real)fire->full_ticks;
+	if (ticks < fire->rise_ticks)
+		return 1.0f;
+	if (ticks < fire->top_ticks)
+	{
+		return 1.0f + (fire->top_share - 1.0f) * (real)(ticks - fire->rise_ticks) /
+			(real)(fire->top_ticks - fire->rise_ticks);
+	}
+	return fire->top_share;
+}
+
+/* the last surge has begun (a tick of the sweep; NONE: a beam with none):
+from then on the fire is the stage's alone */
+static boolean royale_beam_burn_flat(
+	long tick,
+	long last_surge)
+{
+	return last_surge != NONE && tick >= last_surge;
+}
+
+/* the strength of the fire's red on a player's screen, by the share their
+time in it gives: fainter at first, stronger the longer they stay; never
+fainter than the plain red in the last surge */
+static real royale_beam_wash(
+	real build,
+	boolean flat)
+{
+	real wash = 0.6f + 0.4f * build;
+
+	return flat && wash < 1.0f ? 1.0f : wash;
+}
+
+/* one player's tick of the fire: the share of the stage's damage they take
+on it, by the count before this tick is added, then the count moved: up in
+the fire; out of it held for a while, then down a tick a tick. One out of
+the fight starts cold. One back from the GULAG or by a beacon takes less for
+a while, counted from when they stand on the island */
+static real royale_beam_burn_step(
+	struct royale_beam_fire const *fire,
+	struct royale_beam_burn *burn,
+	enum royale_player_state state,
+	boolean inside,
+	boolean flat)
+{
+	real share;
+
+	if ((burn->state == ROYALE_PLAYER_GULAG || burn->state == ROYALE_PLAYER_SPECTATING) &&
+		(state == ROYALE_PLAYER_IN_PELICAN || state == ROYALE_PLAYER_FALLING || state == ROYALE_PLAYER_ALIVE))
+	{
+		burn->back = fire->back_ticks;
+	}
+	burn->state = (short)state;
+	if (state != ROYALE_PLAYER_ALIVE && state != ROYALE_PLAYER_DOWNED && state != ROYALE_PLAYER_IN_PELICAN &&
+		state != ROYALE_PLAYER_FALLING)
+	{
+		burn->inside = 0;
+		burn->outside = 0;
+		burn->back = 0;
+	}
+	if (flat)
+		burn->back = 0;
+	burn->heat = burn->inside;
+	share = flat ? 1.0f : royale_beam_build_share(fire, burn->inside);
+	if (burn->back > 0 && (state == ROYALE_PLAYER_ALIVE || state == ROYALE_PLAYER_DOWNED))
+	{
+		share *= fire->back_share;
+		burn->back--;
+	}
+	if (inside)
+	{
+		burn->outside = 0;
+		if (burn->inside < fire->top_ticks)
+			burn->inside++;
+	}
+	else if (++burn->outside > fire->cool_ticks && burn->inside > 0)
+	{
+		burn->inside--;
+	}
+	burn->share = share;
+	return share;
+}
+
+/* (the host's) a returner's lighter fire has ended, with what is left of
+them */
+static void royale_beam_back_over(
+	long slot,
+	long unit_index,
+	char const *why)
+{
+	struct unit_datum *unit = unit_index == NONE ? NULL : (struct unit_datum *)unit_try_and_get(unit_index);
+
+	platform_log("royale beam: slot %ld's lighter fire over (%s), health %.3f, shields %.3f, sweep tick %ld", slot, why,
+		unit ? unit->object.body_vitality : 0.0f, unit ? unit->object.shield_vitality : 0.0f, royale_beam.ticks);
+}
+
+/* every machine's: each slot's count moved a tick, one with no player
+cleared */
+static void royale_beam_burn_tick(
+	void)
+{
+	struct data_iterator iterator;
+	struct player_datum *player;
+	boolean taken[ROYALE_MAXIMUM_PLAYERS];
+	boolean flat;
+	long slot;
+
+	if (!royale_beam_fire.on)
+		return;
+	flat = royale_beam_burn_flat(royale_beam.ticks, royale_beam_last_surge_start());
+	csmemset(taken, 0, sizeof(taken));
+	data_iterator_new(&iterator, player_data);
+	while ((player = (struct player_datum *)data_iterator_next(&iterator)) != NULL)
+	{
+		enum royale_player_state state = royale_player_state(iterator.datum_index);
+		struct royale_beam_burn *burn;
+		real_point3d position;
+		boolean inside = FALSE;
+		long before;
+		long before_back;
+
+		slot = DATUM_INDEX_TO_ABSOLUTE_INDEX(iterator.datum_index);
+		if (!VALID_INDEX(slot, ROYALE_MAXIMUM_PLAYERS))
+			continue;
+		taken[slot] = TRUE;
+		burn = &royale_beam_burns[slot];
+		/* (a new player in a leaver's slot starts with nothing of theirs) */
+		if (burn->holder != iterator.datum_index)
+		{
+			csmemset(burn, 0, sizeof(*burn));
+			burn->holder = iterator.datum_index;
+			burn->state = ROYALE_PLAYER_NONE;
+		}
+		if (royale_beam_state_burns(state) && player->unit_index != NONE && unit_try_and_get(player->unit_index))
+		{
+			object_get_origin(player->unit_index, &position);
+			inside = royale_beam_depth(&position) > 0.0f;
+		}
+		before = burn->inside;
+		before_back = burn->back;
+		royale_beam_burn_step(&royale_beam_fire, burn, state, inside, flat);
+		if (network_game_distributed_client())
+			continue;
+		if (before == 0 && burn->inside > 0)
+			platform_log("royale beam: slot %ld in the fire, sweep tick %ld", slot, royale_beam.ticks);
+		else if (before > 0 && burn->inside == 0 && royale_beam_state_burns(state))
+			platform_log("royale beam: slot %ld cooled, sweep tick %ld", slot, royale_beam.ticks);
+		if (before_back == 0 && burn->back > 0)
+			platform_log("royale beam: slot %ld just back, the fire lighter for them, sweep tick %ld", slot, royale_beam.ticks);
+		else if (before_back > 0 && burn->back == 0 && !flat && royale_beam_state_burns(state))
+			royale_beam_back_over(slot, player->unit_index, "time");
+	}
+	for (slot = 0; slot < ROYALE_MAXIMUM_PLAYERS; slot++)
+	{
+		if (!taken[slot])
+			csmemset(&royale_beam_burns[slot], 0, sizeof(royale_beam_burns[slot]));
+	}
+}
+
 /* one hit of the fire on a unit where it stands, a share of its whole health
 (body and shield); no one's, so no one is credited with it */
 static void royale_beam_hit(
@@ -1309,7 +1530,8 @@ static void royale_beam_hit(
 }
 
 /* the host's: the damage behind the front to the players, a tick's share of
-the stage's (the level's own AI: royale_beam_burn_unit) */
+the stage's, more or less by each one's time in it (the level's own AI:
+royale_beam_burn_unit) */
 static void royale_beam_damage_tick(
 	void)
 {
@@ -1322,12 +1544,12 @@ static void royale_beam_damage_tick(
 	{
 		return;
 	}
-	per_tick = royale_beam.status.damage_per_second / royale_beam.ticks_per_second;
 	data_iterator_new(&iterator, player_data);
 	while ((player = (struct player_datum *)data_iterator_next(&iterator)) != NULL)
 	{
 		enum royale_player_state state = royale_player_state(iterator.datum_index);
 		real_point3d position;
+		long slot = DATUM_INDEX_TO_ABSOLUTE_INDEX(iterator.datum_index);
 		long unit_index;
 		boolean was_dead;
 
@@ -1340,6 +1562,11 @@ static void royale_beam_damage_tick(
 			continue;
 		unit_index = player->unit_index;
 		was_dead = TEST_FLAG(((struct unit_datum *)unit_get(unit_index))->object.damage_flags, _object_dead_bit);
+		/* (this player's alone: the stage's, which the AI's fire and the HUD
+		read, stays as it is) */
+		per_tick = royale_beam.status.damage_per_second / royale_beam.ticks_per_second;
+		if (royale_beam_fire.on && VALID_INDEX(slot, ROYALE_MAXIMUM_PLAYERS))
+			per_tick *= royale_beam_burns[slot].share;
 		royale_beam_hit(unit_index, &position, per_tick);
 		/* (Glassed's: a death by fire said where it is dealt, for the bots'
 		tally; the unit alive before it, then gone, dead, or not the player's
@@ -1347,7 +1574,6 @@ static void royale_beam_damage_tick(
 		if (royale_glassed() && !was_dead)
 		{
 			struct unit_datum *after = (struct unit_datum *)unit_try_and_get(unit_index);
-			long slot = DATUM_INDEX_TO_ABSOLUTE_INDEX(iterator.datum_index);
 
 			if ((!after || TEST_FLAG(after->object.damage_flags, _object_dead_bit) || player->unit_index != unit_index) &&
 				VALID_INDEX(slot, ROYALE_MAXIMUM_PLAYERS))
@@ -1355,9 +1581,34 @@ static void royale_beam_damage_tick(
 				royale_beam.fire_death_ticks[slot] = royale_match_time();
 				platform_log("royale beam: the fire took slot %ld at (%.1f, %.1f), match tick %ld, reach %.3f",
 					slot, position.x, position.y, royale_match_time(), royale_beam.status.front);
+				if (royale_beam_fire.on)
+				{
+					platform_log("royale beam: slot %ld burnt at share %.4f after %ld ticks in the fire, sweep tick %ld, "
+						"%ld lighter ticks left", slot, royale_beam_burns[slot].share, royale_beam_burns[slot].heat,
+						royale_beam.ticks, royale_beam_burns[slot].back);
+				}
 			}
 		}
 	}
+}
+
+/* (royale.c's, the host's) one player has hurt another: a returner who hurts
+a player of another squad burns as everyone does from then */
+void royale_beam_player_hurt(
+	long attacker,
+	long victim)
+{
+	long slot = attacker == NONE ? NONE : DATUM_INDEX_TO_ABSOLUTE_INDEX(attacker);
+	struct player_datum *player;
+
+	if (!VALID_INDEX(slot, ROYALE_MAXIMUM_PLAYERS) || royale_beam_burns[slot].holder != attacker ||
+		royale_beam_burns[slot].back <= 0 || attacker == victim || royale_glassed_mates(attacker, victim))
+	{
+		return;
+	}
+	royale_beam_burns[slot].back = 0;
+	player = player_try_and_get(attacker);
+	royale_beam_back_over(slot, player ? player->unit_index : NONE, "they hurt another squad");
 }
 
 boolean royale_beam_burn_unit(
@@ -1579,6 +1830,7 @@ void royale_beam_tick(
 				royale_match_time());
 		}
 	}
+	royale_beam_burn_tick();
 	royale_beam_damage_tick();
 	royale_beam_local_tick();
 }
@@ -2298,6 +2550,7 @@ void royale_beam_draw(
 	real_point3d eye;
 	real depth;
 	real seconds;
+	real wash = 1.0f;
 	short width, height;
 
 	if (!royale_beam_sweeping())
@@ -2316,6 +2569,18 @@ void royale_beam_draw(
 		{
 			object_get_origin(player->unit_index, &eye);
 			depth = royale_beam_depth(&eye);
+		}
+		/* (their time in the fire, as this machine counts it: not the
+		lighter fire of one just back, which the host alone ends) */
+		if (depth > 0.0f && royale_beam_fire.on)
+		{
+			long slot = DATUM_INDEX_TO_ABSOLUTE_INDEX(player_index);
+
+			if (VALID_INDEX(slot, ROYALE_MAXIMUM_PLAYERS) && royale_beam_burns[slot].holder == player_index)
+			{
+				wash = royale_beam_wash(royale_beam_build_share(&royale_beam_fire, royale_beam_burns[slot].inside),
+					royale_beam_burn_flat(royale_beam.ticks, royale_beam_last_surge_start()));
+			}
 		}
 	}
 	/* (in the view's own coordinates: a split screen's lower window's too) */
@@ -2344,12 +2609,12 @@ void royale_beam_draw(
 		{
 			rectangle2d whole = screen;
 
-			draw_quad(&whole, royale_beam_hud_pixel(1.0f, 0.32f, 0.06f, 0.11f + 0.05f * pulse));
+			draw_quad(&whole, royale_beam_hud_pixel(1.0f, 0.32f, 0.06f, wash * (0.11f + 0.05f * pulse)));
 		}
 		for (band = 0; band < bands; band++)
 		{
 			real alpha = strength * (0.5f + 0.25f * pulse) * (1.0f - (real)band / (real)bands);
-			pixel32 color = royale_beam_hud_pixel(1.0f, 0.18f + 0.02f * band, 0.04f, alpha * 0.55f);
+			pixel32 color = royale_beam_hud_pixel(1.0f, 0.18f + 0.02f * band, 0.04f, wash * alpha * 0.55f);
 			rectangle2d strips[4];
 			short strip;
 
@@ -2401,6 +2666,8 @@ void royale_beam_reset(
 {
 	csmemset(&royale_beam, 0, sizeof(royale_beam));
 	csmemset(&royale_beam_doors, 0, sizeof(royale_beam_doors));
+	csmemset(&royale_beam_fire, 0, sizeof(royale_beam_fire));
+	csmemset(royale_beam_burns, 0, sizeof(royale_beam_burns));
 	royale_beam.play_start = NONE;
 	royale_beam.contrail = NONE;
 	royale_beam.fire_effect = NONE;

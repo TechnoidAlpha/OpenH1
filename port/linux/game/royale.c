@@ -2268,6 +2268,21 @@ boolean royale_winners_label(
 	return TRUE;
 }
 
+/* (royale_beam.c's) the fire on a player is told of their hits */
+void royale_beam_player_hurt(long attacker, long victim);
+
+/* the game calls this on the host alone, for every hit with a player on both
+sides, the killing one too */
+static void royale_player_damaged_player(
+	long damaging_player_index,
+	long dead_player_index,
+	boolean damage_type)
+{
+	if (royale.slayer.player_damaged_player)
+		royale.slayer.player_damaged_player(damaging_player_index, dead_player_index, damage_type);
+	royale_beam_player_hurt(damaging_player_index, dead_player_index);
+}
+
 struct game_engine *royale_engine_get(
 	struct game_engine const *slayer)
 {
@@ -2275,6 +2290,7 @@ struct game_engine *royale_engine_get(
 	royale.engine = *slayer;
 	royale.engine.initialize_for_new_map = royale_initialize_for_new_map;
 	royale.engine.update = royale_update;
+	royale.engine.player_damaged_player = royale_player_damaged_player;
 	royale.engine.player_killed_player = royale_player_killed_player;
 	royale.engine.get_player_score = royale_get_player_score;
 	royale.engine.format_player_score = royale_format_player_score;
