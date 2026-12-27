@@ -42,6 +42,8 @@ KEYS = {
     "beacon": "do slot mate squad beacon held why",
     "hunter": "n of cause by x y z",
     "prize": "do item slot after x y z",
+    "fight": "do slot",
+    "unit": "unit group cause by held x y z",
     "squad_out": "squad place left",
     "end": "match round result winner squads",
     "result": "slot holder squad place rule_kills screen_kills deaths here",
@@ -60,6 +62,7 @@ CHECKS = {
     9: "no one acts after they are out, or without a player line",
     10: "no one waits in the GULAG past their limit with nobody to fight",
     11: "every death by fire fits the island's rule",
+    12: "no unit of the Marines' fight dies to the AI while it is held",
 }
 
 # the game counts a wait as ended on the first tick past it that nothing else happens on
@@ -356,8 +359,15 @@ def check_11(match):
     return faults
 
 
+def check_12(match):
+    return [f"unit {death.get('unit')} ({death.get('group')}) died to the {death.get('cause')} at t={death.get('t')} "
+            "with the fight held"
+            for death in of_kind(match, "unit")
+            if death.get("held") == "1" and death.get("cause") in ("marine", "covenant", "hunter")]
+
+
 CHECKERS = {1: check_1, 2: check_2, 3: check_3, 4: check_4, 5: check_5, 6: check_6, 7: check_7, 8: check_8, 9: check_9,
-            10: check_10, 11: check_11}
+            10: check_10, 11: check_11, 12: check_12}
 
 
 def checked(match):

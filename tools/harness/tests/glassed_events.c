@@ -36,6 +36,7 @@ struct unit_datum
 #define BEAM_DAMAGE 77
 
 static struct royale_rules rules;
+static struct royale_rules const *royale_rules_now(void) { return &rules; }
 static long slot_player[ROYALE_RULES_MAXIMUM_SLOTS];
 static struct player_datum fake_players[ROYALE_RULES_MAXIMUM_SLOTS];
 static struct unit_datum fake_units[ROYALE_RULES_MAXIMUM_SLOTS];
@@ -88,7 +89,13 @@ static long royale_beam_damage_definition(void) { return BEAM_DAMAGE; }
 static short royale_beam_stage_now(void) { return 2; }
 static short royale_beam_surges_started(void) { return 1; }
 static real royale_beam_front(void) { return 0.25f; }
-static short glassed_ai_unit_group(long object_index) { return fake_group; }
+/* one unit's group apart from the rest's */
+static long fake_followed = NONE;
+static short fake_followed_group;
+static short glassed_ai_unit_group(long object_index)
+{
+	return object_index == fake_followed ? fake_followed_group : fake_group;
+}
 static void pool_watch_log(char const *line) { platform_log("%s", line); }
 static boolean fake_kit;
 static boolean royale_loot_has_kit(long player_index) { return fake_kit; }
@@ -711,6 +718,46 @@ int main(int argc, char **argv)
 		CHECK(line_count == 1, "a call done is not broken too");
 		return 0;
 	}
+	CASE("followed")
+	{
+		struct damage_data damage = { 0 };
+
+		start(4);
+		play(100);
+		land_all(4);
+		/* slot 3's unit, no player's, followed; its killer's unit 0 */
+		fake_followed = 3;
+		fake_followed_group = _glassed_ai_group_marines;
+		fake_units[3].unit.player_index = NONE;
+		fake_group = _glassed_ai_group_squad;
+		damage.definition_index = 5;
+		damage.owner_player_index = NONE;
+		damage.owner_object_index = 0;
+		glassed_events_fight(&rules, "start", NONE);
+		SAYS("kind=fight", "do=start slot=-1");
+		clear();
+		glassed_events_killing_blow(3, &damage, FALSE, FALSE);
+		SAYS("kind=unit", "unit=3 group=marines cause=covenant by=-1 held=1");
+		clear();
+		glassed_events_fight(&rules, "real", 1);
+		SAYS("kind=fight", "do=real slot=1");
+		clear();
+		fake_followed_group = _glassed_ai_group_fought;
+		fake_group = _glassed_ai_group_marines;
+		glassed_events_killing_blow(3, &damage, FALSE, FALSE);
+		SAYS("kind=unit", "group=covenant cause=marine by=-1 held=0");
+		clear();
+		glassed_events_fight(&rules, "held", NONE);
+		damage.owner_player_index = player(1);
+		glassed_events_killing_blow(3, &damage, FALSE, FALSE);
+		SAYS("kind=unit", "cause=player by=1 held=1");
+		/* a unit of neither group */
+		clear();
+		fake_followed_group = _glassed_ai_group_boss;
+		glassed_events_killing_blow(3, &damage, FALSE, FALSE);
+		CHECK(!count_lines("kind=unit"), "a unit of neither side: %s", line_with("kind=unit"));
+		return 0;
+	}
 	CASE("every-kind")
 	{
 		long held[1] = { NONE };
@@ -731,6 +778,11 @@ int main(int argc, char **argv)
 		glassed_events_hunter(&rules, 1, 2, "player", 0, &(real_point3d){ 1.0f, 2.0f, 3.0f });
 		glassed_events_prize(&rules, "taken", "weapons\\rocket launcher\\rocket launcher", 0, 180,
 			&(real_point3d){ 1.0f, 2.0f, 3.0f });
+		glassed_events_fight(&rules, "start", NONE);
+		fake_followed = 3;
+		fake_followed_group = _glassed_ai_group_marines;
+		fake_units[3].unit.player_index = NONE;
+		glassed_events_killing_blow(3, &(struct damage_data){ 0 }, FALSE, FALSE);
 		rules.placement[1] = 2;
 		rules.placement[0] = 1;
 		rules.winner = 0;

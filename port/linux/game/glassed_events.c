@@ -121,6 +121,8 @@ static struct
 	char map[GLASSED_EVENTS_WORD];
 	struct glassed_events_slot slots[ROYALE_RULES_MAXIMUM_SLOTS];
 	boolean placed[ROYALE_RULES_MAXIMUM_SQUADS];
+	/* the Marines' fight is held */
+	boolean fight_held;
 	/* the last killing blow: of whom and when, and what it was */
 	struct
 	{
@@ -615,6 +617,35 @@ void glassed_events_tick(
 	}
 }
 
+/* the death of a unit the Marines' fight counts, one of the Marines or of
+the Covenant they fight */
+static void glassed_events_unit_death(
+	long object_index,
+	struct damage_data const *damage,
+	boolean falling)
+{
+	struct glassed_events_cause_facts facts;
+	real_point3d position;
+	short group = glassed_ai_unit_group(object_index);
+	long attacker = damage->owner_player_index == NONE ? NONE :
+		DATUM_INDEX_TO_ABSOLUTE_INDEX(damage->owner_player_index);
+
+	if (group != _glassed_ai_group_marines && group != _glassed_ai_group_fought)
+		return;
+	csmemset(&facts, 0, sizeof(facts));
+	facts.noted = TRUE;
+	facts.beam = damage->definition_index == royale_beam_damage_definition();
+	facts.outright = TEST_FLAG(damage->flags, _damage_kill_instantly_bit) != 0;
+	facts.other = attacker != NONE;
+	facts.falling = falling;
+	facts.group = damage->owner_object_index == NONE ? NONE : glassed_ai_unit_group(damage->owner_object_index);
+	object_get_origin(object_index, &position);
+	glassed_events_write(royale_rules_now(), "unit", " unit=%ld group=%s cause=%s by=%ld held=%d x=%.1f y=%.1f z=%.1f",
+		(long)DATUM_INDEX_TO_ABSOLUTE_INDEX(object_index), group == _glassed_ai_group_marines ? "marines" : "covenant",
+		glassed_events_cause_names[glassed_events_cause(&facts)], attacker, glassed_events.fight_held, position.x,
+		position.y, position.z);
+}
+
 void glassed_events_killing_blow(
 	long object_index,
 	struct damage_data const *damage,
@@ -626,8 +657,13 @@ void glassed_events_killing_blow(
 	if (!glassed_events_writing())
 		return;
 	unit = unit_try_and_get(object_index);
-	if (!unit || unit->unit.player_index == NONE)
+	if (!unit)
 		return;
+	if (unit->unit.player_index == NONE)
+	{
+		glassed_events_unit_death(object_index, damage, falling);
+		return;
+	}
 	glassed_events.note.slot = DATUM_INDEX_TO_ABSOLUTE_INDEX(unit->unit.player_index);
 	glassed_events.note.tick = game_time_get();
 	glassed_events.note.definition = damage->definition_index;
@@ -842,6 +878,17 @@ void glassed_events_hunter(
 		return;
 	glassed_events_write(rules, "hunter", " n=%d of=%d cause=%s by=%ld x=%.1f y=%.1f z=%.1f", number, of, cause, by,
 		position->x, position->y, position->z);
+}
+
+void glassed_events_fight(
+	struct royale_rules const *rules,
+	char const *what,
+	long slot)
+{
+	if (!glassed_events_writing())
+		return;
+	glassed_events.fight_held = strcmp(what, "real") != 0;
+	glassed_events_write(rules, "fight", " do=%s slot=%ld", what, slot);
 }
 
 void glassed_events_prize(

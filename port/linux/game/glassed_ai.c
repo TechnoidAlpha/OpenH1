@@ -1298,6 +1298,7 @@ static void glassed_ai_fight_start(
 	glassed_ai.wait_told_second = second;
 	platform_log("glassed ai: t%ld second %ld the Marines' fight starts at the drop, held until a player is within %.1f"
 		" of the middle", royale_match_time(), second, glassed_ai.marines_config->start_radius);
+	glassed_events_fight(royale_rules_now(), "start", NONE);
 	ai_update_team_status();
 	glassed_ai_fight_tell();
 }
@@ -1352,6 +1353,7 @@ static void glassed_ai_fight_near(
 	{
 		glassed_ai.fight_real = real_fight;
 		glassed_ai.wait_told_second = second;
+		glassed_events_fight(royale_rules_now(), real_fight ? "real" : "held", real_fight ? near_player : NONE);
 		if (real_fight)
 			platform_log("glassed ai: t%ld second %ld the Marines' fight real: player %ld (%s) on the ground %.1f from the"
 				" middle", royale_match_time(), second, near_player, near_person ? "a person" : "a bot", near_distance);

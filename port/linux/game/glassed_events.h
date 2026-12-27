@@ -107,6 +107,9 @@ void glassed_events_gulag_limit(long slot, char const *limit);
 (what: placed, taken, gone or none) */
 void glassed_events_hunter(struct royale_rules const *rules, short number, short of, char const *cause, long by,
 	real_point3d const *position);
+/* the Marines' fight (what: start, real or held; who is near as it becomes
+real): held from its start until real */
+void glassed_events_fight(struct royale_rules const *rules, char const *what, long slot);
 void glassed_events_prize(struct royale_rules const *rules, char const *what, char const *item, long slot, long after,
 	real_point3d const *position);
 

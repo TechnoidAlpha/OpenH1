@@ -81,6 +81,10 @@ def good_match():
               z=3.0),
         event("prize", 3480, do="taken", item="weapons/rocket_launcher/rocket_launcher", slot=0, after=180, x=1.0, y=2.0,
               z=3.0),
+        event("fight", 3500, do="start", slot=-1),
+        event("unit", 3510, unit=40, group="marines", cause="player", by=0, held=1, x=1.0, y=2.0, z=3.0),
+        event("fight", 3600, do="real", slot=0),
+        event("unit", 3610, unit=41, group="covenant", cause="marine", by=-1, held=0, x=1.0, y=2.0, z=3.0),
         death(2, 4000), event("out", 4000, **slot(2), why="death"),
         death(3, 4100, state="alive", by=1), event("out", 4100, **slot(3), why="death"),
         event("squad_out", 4101, squad=0, place=1, left=1), event("squad_out", 4101, squad=1, place=2, left=1),
@@ -119,6 +123,7 @@ BAD = {
     9: lambda lines: lines[:-6] + [land(3, 4100, "beacon")] + lines[-6:],
     10: lambda lines: changed(lines, "kind=gulag_out ", "t=1600", "t=2500"),
     11: lambda lines: changed(lines, "cause=fire", "share=1.0000", "share=0.8000"),
+    12: lambda lines: changed(lines, "cause=marine", "held=0", "held=1"),
 }
 
 
@@ -130,7 +135,7 @@ def failed(module, lines):
 def test_good_match():
     module = reader()
     [match] = module.split(good_match())
-    assert module.checked(match) == {index: [] for index in range(1, 12)}
+    assert module.checked(match) == {index: [] for index in range(1, 13)}
     said = module.summary(match, 1, 1)
     for part in ("MATCH 1 of 1   seed 1a2b3c4d   b30   network 50   4 players (2 people, 2 bots), 2 squads",
                  "Length 2:16, play began at 0:30. Winner: squad 0 (slots 0 and 1).",
@@ -141,7 +146,7 @@ def test_good_match():
                  "Hunters     2 of 2 dead at 1:50, last by slot 1.  Prize: rocket launcher, taken by slot 0 after 6 s",
                  "Pools       effect 612 of 2048 at most.  None was full.",
                  "1      0      slot 0 (2 kills), slot 1 (1 kills)",
-                 "CHECKS  11 of 11 good"):
+                 "CHECKS  12 of 12 good"):
         assert part in said, f"{part!r} not in:\n{said}"
 
 
@@ -192,7 +197,7 @@ PREFIXES = ["halo-linux: {}", "[2026-12-27 10:00:00] {}", '{{"time": "10:00", "m
 def prefixed(module):
     lines = [PREFIXES[index % len(PREFIXES)].format(line) for index, line in enumerate(good_match())]
     matches = module.split(lines)
-    return len(matches) == 1 and module.checked(matches[0]) == {index: [] for index in range(1, 12)}
+    return len(matches) == 1 and module.checked(matches[0]) == {index: [] for index in range(1, 13)}
 
 
 def test_prefixes():

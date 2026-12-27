@@ -14,7 +14,7 @@ from harness import CHECK_FAILED, build, enum_with, function, mutated, read, run
 
 CASES = ["states", "landed-and-shot", "gulag-times", "gulag-ways", "out-without-a-death", "causes", "hit-and-by",
          "old-note", "silent-kill", "new-holder", "host-only", "no-names", "one-word", "second-round", "end", "beacons",
-         "returns", "death-fire", "returns-agree"]
+         "returns", "death-fire", "returns-agree", "followed"]
 
 EVENTS = "port/linux/game/glassed_events.c"
 
@@ -64,6 +64,13 @@ NEGATIVE_CONTROLS = {
                                 "if (before == ROYALE_RULES_SPECTATING && after == ROYALE_RULES_FALLING)", "returns-agree"),
     "limit-kept": ('how == _glassed_events_how_alone && entry->limit ? entry->limit : "none"',
                    'entry->limit ? entry->limit : "none"', "gulag-times"),
+    # a followed unit's death: the Covenant's side left out, any unit told, or the hold not kept
+    "covenant-units-unsaid": ("group != _glassed_ai_group_marines && group != _glassed_ai_group_fought",
+                              "group != _glassed_ai_group_marines", "followed"),
+    "any-unit-told": ("group != _glassed_ai_group_marines && group != _glassed_ai_group_fought", "group == NONE",
+                      "followed"),
+    "hold-not-kept": ('glassed_events.fight_held = strcmp(what, "real") != 0;',
+                      'glassed_events.fight_held = strcmp(what, "held") == 0;', "followed"),
     "broken-unsaid": ('\t\tglassed_events_beacon(rules, "broken", slot);\n\t\tglassed_events.slots[slot].beacon = NONE;\n',
                       "\t\tglassed_events.slots[slot].beacon = NONE;\n", "beacons"),
 }
