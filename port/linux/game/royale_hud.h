@@ -20,6 +20,9 @@ void royale_hud_draw(short local_player_index);
 /* (Glassed's and Duel's) a line centered in bounds, in the HUD's font at its
 own size, or smaller where the view is too narrow for it (a split screen's) */
 void royale_hud_fitted_text(rectangle2d const *bounds, wchar_t const *text, real_argb_color const *color);
+/* (the gulag's) the colour of a line that flashes as THE GULAG IS CLOSED does,
+this frame */
+real_argb_color royale_hud_alarm_color(void);
 /* (Glassed's) how to leave the Pelican, once jump does: the title's and the
 banner's */
 #define ROYALE_PRESS_JUMP_LINE L"PRESS JUMP TO DROP"

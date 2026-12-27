@@ -536,6 +536,11 @@ if not valid), taken once the whole state is (take) */
 long royale_gulag_write_network_state(byte *buffer, long size);
 long royale_gulag_read_network_state(byte const *buffer, long size);
 void royale_gulag_take_network_state(void);
+/* (Glassed's) the line's players with nobody to fight and when each goes back:
+the host's bytes, and a client's read of them, held until the whole state is
+taken */
+long royale_gulag_write_waits(byte *buffer, long size);
+long royale_gulag_read_waits(byte const *buffer, long size);
 /* (gulag) the unit a GULAG player with no unit watches, NONE if none */
 long royale_gulag_spectate_unit(long player_index);
 /* (gulag, core's) spawn the player's unit at core's next tick, through the
@@ -668,7 +673,7 @@ boolean royale_insertion_may_jump(long player_index);
 overlap: a row's top and bottom in the view's own coordinates (a split
 screen's window's). Row 0 the banner (core's), 1 the beam's countdown, 2 the
 beam's MOVE with its arrow in rows 3-4; a gulag player sees only the
-gulag's lines, in rows 0-1 (Glassed's in 0-2). Nothing else (a floating name tag) draws above
+gulag's lines, in rows 0-1 (Glassed's in 0-3). Nothing else (a floating name tag) draws above
 the bottom of row ROYALE_HUD_ROWS - 1. */
 #define ROYALE_HUD_ROW_BANNER 0
 #define ROYALE_HUD_ROW_COUNTDOWN 1
@@ -690,6 +695,9 @@ void royale_loot_postspawn(long player_index);
 /* (loot, Glassed's beacons) the player's next unit gets the start kit,
 whatever the phase (a mate a call brings back: the host's) */
 void royale_loot_owe_kit(long player_index);
+/* (loot, Glassed's) the host gives each owed player with a living body their
+kit, full health and shields; once a tick, before the rides seat them */
+void royale_loot_give_owed(void);
 
 /* (insertion) the insertion lane is linked in (TRUE from its own
 definition): without it INSERTION is skipped and everyone starts ALIVE where

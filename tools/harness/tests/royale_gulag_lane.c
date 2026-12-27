@@ -11,10 +11,12 @@ takes the code (rules.inc, generated.inc).
 #include "harness.h"
 #include <math.h>
 
+#define MIN(a, b) ((a) < (b) ? (a) : (b))
 #define MAX(a, b) ((a) > (b) ? (a) : (b))
 #define VALID_INDEX(index, count) ((index) >= 0 && (index) < (count))
 #define csmemset memset
 #define TICKS_PER_SECOND 30
+#define MAXIMUM_NUMBER_OF_LOCAL_PLAYERS 4
 
 enum { _object_dead_bit = 2, _error_silent = 0 };
 struct player_datum { long unit_index; boolean quit_out_of_game; };
@@ -24,7 +26,15 @@ struct data_iterator { long datum_index, next; };
 #include "rules.inc"
 
 struct royale_map_config { struct royale_gulag_arena gulag; };
-struct royale_glassed_config { short beam_shape, surge_stages; };
+struct royale_glassed_config
+{
+	short beam_shape, surge_stages;
+	short gulag_wait_count;
+	real gulag_wait_seconds[8];
+	short gulag_alone_count;
+	real gulag_alone_seconds[8];
+	real gulag_closed_wait_seconds;
+};
 struct game_variant_options { boolean royale_gulag; };
 
 /* ---------- the match */
@@ -49,12 +59,14 @@ static long royale_match_time(void) { return fake_time; }
 static long royale_seconds_to_ticks(real seconds) { return (long)(seconds * TICKS_PER_SECOND); }
 static struct royale_glassed_config const *royale_glassed_config_get(void) { return fake_glassed ? &fake_ring : NULL; }
 static boolean royale_beam_gulag_closed(void) { return FALSE; }
+static short royale_beam_surges_started(void) { return 0; }
 static char const *royale_test_setting(char const *name) { return NULL; }
 static short royale_squad_of(long player_index) { return fake_squads[slot_of(player_index)]; }
 static enum royale_player_state royale_player_state(long player_index) { return ROYALE_PLAYER_GULAG; }
 static void royale_set_player_state(long player_index, enum royale_player_state state) { }
 static void royale_insertion_ride(long player_index, short reason, long at) { }
 static void royale_insertion_redeploy(long player_index) { }
+static void royale_loot_owe_kit(long player_index) { }
 static void royale_request_spawn(long player_index) { fake_spawns[slot_of(player_index)]++; }
 static void error(short priority, char const *format, ...) { }
 static void platform_log(char const *format, ...) { }
@@ -231,6 +243,59 @@ int main(int argc, char **argv)
 		fake_players[0].quit_out_of_game = TRUE;
 		ticks(1);
 		CHECK(!royale_gulag.queue.waiting_count, "a player who quit still in the line");
+		return 0;
+	}
+	CASE("client-next")
+	{
+		short host[ROYALE_MAXIMUM_PLAYERS], client[ROYALE_MAXIMUM_PLAYERS];
+
+		/* two squadmates and an enemy: one odd, the others next, on a client
+		as on the host */
+		three_size = host_line(TRUE, 3, three, sizeof(three));
+		royale_gulag_queue_plan(&royale_gulag.queue, host);
+		client_line(TRUE, three, three_size);
+		royale_gulag_queue_plan(&royale_gulag.queue, client);
+		CHECK(host[0] == 0 && host[1] == NONE && host[2] == 0, "the host's plan: %d %d %d", host[0], host[1], host[2]);
+		CHECK(!memcmp(host, client, sizeof(host)), "a client's plan is not the host's: %d %d %d", client[0], client[1],
+			client[2]);
+		return 0;
+	}
+	CASE("royale-no-waits")
+	{
+		long slot;
+
+		match(FALSE, FALSE);
+		for (slot = 0; slot < 3; slot++)
+			royale_gulag_player_died(player(slot), NONE);
+		/* (the third waits out the fight: Royale lets no one out during one) */
+		ticks(55 * TICKS_PER_SECOND);
+		CHECK(!fake_spawns[2] && royale_gulag.queue.wait_end[2] == ROYALE_GULAG_NO_END, "Royale's line clocked");
+		CHECK(!royale_gulag.waits.count, "Royale's line has waits");
+		return 0;
+	}
+	CASE("client-wait")
+	{
+		byte line[64], waits[16];
+		long line_size, waits_size, host, at;
+
+		/* one alone for three seconds, as the host sends it */
+		match(FALSE, TRUE);
+		royale_gulag_player_died(player(0), NONE);
+		ticks(3 * TICKS_PER_SECOND);
+		host = royale_gulag_wait_seconds(player(0));
+		CHECK(host == 17, "the host shows %ld", host);
+		CHECK(royale_gulag_wait_seconds(player(1)) == NONE, "a wait for one not in line");
+		line_size = royale_gulag_write_network_state(line, sizeof(line));
+		waits_size = royale_gulag_write_waits(waits, sizeof(waits));
+		CHECK(waits_size == 6, "the waits take %ld bytes", waits_size);
+		at = fake_time;
+		match(TRUE, TRUE);
+		fake_time = at;
+		CHECK(royale_gulag_read_network_state(line, line_size) == line_size &&
+			royale_gulag_read_waits(waits, waits_size) == waits_size, "not read");
+		royale_gulag_take_network_state();
+		CHECK(royale_gulag_wait_seconds(player(0)) == host, "a client shows %ld, the host %ld",
+			royale_gulag_wait_seconds(player(0)), host);
 		return 0;
 	}
 	fprintf(stderr, "no case %s\n", case_name);
