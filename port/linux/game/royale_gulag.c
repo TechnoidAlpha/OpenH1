@@ -547,6 +547,9 @@ static void royale_gulag_win(
 {
 	enum royale_phase phase = royale_phase();
 
+	/* (Glassed's: every way back is the same, the start kit and full health) */
+	if (royale_glassed())
+		royale_loot_owe_kit(player_index);
 	if (royale_glassed() && (phase == ROYALE_PHASE_PLAY || phase == ROYALE_PHASE_ENDGAME))
 	{
 		royale_set_player_state(player_index, ROYALE_PLAYER_IN_PELICAN);

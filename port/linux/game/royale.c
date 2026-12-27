@@ -2026,6 +2026,7 @@ static void royale_update(
 	royale_log_results();
 	/* (the lanes, on every machine, before the objects move) */
 	royale_map_tick();
+	royale_loot_give_owed();
 	royale_insertion_tick();
 	royale_loot_tick();
 	royale_beam_tick();

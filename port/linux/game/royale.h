@@ -690,6 +690,9 @@ void royale_loot_postspawn(long player_index);
 /* (loot, Glassed's beacons) the player's next unit gets the start kit,
 whatever the phase (a mate a call brings back: the host's) */
 void royale_loot_owe_kit(long player_index);
+/* (loot, Glassed's) the host gives each owed player with a living body their
+kit, full health and shields; once a tick, before the rides seat them */
+void royale_loot_give_owed(void);
 
 /* (insertion) the insertion lane is linked in (TRUE from its own
 definition): without it INSERTION is skipped and everyone starts ALIVE where

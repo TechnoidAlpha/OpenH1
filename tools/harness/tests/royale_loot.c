@@ -249,8 +249,9 @@ int main(int argc, char **argv)
 		return 0;
 	}
 	/* the start kit: the lobby's and the drop's units, again after a seat's
-	drop; never over a gulag fighter's, a gulag winner's or a redeployed
-	one's weapons */
+	drop; never over a gulag fighter's, a gulag winner's (Royale's: Glassed's is
+	owed the start kit again, test_royale_return_kit.py) or a redeployed one's
+	weapons */
 	CASE("kit")
 	{
 		CHECK(royale_loot_kit_action(ROYALE_PHASE_LOBBY, ROYALE_PLAYER_IN_PELICAN, FALSE, TRUE) == ROYALE_LOOT_KIT_GIVE,

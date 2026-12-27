@@ -353,8 +353,8 @@ static struct
 	/* the host: each player's unit given the start kit (or whose weapons
 	are its own: royale_loot_kit_action) */
 	long kitted_unit[HALO_PORT_MAXIMUM_NETWORK_PLAYERS];
-	/* the host: the player's next unit given the start kit whatever the
-	phase (Glassed's: a mate a beacon's call brings back) */
+	/* the host: the player given the start kit whatever the phase (Glassed's:
+	a return, by a beacon's call or from the gulag) */
 	boolean kit_owed[HALO_PORT_MAXIMUM_NETWORK_PLAYERS];
 	/* the host: weapons a unit held (a real drop when loose), and the kits'
 	pistols */
@@ -627,8 +627,23 @@ static boolean royale_loot_unit_armed(
 	return FALSE;
 }
 
+/* full health and shields, as Hardcore's restore (game_modes_player_killed):
+never an overshield, and none where the body has no shields */
+static void royale_loot_restore(
+	struct unit_datum *unit)
+{
+	unit->object.body_vitality = 1.0f;
+	if (unit->object.maximum_shield_vitality > 0.0f)
+	{
+		unit->object.shield_vitality = 1.0f;
+		unit->object.shield_stun_ticks = 0;
+		SET_FLAG(unit->object.damage_flags, _object_shield_depleted_bit, FALSE);
+		SET_FLAG(unit->object.damage_flags, _object_shield_charging_bit, FALSE);
+	}
+}
+
 /* the start kit: the unit's weapons and grenades gone, a pistol low on
-rounds */
+rounds; and on a return (owed), full health and shields */
 static void royale_loot_give_kit(
 	long player_index)
 {
@@ -652,8 +667,9 @@ static void royale_loot_give_kit(
 		return;
 	action = royale_loot_kit_action(royale_phase(), royale_player_state(player_index),
 		royale_loot.kitted_unit[slot] == player->unit_index, royale_loot_unit_armed(player->unit_index));
-	/* (a mate a beacon's call brings back: the start kit, not the spawn's) */
-	if (royale_loot.kit_owed[slot] && royale_loot.kitted_unit[slot] != player->unit_index)
+	/* (owed on a return: given whatever the phase, the state or an earlier
+	kit, so a gulag winner who keeps their body has it too) */
+	if (royale_loot.kit_owed[slot])
 		action = ROYALE_LOOT_KIT_GIVE;
 	switch (action)
 	{
@@ -668,6 +684,27 @@ static void royale_loot_give_kit(
 	royale_loot.kitted_unit[slot] = player->unit_index;
 	owed = royale_loot.kit_owed[slot];
 	royale_loot.kit_owed[slot] = FALSE;
+	if (owed)
+	{
+		struct weapon_datum *held = NULL;
+		short weapon;
+		short grenades = 0;
+		real health = unit->object.body_vitality;
+		real shields = unit->object.shield_vitality;
+
+		for (weapon = 0; !held && weapon < MAXIMUM_WEAPONS_PER_UNIT; weapon++)
+		{
+			if (unit->unit.weapon_object_indices[weapon] != NONE)
+				held = weapon_try_and_get(unit->unit.weapon_object_indices[weapon]);
+		}
+		for (grenade = 0; grenade < NUMBER_OF_UNIT_GRENADE_TYPES; grenade++)
+			grenades += unit->unit.grenade_counts[grenade];
+		royale_loot_restore(unit);
+		platform_log("royale loot: slot %ld before its return's kit: %d and %d rounds, %d grenades, health %.2f, "
+			"shields %.2f; health now %.2f, shields %.2f, match tick %ld", slot,
+			held ? held->weapon.magazines[0].rounds_loaded : -1, held ? held->weapon.magazines[0].rounds_total : -1,
+			grenades, health, shields, unit->object.body_vitality, unit->object.shield_vitality, royale_match_time());
+	}
 	royale_loot_delete_weapons(player->unit_index);
 	for (grenade = 0; grenade < NUMBER_OF_UNIT_GRENADE_TYPES; grenade++)
 		unit->unit.grenade_counts[grenade] = 0;
@@ -733,6 +770,36 @@ void royale_loot_owe_kit(
 
 	if (royale_loot.started && !network_game_distributed_client() && VALID_INDEX(slot, HALO_PORT_MAXIMUM_NETWORK_PLAYERS))
 		royale_loot.kit_owed[slot] = TRUE;
+}
+
+/* the host's, Glassed's: each player owed the start kit on a return given it
+once they have a living body; one out of the round or gone is owed nothing */
+void royale_loot_give_owed(
+	void)
+{
+	struct data_iterator iterator;
+	struct player_datum *player;
+
+	if (!royale_loot.started || network_game_distributed_client() || !royale_glassed())
+		return;
+	data_iterator_new(&iterator, player_data);
+	while ((player = (struct player_datum *)data_iterator_next(&iterator)) != NULL)
+	{
+		long slot = DATUM_INDEX_TO_ABSOLUTE_INDEX(iterator.datum_index);
+		struct unit_datum *unit = player->unit_index != NONE ? unit_try_and_get(player->unit_index) : NULL;
+		short state;
+
+		if (!VALID_INDEX(slot, HALO_PORT_MAXIMUM_NETWORK_PLAYERS) || !royale_loot.kit_owed[slot])
+			continue;
+		state = royale_player_state(iterator.datum_index);
+		if (player->quit_out_of_game || state == ROYALE_PLAYER_NONE || state == ROYALE_PLAYER_SPECTATING ||
+			state == ROYALE_PLAYER_ELIMINATED || (unit && TEST_FLAG(unit->object.damage_flags, _object_dead_bit)))
+		{
+			royale_loot.kit_owed[slot] = FALSE;
+		}
+		else
+			royale_loot_give_kit(iterator.datum_index);
+	}
 }
 
 /* each pod: waits for its time in PLAY, falls (every machine its own
