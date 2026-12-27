@@ -13,7 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from harness import CHECK_FAILED, ROOT, build, function, mutated, read, run, structure  # noqa: E402
 
 CASES = ["fifth-of-four", "hundreds", "free-path", "same-results", "most", "not-on-the-list", "effect-pushed-out",
-         "object-memory", "off", "thrown-away"]
+         "object-memory", "off", "thrown-away", "match-log"]
 
 WATCH = "port/linux/game/pool_watch.c"
 DATA = "source/memory/data.c"
@@ -42,6 +42,9 @@ NEGATIVE_CONTROLS = {
                       "\t\t\tdatum_delete(data, index);\n", "object-memory"),
     "always-on": (WATCH, "pool_watch.on = royale_glassed() && !demo_playing();", "pool_watch.on = TRUE;", "off"),
     "not-forgotten": (DATA, "\tpool_watch_forget(data); /* port */\n", "", "thrown-away"),
+    # the file begun again with each line, so a second match loses the first
+    "match-log-cleared": (WATCH, 'fopen(path, "a")', 'fopen(path, "w")', "match-log"),
+    "match-log-unwritten": (WATCH, 'fprintf(file, "%s\\n", line);', ";", "match-log"),
 }
 
 

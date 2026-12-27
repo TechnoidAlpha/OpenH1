@@ -20,6 +20,7 @@ killed, which is used only if it is for that slot on that tick.
 #include "demo.h"
 #include "glassed_ai.h"
 #include "glassed_events.h"
+#include "pool_watch.h"
 #include "royale.h"
 #include "royale_beam.h"
 #include "royale_rules.h"
@@ -180,7 +181,7 @@ static void glassed_events_write(
 	va_start(arguments, format);
 	vsnprintf(line + length, sizeof(line) - length, format, arguments);
 	va_end(arguments);
-	platform_log("%s", line);
+	pool_watch_log(line);
 }
 
 static short glassed_events_cause(

@@ -87,6 +87,10 @@ static void data_dispose(struct data_array *data);
 static void datum_initialize(struct data_array *data, struct datum_header *header);
 static boolean data_usable(struct data_array *data, void const *caller);
 
+/* (debug.match_log) empty but in its case */
+static char fake_match_log[512];
+char const *config_string(char const *name) { return strcmp(name, "debug.match_log") ? "" : fake_match_log; }
+
 #include "watch.inc"
 
 /* (how often the watch is asked: a datum_new that finds room asks nothing) */
@@ -391,6 +395,41 @@ int main(int argc, char **argv)
 		data_initialize(data, "scratch", 2, 16);
 		pool_watch_end();
 		CHECK(!count_lines("pool=particle "), "a pool thrown away read again: %s", line_with("pool=particle "));
+		return 0;
+	}
+	CASE("match-log")
+	{
+		struct data_array *data = array_new("particle", 4, 16);
+		static char text[8192];
+		long match, full = 0, most = 0;
+		char const *at;
+		size_t length;
+		FILE *file;
+
+		snprintf(fake_match_log, sizeof(fake_match_log), "%s.match.log", argv[0]);
+		remove(fake_match_log);
+		/* two matches in a row */
+		for (match = 0; match < 2; match++)
+		{
+			pool_watch_start();
+			tick(30);
+			for (index = 0; index < 5; index++)
+				datum_new(data);
+			pool_watch_end();
+		}
+		file = fopen(fake_match_log, "r");
+		CHECK(file, "no file");
+		length = fread(text, 1, sizeof(text) - 1, file);
+		fclose(file);
+		text[length] = 0;
+		for (at = text; (at = strstr(at, "do=full pool=particle")) != NULL; at++)
+			full++;
+		for (at = text; (at = strstr(at, "do=most pool=particle")) != NULL; at++)
+			most++;
+		CHECK(full == 2 && most == 2, "two matches in the file: %ld full, %ld most\n%s", full, most, text);
+		CHECK(!strncmp(text, "glassed pool: ", 14) && text[length - 1] == '\n', "not a line each: %s", text);
+		/* and the log has them too */
+		CHECK(line_count >= 4, "the log has %ld", line_count);
 		return 0;
 	}
 	fprintf(stderr, "no case '%s'\n", case_name);

@@ -25,6 +25,10 @@ void pool_watch_object_memory(long size);
 /* objects.c: the bytes of the objects' memory in use, and its size */
 long objects_port_memory_in_use(long *size);
 
+/* a "glassed event:" or "glassed pool:" line: to the log, and with
+debug.match_log to the end of that file too, which is never cleared */
+void pool_watch_log(char const *line);
+
 /* royale.c's: on (a Glassed game's, not a film's), a tick (the match time and
 when play began, NONE before), the lines as the results begin, and off */
 void pool_watch_start(void);

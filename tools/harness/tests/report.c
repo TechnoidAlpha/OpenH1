@@ -433,7 +433,8 @@ int main(int argc, char **argv)
 			report_setting_private("debug.update_url") && report_setting_private("paths.data") &&
 			report_setting_private("server.publisher_key_file") && report_setting_private("debug.friends_folder") &&
 			report_setting_private("audio.output_device") && report_setting_private("network.front") &&
-			report_setting_private("debug.screenshot_directory") && report_setting_private("debug.play_log"),
+			report_setting_private("debug.screenshot_directory") && report_setting_private("debug.play_log") &&
+			report_setting_private("debug.match_log"),
 			"a name, a path or an address not left out");
 		CHECK(!report_setting_private("display.vsync") && !report_setting_private("network.online") &&
 			!report_setting_private("server.max_players") && !report_setting_private("debug.network_test"),

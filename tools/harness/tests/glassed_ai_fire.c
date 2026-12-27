@@ -69,7 +69,19 @@ static real_vector3d const *global_down3d = &down;
 static enum royale_phase royale_phase(void) { return phase; }
 static long royale_match_time(void) { return match_time; }
 static boolean network_game_distributed_client(void) { return client; }
-static void platform_log(char const *format, ...) { (void)format; }
+/* every line written to the log, one after another */
+static char logged[65536];
+static void platform_log(char const *format, ...)
+{
+	size_t used = strlen(logged);
+	va_list arguments;
+
+	va_start(arguments, format);
+	vsnprintf(logged + used, sizeof(logged) - used, format, arguments);
+	va_end(arguments);
+	used = strlen(logged);
+	snprintf(logged + used, sizeof(logged) - used, "\n");
+}
 static real royale_beam_depth(real_point3d const *point) { return royale_beam.status.front - point->x; }
 
 static struct unit_datum *unit_try_and_get(long index) { return index == NONE || units[index].gone ? NULL : &units[index]; }
@@ -590,6 +602,9 @@ int main(int argc, char **argv)
 		hunters_fall("a player, the fire after a shot", BY_A_PLAYER, BY_THE_FIRE_JUST_AFTER_A_PLAYER, NONE, FALSE, fire);
 		hunters_fall("a player, nobody", BY_A_PLAYER, BY_NOBODY, NONE, TRUE, none);
 		hunters_fall("the fire, nobody", BY_THE_FIRE, BY_NOBODY, NONE, TRUE, none);
+		/* (the screens name the player; the log their slot alone) */
+		CHECK(strstr(logged, "slot 0 KILLED THE HUNTERS"), "the feed's line in the log");
+		CHECK(!strstr(logged, "ANNA") && !strstr(logged, "BOB"), "a name in the log");
 		return 0;
 	}
 	CASE("prize")

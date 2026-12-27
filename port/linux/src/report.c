@@ -1289,7 +1289,7 @@ static int report_setting_private(const char *name)
 		/* (a device's name may be its owner's: "Keyes's AirPods") */
 		"audio.output_device", "audio.input_device",
 		/* (files written, wherever they were put) */
-		"server.vpn_list", "debug.trace", "debug.play_log", "debug.audio_record", "debug.latency_log",
+		"server.vpn_list", "debug.trace", "debug.play_log", "debug.match_log", "debug.audio_record", "debug.latency_log",
 		"debug.determinism_log",
 	};
 	size_t index, length = strlen(name);

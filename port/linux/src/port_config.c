@@ -3261,6 +3261,9 @@ static const struct config_setting config_settings[] =
 		"A file to write every player's state to, about 60 times a second\n"
 		"(port/linux/game/play_log.c): where each is, how it moves and aims,\n"
 		"its controls, weapon and health; for studying how people play." },
+	{ "debug.match_log", _config_string, "\"\"", "HALO_MATCH_LOG", _environment_value, _platform_all,
+		"A file a Glassed game's \"glassed event:\" and \"glassed pool:\" lines\n"
+		"are also added to the end of; it is never cleared. Empty for none." },
 	{ "debug.bot_player", _config_boolean, "false", "HALO_BOT_PLAYER", _environment_set_is_true, _platform_all,
 		"In a local game with bots (bots.count), a bot of its own plays the first\n"
 		"player too, its view drawn as the player's (for recorded footage)." },

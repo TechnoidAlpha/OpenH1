@@ -95,6 +95,8 @@ NEGATIVE_CONTROLS = {
     "scrub-chat-own": ("scrub", "if (colons == 2)", "if (colons >= 1)"),
     # an audio device's name (its owner's) in settings.txt
     "private-device": ("scrub", '"audio.output_device", "audio.input_device",', ""),
+    # the match log's file (the account's name in its path)
+    "private-match-log": ("scrub", '"debug.match_log", ', ""),
     # the scrubbed text not ended as a string: the issue's body runs on into the heap
     "scrub-unended": ("scrub", "out[used] = 0;\n\t*scrubbed_size", "out[used] = 'x';\n\t*scrubbed_size"),
     # the data root "." left relative: the reports folder opened at file:///./reports, which is /reports

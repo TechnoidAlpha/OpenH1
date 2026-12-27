@@ -2221,8 +2221,17 @@ static void glassed_ai_boss_feed(
 	for (index = 0; index < (short)sizeof(shown) - 1 && text[index]; index++)
 		shown[index] = text[index] >= 32 && text[index] < 127 ? (char)text[index] : '?';
 	shown[index] = 0;
-	platform_log("glassed ai: t%ld the feed, for unit %ld: %s", royale_match_time(), glassed_ai_absolute(unit_index),
-		shown);
+	/* (the log never holds a player's name: their slot in its place) */
+	if (!fire && name[0])
+	{
+		platform_log("glassed ai: t%ld the feed, for unit %ld: slot %ld KILLED THE HUNTERS", royale_match_time(),
+			glassed_ai_absolute(unit_index), killer);
+	}
+	else
+	{
+		platform_log("glassed ai: t%ld the feed, for unit %ld: %s", royale_match_time(), glassed_ai_absolute(unit_index),
+			shown);
+	}
 }
 
 /* (the host's, the tick a followed unit's death or loss shows) a unit of

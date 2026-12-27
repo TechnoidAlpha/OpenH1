@@ -18,6 +18,7 @@ taken and not full.
 #include <string.h>
 
 void platform_log(char const *format, ...);
+char const *config_string(char const *name);
 
 #define POOL_WATCH_SECONDS 10
 /* the objects' memory has no data array of its own: the last on the list */
@@ -154,14 +155,29 @@ static long pool_watch_size(
 	return size;
 }
 
+void pool_watch_log(
+	char const *line)
+{
+	char const *path = config_string("debug.match_log");
+	FILE *file;
+
+	platform_log("%s", line);
+	if (!path || !path[0] || !(file = fopen(path, "a")))
+		return;
+	fprintf(file, "%s\n", line);
+	fclose(file);
+}
+
 static void pool_watch_tell(
 	struct pool_watch_pool *pool)
 {
 	char word[40];
+	char line[256];
 
-	platform_log("glassed pool: v=1 t=%ld p=%ld do=full pool=%s of=%ld refused=%ld since=%ld damage=%ld loses=%s host=%d",
+	snprintf(line, sizeof(line), "glassed pool: v=1 t=%ld p=%ld do=full pool=%s of=%ld refused=%ld since=%ld damage=%ld loses=%s host=%d",
 		pool_watch.now, pool_watch_play_time(), pool_watch_word(pool->name, word, sizeof(word)), pool_watch_size(pool),
 		pool->refused, pool->since, pool->damage, pool->loses, !network_game_distributed_client());
+	pool_watch_log(line);
 	pool->since = 0;
 	pool->told = pool_watch.now;
 }
@@ -258,12 +274,14 @@ void pool_watch_end(
 		struct pool_watch_pool const *pool = &pool_watch_pools[index];
 		long size = pool_watch_size(pool);
 		char word[40];
+		char line[256];
 
 		if (size <= 0)
 			continue;
-		platform_log("glassed pool: v=1 t=%ld p=%ld do=most pool=%s most=%ld of=%ld refused=%ld damage=%ld loses=%s host=%d",
+		snprintf(line, sizeof(line), "glassed pool: v=1 t=%ld p=%ld do=most pool=%s most=%ld of=%ld refused=%ld damage=%ld loses=%s host=%d",
 			pool_watch.now, pool_watch_play_time(), pool_watch_word(pool->name, word, sizeof(word)), pool->most, size,
 			pool->refused, pool->damage, pool->loses, !network_game_distributed_client());
+		pool_watch_log(line);
 	}
 }
 

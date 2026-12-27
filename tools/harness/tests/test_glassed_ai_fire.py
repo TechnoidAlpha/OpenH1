@@ -20,6 +20,8 @@ CASES = ["burns", "once-a-second", "spread", "players-safe", "host-only", "flag"
 
 # the code taken apart, and the case that must catch each fault
 NEGATIVE_CONTROLS = {
+    # the feed's line logged as the screens have it, the player's name in it
+    "name-in-the-line": (("if (!fire && name[0])", "if (!fire && name[0] == 1)"), "last-hunter"),
     # a followed unit's group read as the first one's
     "group-of-the-first": (("return glassed_ai.tracked_group[tracked];\n", "return glassed_ai.tracked_group[0];\n"),
                            "unit-group"),

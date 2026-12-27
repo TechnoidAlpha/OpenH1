@@ -14,6 +14,7 @@ from harness import function, mutated, read  # noqa: E402
 ROYALE = "port/linux/game/royale.c"
 EVENTS = "port/linux/game/glassed_events.c"
 DAMAGE = "source/objects/damage.c"
+POOL = "port/linux/game/pool_watch.c"
 
 SCAN = "glassed_events_scan(&royale.rules, royale.slot_player, _glassed_events_by_"
 
@@ -78,13 +79,16 @@ def problems(files):
     if not in_order(damage, ("glassed_events_killing_blow(", "object_damage_aftermath(\n")) or \
             damage.count("object_damage_aftermath(\n") != 1:
         found.append("the killing blow is noted after the death is told")
+    if "pool_watch_log(line);" not in bare(function(files[EVENTS], "glassed_events_write")) or \
+            "platform_log" in bare(function(files[EVENTS], "glassed_events_write")):
+        found.append("an event's line is not added to the match log's file")
     if re.search(CHANGES, bare(files[EVENTS])):
         found.append("glassed_events.c changes the game or takes a random number")
     return found
 
 
 def sources():
-    return {path: read(path) for path in (ROYALE, EVENTS, DAMAGE)}
+    return {path: read(path) for path in (ROYALE, EVENTS, DAMAGE, POOL)}
 
 
 def test_every_change_is_scanned():
@@ -103,6 +107,7 @@ NEGATIVE_CONTROLS = {
     "events-take-a-seed": (EVENTS, "\tglassed_events.begun = TRUE;\n",
                            "\tglassed_events.begun = TRUE;\n\t(void)random_real(get_global_random_seed_address());\n"),
     "told-after": (DAMAGE, BLOW, ""),
+    "events-not-filed": (EVENTS, "\tpool_watch_log(line);\n", "\tplatform_log(\"%s\", line);\n"),
     # a move made where nothing scans after it
     "mover-unknown": (ROYALE, "static void royale_downed_update(\n\tvoid)\n{\n",
                       "static void royale_downed_update(\n\tvoid)\n{\n\troyale_rules_leave(NULL);\n"),

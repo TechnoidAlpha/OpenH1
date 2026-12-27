@@ -85,6 +85,7 @@ static short royale_beam_stage_now(void) { return 2; }
 static short royale_beam_surges_started(void) { return 1; }
 static real royale_beam_front(void) { return 0.25f; }
 static short glassed_ai_unit_group(long object_index) { return fake_group; }
+static void pool_watch_log(char const *line) { platform_log("%s", line); }
 
 #include "events.inc"
 
