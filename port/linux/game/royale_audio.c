@@ -107,12 +107,12 @@ this long after the first ends */
 /* the beacon tone's reach (world units): full loudness within the first,
 falling as that over the distance past it, heard out to the second (the
 sound's own are 10 and 40) */
-#define ROYALE_AUDIO_CALL_NEAR 15.0f
+#define ROYALE_AUDIO_CALL_NEAR 30.0f
 #define ROYALE_AUDIO_CALL_REACH 60.0f
-/* the beacons a tone can sound at (glassed_screen.h's), and how long a
+/* the beacons a tone can sound at, and how long a
 beacon's tone is kept after a call's last pulse there (a pulse comes every
 GLASSED_SCREEN_CALL_PULSE_TICKS, 36, while the call is held) */
-#define ROYALE_AUDIO_CALL_BEACONS 8
+#define ROYALE_AUDIO_CALL_BEACONS ROYALE_GLASSED_MAXIMUM_BEACONS
 #define ROYALE_AUDIO_CALL_KEEP_TICKS 45
 
 /* a beacon's tone: whether one was started and not yet ended, its sound, and
@@ -694,7 +694,10 @@ void royale_audio_beacon_tone(
 	location.translational_velocity = *global_zero_vector3d;
 	scenario_location_from_point(&location.game_location, position);
 	tone->sound = unattached_impulse_sound_new(royale_audio.sounds[_audio_beacon_tone], &location, 1.0f);
-	platform_log("royale audio: t%ld the call's tone at beacon %d starts", now, beacon);
+	/* (no sound is made out of its reach, or with every channel taken: the
+	next pulse tries again, and nothing is said of a tone nobody hears) */
+	if (tone->sound != NONE)
+		platform_log("royale audio: t%ld the call's tone at beacon %d starts", now, beacon);
 }
 
 void royale_audio_start(

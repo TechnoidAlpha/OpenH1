@@ -142,7 +142,6 @@ NEGATIVE_CONTROLS = {
                           "strips[2].y1 = (short)(screen->y1 - inset - thickness);",
                           "strips[2].y0 = (short)(screen->y0 + inset + 2 * thickness); "
                           "strips[2].y1 = (short)(screen->y1 - inset - 2 * thickness);"), "glow-bands"),
-    # the bands not stepped in: all on the screen's very edge
     # (the burning edges' distance) the map's edge taken for the fire, as before
     "glow-by-the-map-edge": (("\treturn MIN(-royale_beam_margin_at(geometry, fraction, x, y), 0.0f);", "\treturn depth;"),
                              "glow-fire-alone"),
@@ -152,6 +151,7 @@ NEGATIVE_CONTROLS = {
     # a burning player's glow by the front, not the depth
     "glow-burning-by-the-front": (("if (depth > 0.0f || geometry->shape != ROYALE_BEAM_RING)",
                                    "if (geometry->shape != ROYALE_BEAM_RING)"), "glow-fire-alone"),
+    # the bands not stepped in: all on the screen's very edge
     "glow-not-inset": (("\tshort inset = (short)(band * thickness);\n", "\tshort inset = (short)(0 * band * thickness);\n"),
                        "glow-bands"),
 }
