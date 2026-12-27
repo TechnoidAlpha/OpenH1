@@ -903,6 +903,71 @@ int main(int argc, char **argv)
 		}
 		return 0;
 	}
+	CASE("glow-fire-alone")
+	{
+		/* (the burning edges' distance) a ring's, ahead of the fire: by its
+		front alone, whatever the map's edge; behind it or out of the bounds,
+		and a line's: the depth as it is */
+		struct royale_beam_geometry ring = ring_on(0);
+		struct royale_beam_geometry line = ring;
+		real toward = sqrtf((0.0f - ring.point.x) * (0.0f - ring.point.x) + (50.0f - ring.point.y) * (50.0f - ring.point.y));
+		real ux = (0.0f - ring.point.x) / toward, uy = (50.0f - ring.point.y) / toward;
+		real reach = royale_beam_ring_reach(&ring, 0.25f);
+		real x, y, depth, glow;
+		short corner;
+
+		line.shape = ROYALE_BEAM_LINE;
+		/* (ten units ahead of the front, toward the box's middle) */
+		x = ring.point.x + ux * (reach + 10.0f);
+		y = ring.point.y + uy * (reach + 10.0f);
+		glow = royale_beam_glow_depth(&ring, 0.25f, -10.0f, x, y);
+		CHECK(fabsf(glow + 10.0f) < 0.01f, "ten units ahead of the fire: %f", glow);
+		/* (each corner of the box the fire has not reached, a unit in from
+		its two edges: as far as the fire is, not a unit) */
+		for (corner = 0; corner < 4; corner++)
+		{
+			real margin;
+
+			x = corner & 1 ? 99.0f : -99.0f;
+			y = corner & 2 ? 149.0f : -49.0f;
+			margin = royale_beam_margin_at(&ring, 0.25f, x, y);
+			if (margin <= 0.0f)
+				continue;
+			depth = MAX(-margin, -1.0f);
+			glow = royale_beam_glow_depth(&ring, 0.25f, depth, x, y);
+			CHECK(fabsf(glow + margin) < 0.01f, "corner %d, a unit from the map's edge and %f from the fire: %f", corner,
+				margin, glow);
+		}
+		/* (the box's middle at the start: far from both, as far as the fire) */
+		glow = royale_beam_glow_depth(&ring, 0.0f, -50.0f, 0.0f, 50.0f);
+		CHECK(fabsf(glow + royale_beam_margin_at(&ring, 0.0f, 0.0f, 50.0f)) < 0.01f, "the middle: %f", glow);
+		/* (behind the front, and out of the bounds with the fire far off:
+		burning, so as it is) */
+		CHECK(royale_beam_glow_depth(&ring, 0.25f, 7.0f, ring.point.x + ux * (reach - 7.0f),
+			ring.point.y + uy * (reach - 7.0f)) == 7.0f, "behind the front");
+		CHECK(royale_beam_glow_depth(&ring, 0.0f, 3.0f, 0.0f, 153.0f) == 3.0f, "out of the bounds");
+		/* (the island's south beach, 11 units from the map's south edge,
+		wherever the fire starts: as far as the fire) */
+		{
+			short step;
+
+			for (step = 0; step < 16; step++)
+			{
+				struct royale_beam_geometry island = b30_ring((real)step / 16.0f);
+				real margin = royale_beam_margin_at(&island, 0.0f, 22.7f, -78.8f);
+
+				if (margin <= 0.0f)
+					continue;
+				glow = royale_beam_glow_depth(&island, 0.0f, MAX(-margin, -11.2f), 22.7f, -78.8f);
+				CHECK(fabsf(glow + margin) < 0.01f, "the south beach, the fire %f away at share %d of 16: %f", margin, step,
+					glow);
+			}
+		}
+		/* (a line's: as it is, near its bounds too) */
+		CHECK(royale_beam_glow_depth(&line, 0.25f, -1.0f, 99.0f, 149.0f) == -1.0f, "a line's near its bounds");
+		CHECK(royale_beam_glow_depth(&line, 0.25f, 12.0f, 0.0f, 50.0f) == 12.0f, "a line's behind its front");
+		return 0;
+	}
 	fprintf(stderr, "no case %s\n", case_name);
 	return 2;
 }
