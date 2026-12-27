@@ -95,10 +95,10 @@ are):
 	covenant = "downed"           #   and none of them), the squad of the file's
 	start_radius = 40.0           #   [[covenant]] it fights, how near (world
 	ai_damage = 0.25              #   units, over 0 and up to 200) a player on
-	                              #   the ground starts that fight, and the
-	                              #   share (0 to 1) of its damage an AI's hit
-	                              #   on the other side does; exactly these four
-	                              #   keys, each once
+	                              #   the ground counts as near that fight, and
+	                              #   the share (0 to 1) of its damage an AI's
+	                              #   hit on the other side does then; exactly
+	                              #   these four keys, each once
 
 	[[boss]]                      # the boss: one at most, one of the level's
 	encounter = "valley_lid"      #   encounters by name (as a squad's, and no
