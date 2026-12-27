@@ -2805,6 +2805,12 @@ void glassed_ai_damage(
 	{
 		return;
 	}
+	/* (a hit on what a unit holds hurts the unit: it is judged by the unit) */
+	while (object->object.parent_object_index != NONE && !unit_try_and_get(object_index))
+	{
+		object_index = object->object.parent_object_index;
+		object = object_get(object_index);
+	}
 	/* (held: with no player near, the AI's hits on the two groups do nothing) */
 	group = glassed_ai_unit_group(object_index);
 	held = glassed_ai_marines_hit_held(glassed_ai.marines_placed && glassed_ai_marines_held(royale_match_time(),
