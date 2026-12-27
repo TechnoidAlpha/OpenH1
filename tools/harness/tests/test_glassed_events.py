@@ -10,10 +10,11 @@ from pathlib import Path
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from harness import CHECK_FAILED, build, enum_with, mutated, read, run  # noqa: E402
+from harness import CHECK_FAILED, build, enum_with, function, mutated, read, run, structure  # noqa: E402
 
 CASES = ["states", "landed-and-shot", "gulag-times", "gulag-ways", "out-without-a-death", "causes", "hit-and-by",
-         "old-note", "silent-kill", "new-holder", "host-only", "no-names", "one-word", "second-round", "end", "beacons"]
+         "old-note", "silent-kill", "new-holder", "host-only", "no-names", "one-word", "second-round", "end", "beacons",
+         "returns", "death-fire", "returns-agree"]
 
 EVENTS = "port/linux/game/glassed_events.c"
 
@@ -54,6 +55,15 @@ NEGATIVE_CONTROLS = {
                                 "\tcsmemset(glassed_events.slots, 0, sizeof(glassed_events.slots));\n", "second-round"),
     "squad-out-again": ("\t\tglassed_events.placed[squad] = TRUE;\n", "", "end"),
     "draw-is-a-win": ('royale_rules_drawn(rules) > 0 ? "draw" :', "", "end"),
+    # a return's landing without what they came back with, or a beacon's left out
+    "return-keys-gulag-only": ("if (entry->way != _glassed_events_way_drop)",
+                               "if (entry->way == _glassed_events_way_gulag)", "returns"),
+    "heat-unsaid": ("royale_beam_burn_record(entry->player, &heat, &share, &back);", "heat = back = 0;\n\tshare = 0.0f;",
+                    "death-fire"),
+    "a-beacons-return-unseen": ("if (before == ROYALE_RULES_SPECTATING && after == ROYALE_RULES_IN_PELICAN)",
+                                "if (before == ROYALE_RULES_SPECTATING && after == ROYALE_RULES_FALLING)", "returns-agree"),
+    "limit-kept": ('how == _glassed_events_how_alone && entry->limit ? entry->limit : "none"',
+                   'entry->limit ? entry->limit : "none"', "gulag-times"),
     "broken-unsaid": ('\t\tglassed_events_beacon(rules, "broken", slot);\n\t\tglassed_events.slots[slot].beacon = NONE;\n',
                       "\t\tglassed_events.slots[slot].beacon = NONE;\n", "beacons"),
 }
@@ -63,14 +73,23 @@ def without_includes(source):
     return re.sub(r"^#include .*$", "", source, flags=re.M)
 
 
-def generated(fault=None):
+def fire_code(fault=None):
+    """the fire's step on a player (royale_beam.c), which reads the same states the log does"""
+    beam = read("port/linux/game/royale_beam.c")
+    code = "\n".join([enum_with(read("port/linux/game/royale.h"), "ROYALE_PLAYER_NONE = -1"),
+                      structure(beam, "royale_beam_fire"), structure(beam, "royale_beam_burn"),
+                      function(beam, "royale_beam_build_share"), function(beam, "royale_beam_burn_step")])
+    return mutated(code, *fault) if fault else code
+
+
+def generated(fault=None, fire_fault=None):
     rules = read("port/linux/game/royale_rules.h") + without_includes(read("port/linux/game/royale_rules.c"))
     code = read(EVENTS)
     if fault:
         code = mutated(code, *fault)
     header = read("port/linux/game/glassed_events.h")
     group = enum_with(read("port/linux/game/glassed_ai.h"), "_glassed_ai_group_squad = 0")
-    return (("rules.inc", without_includes(rules)),
+    return (("rules.inc", without_includes(rules)), ("fire.inc", fire_code(fire_fault)),
             ("events.inc", group + "\n" + without_includes(header) + without_includes(code)))
 
 
@@ -78,6 +97,19 @@ def generated(fault=None):
 def test_case(case):
     status, output = run(build("glassed_events", generated()), case)
     assert status == 0, output
+
+
+# the same for the fire's side of the two readings of a return
+FIRE_CONTROLS = {
+    "the-fire-misses-a-beacon": ((" || burn->state == ROYALE_PLAYER_SPECTATING) &&", ") &&"), "returns-agree"),
+}
+
+
+@pytest.mark.parametrize("control", FIRE_CONTROLS)
+def test_fire_control(control):
+    fault, case = FIRE_CONTROLS[control]
+    status, output = run(build("glassed_events", generated(fire_fault=fault)), case)
+    assert status == CHECK_FAILED, f"the fire with a fault ({control}) passed '{case}': the test cannot see it ({output})"
 
 
 @pytest.mark.parametrize("control", NEGATIVE_CONTROLS)

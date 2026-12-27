@@ -14,7 +14,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from harness import CHECK_FAILED, build, enum_with, function, mutated, read, run, structure  # noqa: E402
 
-CASES = ["build-up", "build-in-and-out", "build-just-back", "build-back-hurt", "build-last-surge", "build-cleared", "build-wash", "each-their-own", "who-burns",
+CASES = ["record-at-death", "slot-swapped", "build-up", "build-in-and-out", "build-just-back", "build-back-hurt", "build-last-surge", "build-cleared", "build-wash", "each-their-own", "who-burns",
          "host-only", "plain-status", "royale-as-before"]
 
 # the code taken apart, and the case that must catch each fault
@@ -64,7 +64,12 @@ NEGATIVE_CONTROLS = {
                               "build-wash"),
     "death-keeps-heat": (("\t\tburn->inside = 0;\n\t\tburn->outside = 0;\n", ""), "build-cleared"),
     # a new player takes the count of the one who left
-    "slot-keeps-heat": (("if (burn->holder != iterator.datum_index)", "if (!burn->holder)"), "build-cleared"),
+    "slot-keeps-heat": (("if (burn->holder != holder)", "if (!burn->holder)"), "build-cleared"),
+    "swapped-slot-keeps-heat": (("if (burn->holder != holder)", "if (!burn->holder)"), "slot-swapped"),
+    # the count cleared before the hit that kills, so the death says 0
+    "heat-cleared-before-the-hit": (("royale_beam_hit(unit_index, &position, per_tick);",
+                                     "royale_beam_burns[slot].heat = 0;\n\t\troyale_beam_hit(unit_index, &position, per_tick);"),
+                                    "record-at-death"),
     # every player burnt by the first slot's time in it
     "share-of-first-slot": (("per_tick *= royale_beam_burns[slot].share;", "per_tick *= royale_beam_burns[0].share;"),
                             "each-their-own"),
@@ -84,7 +89,8 @@ NEGATIVE_CONTROLS = {
 
 FUNCTIONS = ["royale_beam_fire_set", "royale_beam_state_burns", "royale_beam_build_share", "royale_beam_burn_flat",
              "royale_beam_wash", "royale_beam_burn_step", "royale_beam_back_over", "royale_beam_burn_tick", "royale_beam_hit",
-             "royale_beam_damage_tick", "royale_beam_player_hurt"]
+             "royale_beam_damage_tick", "royale_beam_burn_record",
+             "royale_beam_player_hurt"]
 
 
 def shipped_fire():

@@ -512,6 +512,10 @@ void royale_insertion_tick(void);
 void royale_insertion_draw(void);
 
 void royale_gulag_start(struct royale_map_config const *config);
+/* the rules as they stand, for the match log's calls (glassed_events.h) */
+struct royale_rules const *royale_rules_now(void);
+/* (the host's) the player who holds a slot, NONE for none */
+long royale_slot_player(long slot);
 void royale_gulag_tick(void);
 void royale_gulag_draw(void);
 /* (gulag) the match has one: the gametype's GULAG on, and an arena in the
@@ -698,6 +702,8 @@ void royale_loot_owe_kit(long player_index);
 /* (loot, Glassed's) the host gives each owed player with a living body their
 kit, full health and shields; once a tick, before the rides seat them */
 void royale_loot_give_owed(void);
+/* (the host's) a player's body has their kit, with none owed them */
+boolean royale_loot_has_kit(long player_index);
 
 /* (insertion) the insertion lane is linked in (TRUE from its own
 definition): without it INSERTION is skipped and everyone starts ALIVE where

@@ -30,6 +30,10 @@ surge starts at; NONE with no surges or no beam */
 long royale_beam_last_surge_start(void);
 /* the damage effect's tag the fire hits with, NONE with no beam */
 long royale_beam_damage_definition(void);
+/* a player's time in the fire as the last tick took it: the count its share
+was taken from, the share, and the ticks of the lighter fire left (all 0 for
+none) */
+void royale_beam_burn_record(long player_index, long *heat, real *share, long *back);
 
 /* the HUD's (royale_hud.c): the beam's stage as every machine has it (from
 the synced match clock); FALSE while no beam sweeps */

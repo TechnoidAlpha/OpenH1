@@ -31,13 +31,14 @@ ISLAND = Path(__file__).resolve().parents[1] / "port/assets/glassed/b30.toml"
 KEYS = {
     "start": "match round map config net players people bots squads solos gulag vehicles covenant marines ring_x ring_y "
              "reach_near reach_far dedicated",
+    "settings": "fire wait alone closed last_surge",
     "player": "slot holder squad bot lobby_deaths lobby_kills",
-    "land": "slot holder squad way how x y z air depth",
-    "death": "slot holder squad state cause weapon head by hit x y z stage surge front depth counted",
+    "land": "slot holder squad way how x y z air depth kit health shields",
+    "death": "slot holder squad state cause weapon head by hit x y z stage surge front depth counted heat share back",
     "out": "slot holder squad why",
-    "gulag_in": "slot holder squad ahead",
+    "gulag_in": "slot holder squad ahead odd",
     "gulag_fight": "a b wait_a wait_b",
-    "gulag_out": "slot holder squad result how vs wait fight",
+    "gulag_out": "slot holder squad result how vs wait fight limit",
     "beacon": "do slot mate squad beacon held why",
     "hunter": "n of cause by x y z",
     "prize": "do item slot after x y z",
@@ -57,7 +58,12 @@ CHECKS = {
     7: "the Hunters die no more often than there are of them, and the prize follows the rules",
     8: "every squad has a place, and a winner alone is first",
     9: "no one acts after they are out, or without a player line",
+    10: "no one waits in the GULAG past their limit with nobody to fight",
+    11: "every death by fire fits the island's rule",
 }
+
+# the game counts a wait as ended on the first tick past it that nothing else happens on
+SLACK = TICKS_PER_SECOND
 
 
 class Refused(Exception):
@@ -259,7 +265,99 @@ def check_9(match):
     return faults
 
 
-CHECKERS = {1: check_1, 2: check_2, 3: check_3, 4: check_4, 5: check_5, 6: check_6, 7: check_7, 8: check_8, 9: check_9}
+def settings(match):
+    """the start's second line: the numbers the checks need, None in a log without it"""
+    found = of_kind(match, "settings")
+    return found[0] if found else None
+
+
+def numbers(said):
+    return [] if said in (None, "none") else [float(value) for value in said.split(",")]
+
+
+def ticks(seconds):
+    return int(seconds * TICKS_PER_SECOND + 0.5)
+
+
+def stays(match):
+    """each stay in the line of the GULAG: who, their squad, in and out of the wait (a fight ends it), and the longest
+    their wait may be, by the surges their death line says had started"""
+    waits = numbers(settings(match).get("wait"))
+    surges, waiting, done = {}, {}, []
+    last = 0
+    for event in match["events"]:
+        kind = event.get("kind")
+        t = last = number(event, "t", last)
+        if kind == "death":
+            surges[who(event)] = max(number(event, "surge"), 0)
+        elif kind == "gulag_in":
+            limit = ticks(waits[min(surges.get(who(event), 0), len(waits) - 1)])
+            waiting[who(event)] = {"who": who(event), "squad": number(event, "squad"), "in": t, "bound": t + limit}
+        elif kind == "gulag_fight":
+            fighting = (number(event, "a"), number(event, "b"))
+            for entry in [entry for entry in waiting if entry[0] in fighting]:
+                done.append(dict(waiting.pop(entry), out=t))
+        elif kind == "gulag_out" and who(event) in waiting:
+            done.append(dict(waiting.pop(who(event)), out=t))
+        elif kind == "end":
+            break
+    return done + [dict(stay, out=last) for stay in waiting.values()]
+
+
+def check_10(match):
+    if not of_kind(match, "end") or not settings(match):
+        return None
+    found = stays(match)
+    faults = []
+    for stay in found:
+        # (someone of another squad waiting past the limit is someone to fight: from when the last of them left)
+        others = [other["out"] for other in found if other is not stay and other["in"] <= stay["out"]
+                  and other["out"] >= stay["bound"] and (stay["squad"] < 0 or other["squad"] != stay["squad"])]
+        alone_from = max([stay["bound"], *others])
+        if stay["out"] - alone_from > SLACK:
+            faults.append(f"slot {stay['who'][0]} waited {seconds(stay['out'] - stay['in'])} s, "
+                          f"{seconds(stay['out'] - alone_from)} s of it past their limit with nobody to fight")
+    return faults
+
+
+def fire_share(table, heat):
+    """the share of the stage's damage after heat ticks in the fire (royale_beam.c's royale_beam_build_share)"""
+    start, full, rise, top, most = table[0], ticks(table[1]), ticks(table[2]), ticks(table[3]), table[4]
+    if heat < full:
+        return start + (1.0 - start) * heat / full
+    if heat < rise:
+        return 1.0
+    if heat < top:
+        return 1.0 + (most - 1.0) * (heat - rise) / (top - rise)
+    return most
+
+
+def check_11(match):
+    rule = settings(match)
+    table = numbers(rule.get("fire")) if rule else []
+    if not table:
+        return None
+    last_surge = number(rule, "last_surge")
+    faults = []
+    for death in of_kind(match, "death"):
+        if death.get("cause") != "fire":
+            continue
+        heat, back = number(death, "heat"), number(death, "back")
+        share = float(death.get("share", -1.0))
+        if last_surge >= 0 and number(death, "p") >= last_surge:
+            fits = [1.0]
+        else:
+            share_alone = fire_share(table, heat)
+            # (the last tick of the lighter fire leaves none over)
+            fits = [share_alone * table[7]] if back > 0 else [share_alone, share_alone * table[7]]
+        if heat < 0 or back < 0 or all(abs(share - fit) > 0.002 for fit in fits):
+            faults.append(f"slot {death.get('slot')} died at share {death.get('share')} after {heat} ticks in the fire, "
+                          f"{back} lighter left; the rule gives {' or '.join(f'{fit:.4f}' for fit in fits)}")
+    return faults
+
+
+CHECKERS = {1: check_1, 2: check_2, 3: check_3, 4: check_4, 5: check_5, 6: check_6, 7: check_7, 8: check_8, 9: check_9,
+            10: check_10, 11: check_11}
 
 
 def checked(match):

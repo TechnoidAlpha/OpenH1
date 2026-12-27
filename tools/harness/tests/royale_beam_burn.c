@@ -51,6 +51,13 @@ static struct royale_beam_burn royale_beam_burns[ROYALE_MAXIMUM_PLAYERS];
 
 /* the players: an id of 0 where there is none */
 static long ids[ROYALE_MAXIMUM_PLAYERS];
+/* (the rules') the player who holds each slot */
+static long holders[ROYALE_MAXIMUM_PLAYERS];
+static long royale_slot_player(long slot) { return holders[slot] ? holders[slot] : NONE; }
+/* the fire's record as a death by it found it, read inside the hit */
+static long died_heat, died_back;
+static real died_share;
+static void royale_beam_burn_record(long player_index, long *heat, real *share, long *back);
 static struct player_datum players[ROYALE_MAXIMUM_PLAYERS];
 static struct unit_datum units[ROYALE_MAXIMUM_PLAYERS];
 static enum royale_player_state states[ROYALE_MAXIMUM_PLAYERS];
@@ -130,7 +137,10 @@ static void object_cause_damage(struct damage_data *damage, long unit_index, int
 	taken[unit_index] += (double)damage->multiplier / HEALTH;
 	hits[unit_index]++;
 	if (taken[unit_index] >= 1.0)
+	{
 		units[unit_index].object.damage_flags |= FLAG(_object_dead_bit);
+		royale_beam_burn_record(ids[unit_index], &died_heat, &died_share, &died_back);
+	}
 }
 
 #include "under_test.inc"
@@ -146,6 +156,9 @@ static void world(void)
 	memset(&royale_beam_fire, 0, sizeof(royale_beam_fire));
 	memset(royale_beam_burns, 0, sizeof(royale_beam_burns));
 	memset(ids, 0, sizeof(ids));
+	memset(holders, 0, sizeof(holders));
+	died_heat = died_back = 0;
+	died_share = 0.0f;
 	memset(units, 0, sizeof(units));
 	memset(taken, 0, sizeof(taken));
 	memset(hits, 0, sizeof(hits));
@@ -167,7 +180,7 @@ static void stand(long slot, boolean inside)
 
 static void join(long slot, short salt, boolean inside)
 {
-	ids[slot] = ((long)salt << 16) | slot;
+	ids[slot] = holders[slot] = ((long)salt << 16) | slot;
 	players[slot].unit_index = slot;
 	states[slot] = ROYALE_PLAYER_ALIVE;
 	stand(slot, inside);
@@ -235,8 +248,6 @@ int main(int argc, char **argv)
 		}
 		CHECK(near(ticks / 30.0, 24.7, 0.05), "a full player dead after %.2f s", ticks / 30.0);
 		CHECK(strstr(log_text, "slot 0 in the fire, sweep tick 0\n"), "%s", log_text);
-		CHECK(strstr(log_text, "slot 0 burnt at share 2.0000 after 600 ticks in the fire, sweep tick 740, 0 lighter ticks left\n"), "%s",
-			log_text);
 		return 0;
 	}
 	CASE("build-in-and-out")
@@ -439,6 +450,48 @@ int main(int argc, char **argv)
 		CHECK(royale_beam_wash(start, TRUE) == 1.0f, "in the last surge, cold: %.3f", royale_beam_wash(start, TRUE));
 		CHECK(near(royale_beam_wash(top, TRUE), 1.4, 1e-5), "in the last surge, hot: %.3f",
 			royale_beam_wash(top, TRUE));
+		return 0;
+	}
+	CASE("record-at-death")
+	{
+		long heat, back;
+		real share;
+
+		/* the fire kills one long in it: the record read inside the hit holds
+		what it died with */
+		world();
+		join(0, 1, TRUE);
+		run_ticks(200);
+		taken[0] = 0.9999;
+		run_ticks(1);
+		CHECK(units[0].object.damage_flags & FLAG(_object_dead_bit), "not dead");
+		CHECK(died_heat == 200 && died_share > 0.9f, "it died with %ld ticks, share %f", died_heat, died_share);
+		/* and the next tick of one out clears it */
+		states[0] = ROYALE_PLAYER_SPECTATING;
+		run_ticks(2);
+		royale_beam_burn_record(ids[0], &heat, &share, &back);
+		CHECK(heat == 0, "one out keeps %ld", heat);
+		/* another player's number in the slot reads nothing */
+		royale_beam_burn_record(ids[0] + 0x10000, &heat, &share, &back);
+		CHECK(heat == 0 && share == 0.0f && back == 0, "another's record: %ld %f %ld", heat, share, back);
+		return 0;
+	}
+	CASE("slot-swapped")
+	{
+		long heat, back;
+		real share;
+
+		/* one leaves and another joins inside one tick: nothing is kept */
+		world();
+		join(0, 1, TRUE);
+		run_ticks(200);
+		CHECK(royale_beam_burns[0].inside == 200, "count %ld", royale_beam_burns[0].inside);
+		join(0, 2, TRUE);
+		run_ticks(1);
+		CHECK(royale_beam_burns[0].holder == ids[0] && royale_beam_burns[0].inside == 1,
+			"the new one has %ld of the leaver's ticks", royale_beam_burns[0].inside);
+		royale_beam_burn_record(ids[0] - 0x10000, &heat, &share, &back);
+		CHECK(heat == 0 && share == 0.0f, "the leaver still read: %ld", heat);
 		return 0;
 	}
 	CASE("build-cleared")

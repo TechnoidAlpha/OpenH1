@@ -58,6 +58,8 @@ struct royale_gulag_queue
 	/* (Glassed's, the host's) by a player's absolute index: the match tick
 	they go back if they have nobody to fight then */
 	long wait_end[ROYALE_MAXIMUM_PLAYERS];
+	/* (Glassed's) the limit that set it (_royale_gulag_limit_*) */
+	byte wait_limit[ROYALE_MAXIMUM_PLAYERS];
 	boolean used[ROYALE_MAXIMUM_PLAYERS];
 	/* (Glassed's) a player's squad by their absolute index, 0xFF none: a
 	fighter's opponent is the first in line who is not their squadmate.
@@ -66,12 +68,22 @@ struct royale_gulag_queue
 };
 
 /* (Glassed's) the match tick, and in ticks the longest wait from coming in
-and the wait while nobody fights */
+and the wait while nobody fights; whether the gulag has closed, when both are
+the closed wait */
 struct royale_gulag_clocks
 {
 	long now;
 	long longest;
 	long empty;
+	boolean closed;
+};
+
+/* which limit set a wait's end */
+enum
+{
+	_royale_gulag_limit_long = 0,
+	_royale_gulag_limit_empty,
+	_royale_gulag_limit_closed
 };
 
 /* (Glassed's) the players in line with nobody to fight, as the host sends

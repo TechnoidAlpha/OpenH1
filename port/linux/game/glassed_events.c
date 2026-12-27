@@ -104,6 +104,10 @@ struct glassed_events_slot
 	long air_since, gulag_since, fight_since;
 	short how;
 	long versus;
+	/* nobody to fight as they came into the gulag, and the wait limit that
+	ended their wait there (NULL none) */
+	boolean odd;
+	char const *limit;
 	/* the beacon's call they hold (NONE none), and its start */
 	short beacon;
 	long call_start;
@@ -308,6 +312,19 @@ static boolean glassed_events_place(
 	return TRUE;
 }
 
+/* a returner's kit, health and shields (-1s with no body) */
+static void glassed_events_returned(
+	long player_index,
+	char *text,
+	long size)
+{
+	struct player_datum *player = glassed_events_player(player_index);
+	struct unit_datum *unit = player && player->unit_index != NONE ? unit_try_and_get(player->unit_index) : NULL;
+
+	snprintf(text, size, " kit=%d health=%.2f shields=%.2f", unit ? royale_loot_has_kit(player_index) != 0 : 0,
+		unit ? unit->object.body_vitality : -1.0f, unit ? unit->object.shield_vitality : -1.0f);
+}
+
 /* how far behind the fire's front a place is, -1 before play */
 static real glassed_events_depth(
 	struct royale_rules const *rules,
@@ -348,8 +365,10 @@ static void glassed_events_move(
 		entry->fight_since = NONE;
 		entry->how = NONE;
 		entry->versus = NONE;
-		glassed_events_write(rules, "gulag_in", " slot=%ld holder=%ld squad=%d ahead=%ld", slot, entry->holder,
-			entry->squad, ahead);
+		entry->limit = NULL;
+		glassed_events_write(rules, "gulag_in", " slot=%ld holder=%ld squad=%d ahead=%ld odd=%d", slot, entry->holder,
+			entry->squad, ahead, entry->odd);
+		entry->odd = FALSE;
 	}
 	if (events & (_glassed_events_gulag_won | _glassed_events_gulag_lost))
 	{
@@ -357,11 +376,11 @@ static void glassed_events_move(
 		short how = by == _glassed_events_by_leaver && !won ? _glassed_events_how_quit : entry->how;
 		long fought = entry->fight_since;
 
-		glassed_events_write(rules, "gulag_out", " slot=%ld holder=%ld squad=%d result=%s how=%s vs=%ld wait=%ld fight=%ld",
-			slot, entry->holder, entry->squad, won ? "won" : "lost",
+		glassed_events_write(rules, "gulag_out", " slot=%ld holder=%ld squad=%d result=%s how=%s vs=%ld wait=%ld fight=%ld "
+			"limit=%s", slot, entry->holder, entry->squad, won ? "won" : "lost",
 			how == NONE ? "unknown" : glassed_events_how_names[how], entry->versus,
 			entry->gulag_since == NONE ? -1L : (fought != NONE ? fought : now) - entry->gulag_since,
-			fought == NONE ? -1L : now - fought);
+			fought == NONE ? -1L : now - fought, how == _glassed_events_how_alone && entry->limit ? entry->limit : "none");
 		if (won)
 			entry->way = _glassed_events_way_gulag;
 	}
@@ -370,12 +389,17 @@ static void glassed_events_move(
 		real_point3d position;
 		boolean seated;
 		boolean placed = glassed_events_place(entry->player, &position, &seated);
+		char back[64];
 
+		/* (a return's: what they came back with) */
+		back[0] = 0;
+		if (entry->way != _glassed_events_way_drop)
+			glassed_events_returned(entry->player, back, sizeof(back));
 		glassed_events_write(rules, "land", " slot=%ld holder=%ld squad=%d way=%s how=%s x=%.1f y=%.1f z=%.1f air=%ld "
-			"depth=%.1f", slot, entry->holder, entry->squad, glassed_events_way_names[entry->way],
+			"depth=%.1f%s", slot, entry->holder, entry->squad, glassed_events_way_names[entry->way],
 			by == _glassed_events_by_rules_tick ? "limit" : seated ? "seat" : "ground", position.x, position.y, position.z,
 			entry->air_since == NONE ? -1L : now - entry->air_since,
-			placed ? glassed_events_depth(rules, &position) : -1.0f);
+			placed ? glassed_events_depth(rules, &position) : -1.0f, back);
 		entry->way = _glassed_events_way_drop;
 	}
 	if (events & _glassed_events_out)
@@ -399,6 +423,38 @@ static void glassed_events_leave(
 		glassed_events_move(rules, slot, ROYALE_RULES_ELIMINATED, _glassed_events_by_leaver);
 	if (entry->in_match && !entry->result)
 		glassed_events_result(rules, slot, FALSE);
+}
+
+/* a list as one word, its numbers with commas between */
+static void glassed_events_list(
+	real const *values,
+	short count,
+	char *text,
+	long size)
+{
+	long length = 0;
+	short index;
+
+	text[0] = 0;
+	for (index = 0; index < count && length < size - 1; index++)
+		length += snprintf(text + length, size - length, "%s%g", index ? "," : "", values[index]);
+	if (!count)
+		snprintf(text, size, "none");
+}
+
+static void glassed_events_settings(
+	struct royale_rules const *rules)
+{
+	struct glassed_events_match const *match = &glassed_events.match;
+	char fire[GLASSED_EVENTS_WORD];
+	char waits[GLASSED_EVENTS_WORD];
+	char alones[GLASSED_EVENTS_WORD];
+
+	glassed_events_list(match->fire_table, match->fire ? 8 : 0, fire, sizeof(fire));
+	glassed_events_list(match->waits, match->wait_count, waits, sizeof(waits));
+	glassed_events_list(match->alones, match->alone_count, alones, sizeof(alones));
+	glassed_events_write(rules, "settings", " fire=%s wait=%s alone=%s closed=%g last_surge=%ld", fire, waits, alones,
+		match->closed_wait, match->last_surge);
 }
 
 /* the squads drawn: the match's first line, and one a player */
@@ -433,6 +489,7 @@ static void glassed_events_begin(
 		match->network_version, players, players - bots, bots, rules->squad_count, match->solos, match->gulag,
 		match->vehicles, match->covenant, match->marines, match->ring_x, match->ring_y, match->reach_near,
 		match->reach_far, match->dedicated);
+	glassed_events_settings(rules);
 	for (slot = 0; slot < ROYALE_RULES_MAXIMUM_SLOTS; slot++)
 	{
 		struct glassed_events_slot const *entry = &glassed_events.slots[slot];
@@ -599,6 +656,8 @@ void glassed_events_death(
 	boolean counted = FALSE;
 	boolean swept = rules->play_start != NONE;
 	long attacker;
+	long heat, back;
+	real share;
 
 	if (!glassed_events_writing() || slot < 0 || slot >= ROYALE_RULES_MAXIMUM_SLOTS)
 		return;
@@ -648,12 +707,17 @@ void glassed_events_death(
 	}
 	if (rules->phase >= ROYALE_RULES_PHASE_RESULTS)
 		state = "results";
+	/* (the fire's record as the hit that killed found it: the fire clears it
+	on its next tick) */
+	royale_beam_burn_record(entry->player, &heat, &share, &back);
 	glassed_events_write(rules, "death", " slot=%ld holder=%ld squad=%d state=%s cause=%s weapon=%s head=%d by=%ld "
-		"hit=%ld x=%.1f y=%.1f z=%.1f stage=%d surge=%d front=%.3f depth=%.1f counted=%d", slot, entry->holder,
+		"hit=%ld x=%.1f y=%.1f z=%.1f stage=%d surge=%d front=%.3f depth=%.1f counted=%d heat=%ld share=%.4f back=%ld",
+		slot, entry->holder,
 		entry->squad, state, glassed_events_cause_names[glassed_events_cause(&facts)], weapon,
 		facts.noted && glassed_events.note.head, killer_slot, attacker, position.x, position.y, position.z,
 		swept ? royale_beam_stage_now() : -1, swept ? royale_beam_surges_started() : -1,
-		swept ? royale_beam_front() : -1.0f, placed ? glassed_events_depth(rules, &position) : -1.0f, counted);
+		swept ? royale_beam_front() : -1.0f, placed ? glassed_events_depth(rules, &position) : -1.0f, counted, heat,
+		share, back);
 }
 
 static void glassed_events_beacon(
@@ -748,6 +812,22 @@ void glassed_events_gulag_how(
 	glassed_events.slots[slot].how = how;
 	if (versus != NONE)
 		glassed_events.slots[slot].versus = versus;
+}
+
+void glassed_events_gulag_odd(
+	long slot,
+	boolean odd)
+{
+	if (glassed_events_writing())
+		glassed_events.slots[slot].odd = odd;
+}
+
+void glassed_events_gulag_limit(
+	long slot,
+	char const *limit)
+{
+	if (glassed_events_writing())
+		glassed_events.slots[slot].limit = limit;
 }
 
 void glassed_events_hunter(

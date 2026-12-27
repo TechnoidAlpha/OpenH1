@@ -772,6 +772,16 @@ void royale_loot_owe_kit(
 		royale_loot.kit_owed[slot] = TRUE;
 }
 
+boolean royale_loot_has_kit(
+	long player_index)
+{
+	long slot = player_index != NONE ? DATUM_INDEX_TO_ABSOLUTE_INDEX(player_index) : NONE;
+	struct player_datum *player = player_index != NONE ? player_try_and_get(player_index) : NULL;
+
+	return player && player->unit_index != NONE && VALID_INDEX(slot, HALO_PORT_MAXIMUM_NETWORK_PLAYERS) &&
+		!royale_loot.kit_owed[slot] && royale_loot.kitted_unit[slot] == player->unit_index;
+}
+
 /* the host's, Glassed's: each player owed the start kit on a return given it
 once they have a living body; one out of the round or gone is owed nothing */
 void royale_loot_give_owed(

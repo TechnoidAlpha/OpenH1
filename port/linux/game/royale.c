@@ -80,6 +80,7 @@ the fire it models when a beacon goes dark.
 #include "network_standard.h"
 #include "pool_watch.h"
 #include "royale.h"
+#include "royale_gulag.h"
 #include "royale_beam.h"
 #include "royale_rules.h"
 #include "royale_audio.h"
@@ -454,6 +455,18 @@ enum royale_player_state royale_player_state(
 	if (!royale_active() || !entry || entry->state == ROYALE_RULES_NONE)
 		return ROYALE_PLAYER_NONE;
 	return (enum royale_player_state)entry->state;
+}
+
+struct royale_rules const *royale_rules_now(
+	void)
+{
+	return &royale.rules;
+}
+
+long royale_slot_player(
+	long slot)
+{
+	return VALID_INDEX(slot, ROYALE_RULES_MAXIMUM_SLOTS) ? royale.slot_player[slot] : NONE;
 }
 
 void royale_set_player_state(
@@ -922,6 +935,37 @@ static void royale_events_start(
 		match.ring_x = ring.x;
 		match.ring_y = ring.y;
 		bots_royale_land_reach(&land, ring.x, ring.y, &match.reach_near, &match.reach_far);
+	}
+	/* (the numbers the log's reader checks by, so a log stands alone) */
+	match.fire = glassed->fire_count > 0;
+	if (match.fire)
+	{
+		struct royale_glassed_fire const *fire = &glassed->fire;
+
+		match.fire_table[0] = fire->start_share;
+		match.fire_table[1] = fire->full_seconds;
+		match.fire_table[2] = fire->rise_seconds;
+		match.fire_table[3] = fire->top_seconds;
+		match.fire_table[4] = fire->top_share;
+		match.fire_table[5] = fire->cool_seconds;
+		match.fire_table[6] = fire->back_seconds;
+		match.fire_table[7] = fire->back_share;
+	}
+	match.last_surge = royale_beam_last_surge_start();
+	match.wait_count = (short)MAX(MIN(glassed->gulag_wait_count, GLASSED_EVENTS_WAITS), 1);
+	match.alone_count = (short)MAX(MIN(glassed->gulag_alone_count, GLASSED_EVENTS_WAITS), 1);
+	{
+		short surge;
+		real longest, empty;
+
+		for (surge = 0; surge < GLASSED_EVENTS_WAITS; surge++)
+		{
+			royale_gulag_wait_limits(glassed, surge, FALSE, &longest, &empty);
+			match.waits[surge] = longest;
+			match.alones[surge] = empty;
+		}
+		royale_gulag_wait_limits(glassed, 0, TRUE, &longest, &empty);
+		match.closed_wait = longest;
 	}
 	glassed_events_start(&match);
 }

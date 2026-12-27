@@ -12,7 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from harness import CHECK_FAILED, build, constant, enum_with, function, mutated, read, run, structure  # noqa: E402
 
 CASES = ["client-squads", "died-squads", "results-still", "results-royale", "play-default", "results-leave",
-         "client-next", "royale-no-waits", "client-wait"]
+         "client-next", "royale-no-waits", "client-wait", "told"]
 
 # a fault, the case that must catch it, and the check's message it must fail at
 NEGATIVE_CONTROLS = {
@@ -39,6 +39,19 @@ NEGATIVE_CONTROLS = {
     # Royale's line stopped too
     "royale-still": (("if (!royale_glassed() || royale_phase() != ROYALE_PHASE_RESULTS)",
                       "if (royale_phase() != ROYALE_PHASE_RESULTS)"), "results-royale", "Royale's win by default"),
+    # the match log not told how one left, or which limit ended a wait
+    "default-untold": (("glassed_events_gulag_how(slot, _glassed_events_how_alone, NONE);", ";"), "told",
+                       "a default win during a fight"),
+    "time-untold": (("glassed_events_gulag_how(second, _glassed_events_how_time, first);", ";"), "told", "time up"),
+    "kill-untold": (("glassed_events_gulag_how(DATUM_INDEX_TO_ABSOLUTE_INDEX(winner), _glassed_events_how_kill,\n"
+                     "\t\t\tDATUM_INDEX_TO_ABSOLUTE_INDEX(player_index));", ";"), "told", "a kill"),
+    "quit-untold": (("glassed_events_gulag_how(DATUM_INDEX_TO_ABSOLUTE_INDEX(winner), _glassed_events_how_quit,\n"
+                     "\t\t\t\t\tDATUM_INDEX_TO_ABSOLUTE_INDEX(player_index));", ";"), "told", "a quit"),
+    "fight-untold": (("glassed_events_gulag_fight(royale_rules_now(), ", "(void)("), "told", "the fight"),
+    "odd-untold": (("fights_before[royale_gulag_queue_place(&royale_gulag.queue, player_index)] == NONE);",
+                    "FALSE);"), "told", "odd:"),
+    "limit-always-long": ((": _royale_gulag_limit_empty;", ": _royale_gulag_limit_long;"), "told", "empty:"),
+    "limit-closed-unsaid": (("clocks.closed = closed;", "clocks.closed = FALSE;"), "told", "closed:"),
     # the line stopped before the round is decided
     "endgame-still": (("if (!royale_glassed() || royale_phase() != ROYALE_PHASE_RESULTS)",
                        "if (!royale_glassed() || royale_phase() < ROYALE_PHASE_ENDGAME)"), "play-default",
@@ -63,6 +76,8 @@ def generated(fault=None):
         enum_with(royale, "ROYALE_BEAM_LINE = 0"),
         enum_with(read("port/linux/game/royale_insertion.h"), "ROYALE_INSERTION_RIDE_GULAG = 0"),
         enum_with(header, "ROYALE_GULAG_EVENT_FIGHT"), structure(header, "royale_gulag_event"),
+        enum_with(header, "_royale_gulag_limit_long = 0"),
+        enum_with(read("port/linux/game/glassed_events.h"), "_glassed_events_how_kill = 0"),
         structure(header, "royale_gulag_queue"),
         structure(header, "royale_gulag_clocks"),
         structure(header, "royale_gulag_waits"), structure(royale, "royale_bounds"), structure(royale, "royale_gulag_arena")])

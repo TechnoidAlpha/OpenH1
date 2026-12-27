@@ -1467,17 +1467,20 @@ static void royale_beam_burn_tick(
 		boolean inside = FALSE;
 		long before;
 		long before_back;
+		long holder;
 
 		slot = DATUM_INDEX_TO_ABSOLUTE_INDEX(iterator.datum_index);
 		if (!VALID_INDEX(slot, ROYALE_MAXIMUM_PLAYERS))
 			continue;
 		taken[slot] = TRUE;
 		burn = &royale_beam_burns[slot];
-		/* (a new player in a leaver's slot starts with nothing of theirs) */
-		if (burn->holder != iterator.datum_index)
+		/* (a new player in a leaver's slot starts with nothing of theirs: the
+		slot's player as the host's rules have them, a client's own) */
+		holder = network_game_distributed_client() ? iterator.datum_index : royale_slot_player(slot);
+		if (burn->holder != holder)
 		{
 			csmemset(burn, 0, sizeof(*burn));
-			burn->holder = iterator.datum_index;
+			burn->holder = holder;
 			burn->state = ROYALE_PLAYER_NONE;
 		}
 		if (royale_beam_state_burns(state) && player->unit_index != NONE && unit_try_and_get(player->unit_index))
@@ -1581,15 +1584,23 @@ static void royale_beam_damage_tick(
 				royale_beam.fire_death_ticks[slot] = royale_match_time();
 				platform_log("royale beam: the fire took slot %ld at (%.1f, %.1f), match tick %ld, reach %.3f",
 					slot, position.x, position.y, royale_match_time(), royale_beam.status.front);
-				if (royale_beam_fire.on)
-				{
-					platform_log("royale beam: slot %ld burnt at share %.4f after %ld ticks in the fire, sweep tick %ld, "
-						"%ld lighter ticks left", slot, royale_beam_burns[slot].share, royale_beam_burns[slot].heat,
-						royale_beam.ticks, royale_beam_burns[slot].back);
-				}
 			}
 		}
 	}
+}
+
+void royale_beam_burn_record(
+	long player_index,
+	long *heat,
+	real *share,
+	long *back)
+{
+	long slot = player_index == NONE ? NONE : DATUM_INDEX_TO_ABSOLUTE_INDEX(player_index);
+	boolean theirs = VALID_INDEX(slot, ROYALE_MAXIMUM_PLAYERS) && royale_beam_burns[slot].holder == player_index;
+
+	*heat = theirs ? royale_beam_burns[slot].heat : 0;
+	*share = theirs ? royale_beam_burns[slot].share : 0.0f;
+	*back = theirs ? royale_beam_burns[slot].back : 0;
 }
 
 /* (royale.c's, the host's) one player has hurt another: a returner who hurts

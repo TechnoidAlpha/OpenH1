@@ -116,6 +116,7 @@ def generated(fault=None):
              + "#define ROYALE_GLASSED_MAXIMUM_GULAG_WAITS 8\n"
              + enum_with(read("port/linux/game/royale.h"), "ROYALE_PHASE_NONE = -1") + "\n"
              + enum_with(header, "ROYALE_GULAG_EVENT_FIGHT") + "\n"
+             + enum_with(header, "_royale_gulag_limit_long = 0") + "\n"
              + structure(header, "royale_gulag_event") + "\n"
              + structure(header, "royale_gulag_queue") + "\n" + structure(header, "royale_gulag_clocks") + "\n"
              + structure(header, "royale_gulag_waits") + "\n"

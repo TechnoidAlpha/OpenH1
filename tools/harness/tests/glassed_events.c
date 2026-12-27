@@ -22,7 +22,11 @@ struct player_datum
 	struct { short kills[4]; short deaths; } statistics;
 	char name[24];
 };
-struct unit_datum { struct { long parent_object_index; } object; struct { long player_index; } unit; };
+struct unit_datum
+{
+	struct { long parent_object_index; real body_vitality, shield_vitality; } object;
+	struct { long player_index; } unit;
+};
 
 #include "rules.inc"
 
@@ -86,6 +90,18 @@ static short royale_beam_surges_started(void) { return 1; }
 static real royale_beam_front(void) { return 0.25f; }
 static short glassed_ai_unit_group(long object_index) { return fake_group; }
 static void pool_watch_log(char const *line) { platform_log("%s", line); }
+static boolean fake_kit;
+static boolean royale_loot_has_kit(long player_index) { return fake_kit; }
+static long fake_heat, fake_back;
+static real fake_share;
+static void royale_beam_burn_record(long player_index, long *heat, real *share, long *back)
+{
+	*heat = fake_heat;
+	*share = fake_share;
+	*back = fake_back;
+}
+
+#include "fire.inc"
 
 #include "events.inc"
 
@@ -93,7 +109,8 @@ static void pool_watch_log(char const *line) { platform_log("%s", line); }
 
 static struct glassed_events_match const match =
 {
-	0x1a2b3c4d, "b30", 0xee491833UL, 50, FALSE, TRUE, TRUE, TRUE, TRUE, FALSE, 120.0f, -30.0f, 40.0f, 230.0f
+	0x1a2b3c4d, "b30", 0xee491833UL, 50, FALSE, TRUE, TRUE, TRUE, TRUE, FALSE, 120.0f, -30.0f, 40.0f, 230.0f,
+	TRUE, { 0.5f, 4.0f, 10.0f, 20.0f, 2.0f, 6.0f, 10.0f, 0.5f }, 12150, 3, 1, { 45.0f, 30.0f, 20.0f }, { 20.0f }, 5.0f
 };
 
 /* count players in squads of two, everyone aboard, the lobby behind them */
@@ -203,6 +220,7 @@ int main(int argc, char **argv)
 		CHECK(count_lines("kind=start ") == 1 && count_lines("kind=player ") == 4, "the draw: %ld lines", line_count);
 		SAYS("kind=start", "t=0 p=-1 kind=start match=1a2b3c4d round=1 map=b30 config=ee491833 net=50 players=4 people=2 "
 			"bots=2 squads=2 solos=0 gulag=1 vehicles=1 covenant=1 marines=1");
+		SAYS("kind=settings", "fire=0.5,4,10,20,2,6,10,0.5 wait=45,30,20 alone=20 closed=5 last_surge=12150");
 		SAYS("kind=player slot=2", "holder=1 squad=1 bot=1");
 		/* aboard to falling, falling to alive: a landing */
 		play(100);
@@ -221,9 +239,10 @@ int main(int argc, char **argv)
 		/* anything to the gulag */
 		clear();
 		set(0, ROYALE_RULES_GULAG, _glassed_events_by_death);
-		SAYS("kind=gulag_in", "slot=0 holder=1 squad=0 ahead=0");
+		SAYS("kind=gulag_in", "slot=0 holder=1 squad=0 ahead=0 odd=0");
+		glassed_events_gulag_odd(2, TRUE);
 		set(2, ROYALE_RULES_GULAG, _glassed_events_by_death);
-		SAYS("kind=gulag_in slot=2", "ahead=1");
+		SAYS("kind=gulag_in slot=2", "ahead=1 odd=1");
 		/* gulag to alive and then falling, on one tick: out once, no landing */
 		clear();
 		set(0, ROYALE_RULES_ALIVE, _glassed_events_by_lane);
@@ -254,6 +273,90 @@ int main(int argc, char **argv)
 		CHECK(line_count == 1, "out twice: %ld lines", line_count);
 		return 0;
 	}
+	CASE("returns")
+	{
+		start(4);
+		play(100);
+		land_all(4);
+		CHECK(!count_lines("kit="), "a drop's landing says what was kept: %s", line_with("kit="));
+		/* out of the gulag hurt, then given the kit and healed, then down */
+		fake_units[0].object.body_vitality = 0.2f;
+		fake_units[0].object.shield_vitality = 0.0f;
+		fake_kit = FALSE;
+		set(0, ROYALE_RULES_GULAG, _glassed_events_by_death);
+		set(0, ROYALE_RULES_IN_PELICAN, _glassed_events_by_lane);
+		fake_units[0].object.body_vitality = 1.0f;
+		fake_units[0].object.shield_vitality = 1.0f;
+		fake_kit = TRUE;
+		clear();
+		set(0, ROYALE_RULES_ALIVE, _glassed_events_by_lane);
+		SAYS("kind=land", "way=gulag");
+		SAYS("kind=land", "kit=1 health=1.00 shields=1.00");
+		/* and by a beacon */
+		set(1, ROYALE_RULES_SPECTATING, _glassed_events_by_death);
+		set(1, ROYALE_RULES_IN_PELICAN, _glassed_events_by_lane);
+		clear();
+		set(1, ROYALE_RULES_ALIVE, _glassed_events_by_lane);
+		SAYS("kind=land", "way=beacon");
+		SAYS("kind=land", "kit=1");
+		return 0;
+	}
+	CASE("death-fire")
+	{
+		start(4);
+		play(100);
+		land_all(4);
+		fake_heat = 137;
+		fake_share = 1.25f;
+		fake_back = 3;
+		kill(0, NONE, NONE, BEAM_DAMAGE, 0, FALSE);
+		SAYS("kind=death", "cause=fire");
+		SAYS("kind=death", "counted=1 heat=137 share=1.2500 back=3");
+		return 0;
+	}
+	CASE("returns-agree")
+	{
+		/* the log and the fire read the same states, and call the same ones a
+		return */
+		static byte const path[] =
+		{
+			ROYALE_RULES_IN_PELICAN, ROYALE_RULES_FALLING, ROYALE_RULES_ALIVE, ROYALE_RULES_DOWNED, ROYALE_RULES_ALIVE,
+			ROYALE_RULES_GULAG, ROYALE_RULES_IN_PELICAN, ROYALE_RULES_FALLING, ROYALE_RULES_ALIVE, ROYALE_RULES_GULAG,
+			ROYALE_RULES_ALIVE, ROYALE_RULES_FALLING, ROYALE_RULES_ALIVE, ROYALE_RULES_SPECTATING,
+			ROYALE_RULES_IN_PELICAN, ROYALE_RULES_FALLING, ROYALE_RULES_ALIVE, ROYALE_RULES_GULAG, ROYALE_RULES_FALLING,
+			ROYALE_RULES_ALIVE, ROYALE_RULES_GULAG, ROYALE_RULES_SPECTATING, ROYALE_RULES_ELIMINATED
+		};
+		struct royale_beam_fire fire = { TRUE, 1.0f, 1.0f, 1, 2, 3, 1, 0.5f, 100 };
+		struct royale_beam_burn burn;
+		long index;
+		long returns = 0;
+
+		memset(&burn, 0, sizeof(burn));
+		burn.state = ROYALE_PLAYER_NONE;
+		start(2);
+		play(100);
+		for (index = 0; index < (long)sizeof(path); index++)
+		{
+			boolean logged, burnt;
+
+			glassed_events.slots[0].way = _glassed_events_way_drop;
+			burn.back = 0;
+			set(0, path[index], _glassed_events_by_lane);
+			royale_beam_burn_step(&fire, &burn, (enum royale_player_state)path[index], FALSE, FALSE);
+			logged = glassed_events.slots[0].way != _glassed_events_way_drop;
+			burnt = burn.back > 0;
+			returns += logged;
+			CHECK(logged == burnt, "step %ld (to state %d): the log says %d, the fire %d", index, path[index], logged, burnt);
+		}
+		CHECK(returns == 4, "%ld returns on the path", returns);
+		/* (watching never comes straight back to falling or alive: the rules
+		refuse it, and a beacon's return is aboard) */
+		rules.slots[0].state = ROYALE_RULES_SPECTATING;
+		royale_rules_set_state(&rules, &(struct royale_rules_settings){ 0 }, 0, ROYALE_RULES_FALLING);
+		royale_rules_set_state(&rules, &(struct royale_rules_settings){ 0 }, 0, ROYALE_RULES_ALIVE);
+		CHECK(rules.slots[0].state == ROYALE_RULES_SPECTATING, "one watching put back as %d", rules.slots[0].state);
+		return 0;
+	}
 	CASE("landed-and-shot")
 	{
 		start(2);
@@ -280,9 +383,18 @@ int main(int argc, char **argv)
 		at(400);
 		glassed_events_gulag_fight(&rules, 0, 2);
 		SAYS("kind=gulag_fight", "a=0 b=2 wait_a=300 wait_b=200");
+		/* (a limit is a default win's: not said of one out any other way) */
+		glassed_events_gulag_limit(0, "long");
 		at(900);
 		set(0, ROYALE_RULES_IN_PELICAN, _glassed_events_by_lane);
-		SAYS("kind=gulag_out", "vs=2 wait=300 fight=500");
+		SAYS("kind=gulag_out", "vs=2 wait=300 fight=500 limit=none");
+		/* a default win's, with the limit that ended the wait */
+		clear();
+		glassed_events_gulag_how(2, _glassed_events_how_alone, NONE);
+		glassed_events_gulag_limit(2, "empty");
+		set(2, ROYALE_RULES_IN_PELICAN, _glassed_events_by_lane);
+		SAYS("kind=gulag_out", "how=alone vs=0");
+		SAYS("kind=gulag_out", "limit=empty");
 		return 0;
 	}
 	CASE("gulag-ways")
@@ -611,6 +723,7 @@ int main(int argc, char **argv)
 		set(0, ROYALE_RULES_GULAG, _glassed_events_by_death);
 		set(2, ROYALE_RULES_GULAG, _glassed_events_by_death);
 		glassed_events_gulag_fight(&rules, 0, 2);
+		set(0, ROYALE_RULES_IN_PELICAN, _glassed_events_by_lane);
 		set(0, ROYALE_RULES_ALIVE, _glassed_events_by_lane);
 		set(1, ROYALE_RULES_SPECTATING, _glassed_events_by_death);
 		glassed_events_beacon_call(&rules, 0, 1);

@@ -38,9 +38,16 @@ def slot(number, **keys):
     return {"slot": number, "holder": 1, "squad": number // 2, **keys}
 
 
-def death(number, t, cause="player", state="alive", by=0, x=10.0, y=20.0, counted=1):
+def death(number, t, cause="player", state="alive", by=0, x=10.0, y=20.0, counted=1, surge=0, heat=0, share="0.0000",
+          back=0):
     return event("death", t, **slot(number), state=state, cause=cause, weapon="weapons/pistol/bullet", head=0, by=by,
-                 hit=by, x=x, y=y, z=2.0, stage=0, surge=0, front=0.1, depth=-4.0, counted=counted)
+                 hit=by, x=x, y=y, z=2.0, stage=0, surge=surge, front=0.1, depth=-4.0, counted=counted, heat=heat,
+                 share=share, back=back)
+
+
+def settings():
+    """the shipped island's numbers"""
+    return event("settings", 0, fire="0.5,4,10,20,2,6,10,0.5", wait="45,30,20", alone="20", closed=5, last_surge=12150)
 
 
 def land(number, t, way="drop"):
@@ -58,11 +65,13 @@ def good_match():
         event("start", 0, match="1a2b3c4d", round=1, map="b30", config="ee491833", net=50, players=4, people=2, bots=2,
               squads=2, solos=0, gulag=1, vehicles=1, covenant=1, marines=1, ring_x=140.0, ring_y=0.0, reach_near=40.0,
               reach_far=230.0, dedicated=0),
+        settings(),
         *[event("player", 0, **slot(number), bot=int(number > 1), lobby_deaths=0, lobby_kills=0) for number in range(4)],
         *[land(number, 900) for number in range(4)],
-        death(2, 1000), event("gulag_in", 1000, **slot(2), ahead=0),
-        event("gulag_out", 1600, **slot(2), result="won", how="alone", vs=-1, wait=600, fight=-1), land(2, 1800, "gulag"),
-        death(1, 2000, cause="fire", by=-1), event("out", 2000, **slot(1), why="death"),
+        death(2, 1000), event("gulag_in", 1000, **slot(2), ahead=0, odd=1),
+        event("gulag_out", 1600, **slot(2), result="won", how="alone", vs=-1, wait=600, fight=-1, limit="empty"),
+        land(2, 1800, "gulag"),
+        death(1, 2000, cause="fire", by=-1, heat=120, share="1.0000"), event("out", 2000, **slot(1), why="death"),
         event("beacon", 2100, do="call", slot=0, mate=1, squad=0, beacon=1, held=0, why="none"),
         event("beacon", 2400, do="done", slot=0, mate=1, squad=0, beacon=1, held=300, why="none"),
         land(1, 2600, "beacon"),
@@ -103,11 +112,13 @@ BAD = {
     2: lambda lines: twice(lines, "kind=land slot=0 "),
     3: lambda lines: without(lines, "kind=result slot=3 "),
     4: lambda lines: changed(lines, "kind=result slot=2 ", "deaths=2", "deaths=3"),
-    5: lambda lines: without(lines, "kind=gulag_out "),
+    5: lambda lines: twice(lines, "kind=gulag_in "),
     6: lambda lines: twice(lines, "do=call "),
     7: lambda lines: without(lines, "kind=hunter n=2 "),
     8: lambda lines: changed(lines, "kind=end ", "winner=0", "winner=1"),
     9: lambda lines: lines[:-6] + [land(3, 4100, "beacon")] + lines[-6:],
+    10: lambda lines: changed(lines, "kind=gulag_out ", "t=1600", "t=2500"),
+    11: lambda lines: changed(lines, "cause=fire", "share=1.0000", "share=0.8000"),
 }
 
 
@@ -119,7 +130,7 @@ def failed(module, lines):
 def test_good_match():
     module = reader()
     [match] = module.split(good_match())
-    assert module.checked(match) == {index: [] for index in range(1, 10)}
+    assert module.checked(match) == {index: [] for index in range(1, 12)}
     said = module.summary(match, 1, 1)
     for part in ("MATCH 1 of 1   seed 1a2b3c4d   b30   network 50   4 players (2 people, 2 bots), 2 squads",
                  "Length 2:16, play began at 0:30. Winner: squad 0 (slots 0 and 1).",
@@ -130,7 +141,7 @@ def test_good_match():
                  "Hunters     2 of 2 dead at 1:50, last by slot 1.  Prize: rocket launcher, taken by slot 0 after 6 s",
                  "Pools       effect 612 of 2048 at most.  None was full.",
                  "1      0      slot 0 (2 kills), slot 1 (1 kills)",
-                 "CHECKS  9 of 9 good"):
+                 "CHECKS  11 of 11 good"):
         assert part in said, f"{part!r} not in:\n{said}"
 
 
@@ -181,7 +192,7 @@ PREFIXES = ["halo-linux: {}", "[2026-12-27 10:00:00] {}", '{{"time": "10:00", "m
 def prefixed(module):
     lines = [PREFIXES[index % len(PREFIXES)].format(line) for index, line in enumerate(good_match())]
     matches = module.split(lines)
-    return len(matches) == 1 and module.checked(matches[0]) == {index: [] for index in range(1, 10)}
+    return len(matches) == 1 and module.checked(matches[0]) == {index: [] for index in range(1, 12)}
 
 
 def test_prefixes():
@@ -218,6 +229,78 @@ def test_a_refilled_slot():
     assert failed(reader(), refilled()) == [9]
     assert failed(reader(('return number(fields, "slot"), number(fields, "holder")', 'return number(fields, "slot"), 1')),
                   refilled()) != [9]
+
+
+def stay(number, t, out=None, surge=0, how="alone"):
+    """a death to the GULAG at t, and out of it at out"""
+    lines = [death(number, t, surge=surge), event("gulag_in", t, **slot(number), ahead=0, odd=1)]
+    if out is not None:
+        lines.append(event("gulag_out", out, **slot(number), result="won", how=how, vs=-1, wait=out - t, fight=-1,
+                           limit="long"))
+    return lines
+
+
+def overdue(module, *stays):
+    """check 10's faults for these stays, in a match that ends at 9000"""
+    lines = good_match()[:2] + sorted((line for lines in stays for line in lines),
+                                      key=lambda line: int(re.search(r" t=(\d+)", line).group(1)))
+    [match] = module.split(lines + [event("end", 9000, result="win", winner=0, squads=2)])
+    return module.check_10(match)
+
+
+# (45 s is 1350 ticks, 20 s after two surges 600; slots 0 and 1 are one squad, 2 and 3 another)
+WAITS = {
+    "in-time": ([stay(2, 1000, 2350)], 0),
+    "late": ([stay(2, 1000, 2500)], 1),
+    "never-let-out": ([stay(2, 1000)], 1),
+    "shorter-after-surges": ([stay(2, 1000, 1800, surge=2)], 1),
+    "a-fight-waited-for": ([stay(2, 1000, 2500), stay(0, 1100, 2500)], 0),
+    "a-squad-mate-is-no-one-to-fight": ([stay(2, 1000, 2500), stay(3, 1100, 2450)], 1),
+    "alone-again-past-the-limit": ([stay(2, 1000, 2600), stay(0, 1100, 2400)], 1),
+    "fighting": ([stay(2, 1000) + [event("gulag_fight", 2000, a=2, b=0, wait_a=1000, wait_b=0)]], 0),
+}
+
+
+@pytest.mark.parametrize("name", WAITS)
+def test_an_odd_wait(name):
+    stays, faults = WAITS[name]
+    assert len(overdue(reader(), *stays)) == faults
+
+
+def burnt(module, **keys):
+    """check 11's faults for one death by fire"""
+    lines = good_match()[:2] + [death(1, 2000, cause="fire", **keys), event("end", 9000, result="win", winner=0)]
+    [match] = module.split(lines)
+    return module.check_11(match)
+
+
+# (heat in ticks: full at 120, rising from 300 to double at 600; the lighter fire is half)
+BURNS = {
+    "building": (dict(heat=60, share="0.7500"), 0),
+    "full": (dict(heat=200, share="1.0000"), 0),
+    "rising": (dict(heat=450, share="1.5000"), 0),
+    "the-most": (dict(heat=900, share="2.0000"), 0),
+    "lighter": (dict(heat=450, share="0.7500", back=12), 0),
+    "lighter-on-its-last-tick": (dict(heat=450, share="0.7500"), 0),
+    "lighter-and-not-halved": (dict(heat=450, share="1.5000", back=12), 1),
+    "too-hot": (dict(heat=60, share="1.0000"), 1),
+}
+
+
+@pytest.mark.parametrize("name", BURNS)
+def test_a_death_by_fire(name):
+    keys, faults = BURNS[name]
+    assert len(burnt(reader(), **keys)) == faults
+
+
+def test_the_last_surge_is_the_stages_alone():
+    """from the last surge (play began at 900, so tick 13050 on) the share is 1"""
+    module = reader()
+    for share, faults in (("1.0000", 0), ("2.0000", 1)):
+        lines = good_match()[:2] + [death(1, 13100, cause="fire", heat=900, share=share),
+                                    event("end", 14000, result="win", winner=0)]
+        [match] = module.split(lines)
+        assert len(module.check_11(match)) == faults
 
 
 def test_cut_short():

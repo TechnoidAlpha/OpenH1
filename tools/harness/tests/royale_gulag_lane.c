@@ -58,7 +58,8 @@ static enum royale_phase royale_phase(void) { return fake_phase; }
 static long royale_match_time(void) { return fake_time; }
 static long royale_seconds_to_ticks(real seconds) { return (long)(seconds * TICKS_PER_SECOND); }
 static struct royale_glassed_config const *royale_glassed_config_get(void) { return fake_glassed ? &fake_ring : NULL; }
-static boolean royale_beam_gulag_closed(void) { return FALSE; }
+static boolean fake_closed;
+static boolean royale_beam_gulag_closed(void) { return fake_closed; }
 static short royale_beam_surges_started(void) { return 0; }
 static char const *royale_test_setting(char const *name) { return NULL; }
 static short royale_squad_of(long player_index) { return fake_squads[slot_of(player_index)]; }
@@ -95,6 +96,28 @@ static struct game_variant_options const fake_options = { TRUE };
 static struct royale_map_config const *royale_map_config_get(void) { return NULL; }
 static struct game_variant_options const *game_variant_options_get(void) { return &fake_options; }
 
+/* (the match log's calls, kept as words in the order made) */
+static char told[4096];
+static void tell(char const *format, ...)
+{
+	size_t used = strlen(told);
+	va_list arguments;
+
+	va_start(arguments, format);
+	vsnprintf(told + used, sizeof(told) - used, format, arguments);
+	va_end(arguments);
+}
+static struct royale_rules const *royale_rules_now(void) { return NULL; }
+static void glassed_events_gulag_fight(struct royale_rules const *rules, long a, long b) { tell("fight %ld %ld;", a, b); }
+static void glassed_events_gulag_how(long slot, short how, long versus)
+{
+	static char const *const names[] = { "kill", "time", "alone", "quit" };
+
+	tell("how %ld %s %ld;", slot, names[how], versus);
+}
+static void glassed_events_gulag_odd(long slot, boolean odd) { tell("odd %ld %d;", slot, odd != 0); }
+static void glassed_events_gulag_limit(long slot, char const *limit) { tell("limit %ld %s;", slot, limit); }
+
 #include "generated.inc"
 
 static void royale_gulag_arm_fighters(void) { }
@@ -115,6 +138,8 @@ static void match(boolean client, boolean glassed)
 	}
 	fake_client = client;
 	fake_glassed = glassed;
+	fake_closed = FALSE;
+	told[0] = 0;
 	fake_phase = ROYALE_PHASE_PLAY;
 	fake_time = 1000;
 	royale_gulag_start(&config);
@@ -271,6 +296,58 @@ int main(int argc, char **argv)
 		ticks(55 * TICKS_PER_SECOND);
 		CHECK(!fake_spawns[2] && royale_gulag.queue.wait_end[2] == ROYALE_GULAG_NO_END, "Royale's line clocked");
 		CHECK(!royale_gulag.waits.count, "Royale's line has waits");
+		return 0;
+	}
+	CASE("told")
+	{
+		long slot;
+
+		/* 0 and 2 fight, 1 has nobody: odd as it comes, and let out while the
+		fight goes on */
+		match(FALSE, TRUE);
+		royale_gulag_player_died(player(0), NONE);
+		ticks(1);
+		royale_gulag_player_died(player(1), NONE);
+		royale_gulag_player_died(player(2), NONE);
+		CHECK(strstr(told, "odd 0 1;") && strstr(told, "odd 1 1;") && strstr(told, "odd 2 0;"), "odd: %s", told);
+		ticks(1);
+		CHECK(strstr(told, "fight 0 2;"), "the fight: %s", told);
+		told[0] = 0;
+		ticks(46 * TICKS_PER_SECOND);
+		CHECK(!strcmp(told, "how 1 alone -1;limit 1 long;"), "a default win during a fight: %s", told);
+		/* the fight runs out its time */
+		told[0] = 0;
+		ticks((long)(ROYALE_GULAG_FIGHT_SECONDS * TICKS_PER_SECOND));
+		CHECK(strstr(told, "how 0 time 2;how 2 time 0;"), "time up: %s", told);
+		/* a kill, then a quit */
+		for (slot = 0; slot < 2; slot++)
+		{
+			match(FALSE, TRUE);
+			royale_gulag_player_died(player(0), NONE);
+			royale_gulag_player_died(player(2), NONE);
+			ticks(1);
+			told[0] = 0;
+			if (!slot)
+			{
+				royale_gulag_player_died(player(2), player(0));
+				CHECK(!strcmp(told, "how 0 kill 2;how 2 kill 0;"), "a kill: %s", told);
+			}
+			else
+			{
+				fake_players[2].quit_out_of_game = TRUE;
+				ticks(1);
+				CHECK(!strcmp(told, "how 0 quit 2;"), "a quit: %s", told);
+			}
+		}
+		/* alone in an empty gulag, and in a closed one */
+		for (slot = 0; slot < 2; slot++)
+		{
+			match(FALSE, TRUE);
+			royale_gulag_player_died(player(0), NONE);
+			fake_closed = slot == 1;
+			ticks(21 * TICKS_PER_SECOND);
+			CHECK(strstr(told, slot ? "limit 0 closed;" : "limit 0 empty;"), "%s: %s", slot ? "closed" : "empty", told);
+		}
 		return 0;
 	}
 	CASE("client-wait")

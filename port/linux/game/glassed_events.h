@@ -26,6 +26,8 @@ struct royale_rules;
 /* a line's and a word's room */
 #define GLASSED_EVENTS_LINE 400
 #define GLASSED_EVENTS_WORD 96
+/* the gulag's waits, as many as the island file may list */
+#define GLASSED_EVENTS_WAITS 8
 
 /* the match as it starts, for its first line */
 struct glassed_events_match
@@ -38,6 +40,17 @@ struct glassed_events_match
 	/* the fire's ring: its point, and its reach at the start and end of its
 	sweep (-1 with none) */
 	real ring_x, ring_y, reach_near, reach_far;
+	/* the island file's [fire] table, in struct royale_glassed_fire's order
+	(FALSE: no table), and the sweep's tick its last surge starts at (-1:
+	none) */
+	boolean fire;
+	real fire_table[8];
+	long last_surge;
+	/* the gulag's waits, seconds, by the surges started (from coming in, and
+	while nobody fights), and once it is closed */
+	short wait_count, alone_count;
+	real waits[GLASSED_EVENTS_WAITS], alones[GLASSED_EVENTS_WAITS];
+	real closed_wait;
 };
 
 /* who is changing the slots, as a scan is told */
@@ -86,6 +99,10 @@ void glassed_events_beacons_held(struct royale_rules const *rules, long const *s
 /* the gulag's: two go into the room; and how one is about to leave */
 void glassed_events_gulag_fight(struct royale_rules const *rules, long slot_a, long slot_b);
 void glassed_events_gulag_how(long slot, short how, long versus);
+/* before a slot's way in is written: it has nobody to fight; and, before a
+default win, which wait limit ended its wait (long, empty or closed) */
+void glassed_events_gulag_odd(long slot, boolean odd);
+void glassed_events_gulag_limit(long slot, char const *limit);
 /* a Hunter's death (cause: player, fire or other), and the prize's steps
 (what: placed, taken, gone or none) */
 void glassed_events_hunter(struct royale_rules const *rules, short number, short of, char const *cause, long by,
