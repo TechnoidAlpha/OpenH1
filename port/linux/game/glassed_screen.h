@@ -170,7 +170,8 @@ waits (NONE before its fall is known) */
 short glassed_screen_pod_state(long now, long fall_start, long fall_ticks, long ticks_per_second, short *seconds);
 /* the viewer has a squad-mate for a beacon to bring back (pure): until the
 squads are drawn, everyone, unless each squad is one player's (solos); after,
-one with a mate, alive or out */
+one with a mate who is not out
+for good (down, watching and in the gulag still count) */
 boolean glassed_screen_has_squadmate(boolean drawn, boolean solos, boolean mate);
 /* the model from the input (pure) */
 void glassed_screen_model_make(struct glassed_screen_input const *input, struct glassed_screen_model *model);

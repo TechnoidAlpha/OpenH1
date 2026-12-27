@@ -601,6 +601,7 @@ boolean glassed_screen_model_build(
 	long planned[GLASSED_SCREEN_MAXIMUM_PODS];
 	long members[GLASSED_SCREEN_MAXIMUM_SQUAD];
 	long unit_index;
+	long mate;
 	short member_count;
 	short squad;
 	short index;
@@ -658,8 +659,10 @@ boolean glassed_screen_model_build(
 		input.fire_running = input.ring_margin < BOTS_ROYALE_NO_BEAM;
 		input.fire_done = royale_beam_depth(&point) >= BOTS_ROYALE_NO_BEAM;
 	}
+	/* (a mate who left, or one late in a leaver's slot, is out for good: no beacon brings them back) */
+	mate = royale_squadmate_of(viewer);
 	input.have_squadmate = glassed_screen_has_squadmate(royale_phase() > ROYALE_PHASE_LOBBY, royale_solos(),
-		royale_squadmate_of(viewer) != NONE);
+		mate != NONE && royale_player_state(mate) != ROYALE_PLAYER_ELIMINATED);
 	for (index = 0; index < royale_glassed_beacon_count() && index < GLASSED_SCREEN_MAXIMUM_BEACONS; index++)
 	{
 		if (!royale_glassed_beacon(index, &point))
