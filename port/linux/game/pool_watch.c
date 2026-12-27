@@ -65,12 +65,12 @@ static struct pool_watch_pool pool_watch_pools[] =
 	{ "sounds", "sound" },
 	{ "looping sounds", "sound" },
 	{ "object looping sounds", "sound" },
-	{ "cluster collideable object", "picture" },
-	{ "collideable object cluster", "picture" },
-	{ "cluster noncollideable object", "picture" },
-	{ "noncollideable object cluster", "picture" },
-	{ "cluster light", "picture" },
-	{ "light cluster", "picture" },
+	{ "cluster collideable object reference", "picture" },
+	{ "collideable object cluster reference", "picture" },
+	{ "cluster noncollideable object reference", "picture" },
+	{ "noncollideable object cluster reference", "picture" },
+	{ "cluster light reference", "picture" },
+	{ "light cluster reference", "picture" },
 	{ POOL_WATCH_OBJECT_MEMORY, "object" }
 };
 

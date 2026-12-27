@@ -99,7 +99,9 @@ def made():
         if path.name == "cluster_partitions.c":
             # (the two lists' names are put together there)
             formats = re.findall(r'sprintf\(cluster_name, "([^"]*%s[^"]*)", name\)', source)
-    names.update(form % name for form in formats for name in clusters)
+    # (and reference_list_new adds its own word to each list's name)
+    added = re.search(r'sprintf\(buffer, "([^"]*%s[^"]*)", name\)', read("source/objects/reference_lists.h")).group(1)
+    names.update(added % (form % name) for form in formats for name in clusters)
     return names
 
 
@@ -114,3 +116,8 @@ def test_every_name_is_one_the_game_makes():
 
 def test_a_name_misspelt_is_seen():
     assert unmade(mutated(read(WATCH), '{ "light volumes", "picture" }', '{ "light volume", "picture" }')) == ["light volume"]
+
+
+def test_a_list_named_without_its_added_word_is_seen():
+    watch = mutated(read(WATCH), '{ "light cluster reference", "picture" }', '{ "light cluster", "picture" }')
+    assert unmade(watch) == ["light cluster"]
