@@ -68,12 +68,13 @@ on, and the player has hurt one) */
 boolean glassed_ai_marines_turned_on(long player_index);
 /* game_allegiance.c's game_team_is_enemy: the Marines' say, NONE for none
 (none outside a Glassed game whose Marines are on): the Marines and the
-Covenant not enemies until their fight starts, nor the Marines and a player
+Covenant not enemies until their fight starts (two seconds into the drop), nor the Marines and a player
 until that player hurts one */
 short glassed_ai_team_is_enemy(short our_team_index, short other_team_index);
 /* damage.c's (the host's, which deals all damage): a hit by either side's
 AI on the other's scaled to the island file's share, and counted; a
-Marine's stray hit on what is not its enemy none */
+Marine's stray hit on what is not its enemy none; and, while the fight is
+held (no person near), any AI's hit on either group none (counted still) */
 void glassed_ai_damage(short attacker_team_index, long object_index, real *damage);
 /* royale.c's network state, a Glassed game's: the Marines' fight and the
 players they have turned on, the host's written (the bytes, 0 if size is

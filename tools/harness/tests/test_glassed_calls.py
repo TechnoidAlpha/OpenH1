@@ -1,0 +1,78 @@
+"""Glassed's calls in the game's own code, where the rules' tests (test_glassed_ai_rules.py and the screen's) cannot see:
+the Marines' fight asks the drop's clock and not the players, the host works out each tick whether a person is near and
+tells each side again, and a hit on the two groups is asked whether it is held before its share is taken."""
+
+import re
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from harness import function, mutated, read  # noqa: E402
+
+AI = "port/linux/game/glassed_ai.c"
+FILES = (AI,)
+
+# what must be there, each once and in this order: the file, the function, the lines, and what is wrong without them
+ORDERS = [
+    (AI, "glassed_ai_fight_start", ("glassed_ai_marines_drop_start(royale_phase() == ROYALE_PHASE_INSERTION, "
+                                    "royale_phase_time(),", "glassed_ai.fight = TRUE;", "glassed_ai_fight_tell();"),
+     "the fight does not start by the drop's clock"),
+    (AI, "glassed_ai_fight_near", ("any_people |= !player->quit_out_of_game && !bots_player_is_bot(",
+                                   "person = !bots_player_is_bot(", "glassed_ai.near_time = royale_match_time();"),
+     "who is near the fight is not asked of the people"),
+    (AI, "glassed_ai_covenant_tick", ("glassed_ai_fight_start(second);", "glassed_ai_fight_near(second);",
+                                      "glassed_ai_fight_end(second);", "glassed_ai_marines_retell(",
+                                      "glassed_ai_fight_tell();"),
+     "nothing looks who is near, or tells a quiet side again"),
+    (AI, "glassed_ai_damage", ("group = glassed_ai_unit_group(object_index);", "held = glassed_ai_marines_hit_held(",
+                               "glassed_ai.marines_config->ai_damage, held);", "*damage *= share;",
+                               "glassed_ai.side_hits[side]++;"),
+     "a held hit is not asked for before its share"),
+]
+
+
+def bare(source):
+    """the code without its comments (a call left in one is no call)"""
+    return re.sub(r"/\*.*?\*/", "", source, flags=re.S)
+
+
+def problems(files):
+    """what a slip has undone: [] if nothing"""
+    found = []
+    for path, inside, lines, wrong in ORDERS:
+        text = bare(function(files[path], inside))
+        places = [text.find(line) for line in lines]
+        once = all(text.count(line) == 1 for line in lines)
+        if not once or places != sorted(places):
+            found.append(f"{path}, {inside}: {wrong}")
+    return found
+
+
+def sources():
+    return {path: read(path) for path in FILES}
+
+
+def test_every_line_is_in_its_place():
+    assert problems(sources()) == []
+
+
+# a fault, the file it is in, and the words of the one problem it must be seen as
+NEGATIVE_CONTROLS = {
+    "start-by-players": (AI, "if (!glassed_ai_marines_drop_start(", "if (!glassed_ai_marines_near(", "drop's clock"),
+    "bots-as-people": (AI, "person = !bots_player_is_bot(iterator.datum_index);", "person = TRUE;", "asked of the people"),
+    "near-never-asked": (AI, "\t\t\tif (glassed_ai.fight)\n\t\t\t\tglassed_ai_fight_near(second);\n", "",
+                         "nothing looks who is near"),
+    "held-not-passed": (AI, "glassed_ai.marines_config->ai_damage, held);",
+                        "glassed_ai.marines_config->ai_damage, FALSE);", "held hit"),
+}
+
+
+@pytest.mark.parametrize("control", NEGATIVE_CONTROLS)
+def test_negative_control(control):
+    path, before, after, message = NEGATIVE_CONTROLS[control]
+    files = sources()
+    files[path] = mutated(files[path], before, after)
+    found = problems(files)
+    assert len(found) == 1 and message in found[0], f"a fault ({control}) went unseen, or was seen as another: {found}"
