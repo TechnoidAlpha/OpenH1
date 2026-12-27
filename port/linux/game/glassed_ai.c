@@ -197,6 +197,7 @@ they are.
 #include "royale_map.h"
 #include "glassed_ai_rules.h"
 #include "glassed_ai.h"
+#include "glassed_events.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -2276,6 +2277,8 @@ static void glassed_ai_boss_death(
 			glassed_ai.boss_point[index].y,
 			glassed_ai.boss_point[index].z, glassed_ai_in_a_box(&glassed_ai.boss_point[index]) ? ", INSIDE a blocked box" :
 				"", (int)glassed_ai_boss_dead(), (int)glassed_ai.boss_count);
+		glassed_events_hunter(royale_rules_now(), glassed_ai_boss_dead(), glassed_ai.boss_count,
+			fire ? "fire" : slot == NONE ? "other" : "player", slot, &glassed_ai.boss_point[index]);
 	}
 	if (glassed_ai_boss_feed_due(index != NONE, glassed_ai.boss_count, glassed_ai_boss_dead(), glassed_ai.boss_down))
 	{
@@ -2283,6 +2286,8 @@ static void glassed_ai_boss_death(
 		glassed_ai.boss_killer = slot;
 		glassed_ai.boss_fire = fire;
 		glassed_ai_boss_feed(unit_index, slot, fire);
+		if (fire)
+			glassed_events_prize(royale_rules_now(), "none", NULL, NONE, -1, &glassed_ai.boss_point[index]);
 	}
 }
 
@@ -2332,6 +2337,7 @@ static void glassed_ai_boss_tick(
 		royale_match_seed() ^ GLASSED_AI_BOSS_PRIZE_SEED, &point, &name);
 	if (glassed_ai.prize != NONE)
 		glassed_ai.prize_since = royale_match_time();
+	glassed_events_prize(royale_rules_now(), glassed_ai.prize != NONE ? "placed" : "none", name, NONE, 0, &point);
 	platform_log("glassed ai: t%ld the boss's prize placed: object %ld %s (%s loot) at (%.2f %.2f %.2f)%s, at the body of"
 		" unit %ld", royale_match_time(), glassed_ai_absolute(glassed_ai.prize), name,
 		glassed_ai_tier_names[PIN(glassed_ai.boss_config->prize_tier, 0, (short)NUMBEROF(glassed_ai_tier_names) - 1)],
@@ -2469,6 +2475,9 @@ static void glassed_ai_prize_watch(
 		platform_log("glassed ai: t%ld the boss's prize taken: object %ld held by unit %ld, player %ld",
 			royale_match_time(), glassed_ai_absolute(glassed_ai.prize), glassed_ai_absolute(object->object.parent_object_index),
 			unit ? glassed_ai_absolute(unit->unit.player_index) : NONE);
+		glassed_events_prize(royale_rules_now(), "taken", tag_get_name(object->definition_index),
+			unit ? glassed_ai_absolute(unit->unit.player_index) : NONE, royale_match_time() - glassed_ai.prize_since,
+			&glassed_ai.prize_point);
 		return;
 	}
 	data_iterator_new(&iterator, player_data);
@@ -2493,6 +2502,9 @@ static void glassed_ai_prize_watch(
 	else
 		platform_log("glassed ai: t%ld the boss's prize gone: object %ld, no player within 2", royale_match_time(),
 			glassed_ai_absolute(glassed_ai.prize));
+	glassed_events_prize(royale_rules_now(), nearest != NONE && nearest_distance <= 2.0f ? "taken" : "gone", NULL,
+		nearest != NONE && nearest_distance <= 2.0f ? nearest : NONE, royale_match_time() - glassed_ai.prize_since,
+		&glassed_ai.prize_point);
 }
 
 /* (a client's, taking the host's state) the boss's units, each death the

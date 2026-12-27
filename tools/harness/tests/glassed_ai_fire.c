@@ -21,6 +21,7 @@ takes the code (under_test.inc) and the lane's own state
 enum { _object_dead_bit = 2 };
 enum { MAXIMUM_ATTACKERS_PER_UNIT = 4, MAXIMUM_NUMBER_OF_LOCAL_PLAYERS = 4 };
 #define _object_mask_biped 1
+#define _object_mask_unit 3
 #define NUMBEROF(a) (sizeof(a) / sizeof((a)[0]))
 #define PIN(n, low, high) ((n) < (low) ? (low) : (n) > (high) ? (high) : (n))
 #define csmemcpy memcpy
@@ -87,7 +88,7 @@ static real royale_beam_depth(real_point3d const *point) { return royale_beam.st
 static struct unit_datum *unit_try_and_get(long index) { return index == NONE || units[index].gone ? NULL : &units[index]; }
 /* the prize's object, while it is on this machine */
 #define PRIZE_OBJECT 0x00A3002BL
-struct object_datum { struct { long parent_object_index; } object; };
+struct object_datum { long definition_index; struct { long parent_object_index; } object; };
 static struct object_datum prize_object;
 static boolean prize_here;
 static struct object_datum *object_try_and_get(long index)
@@ -136,7 +137,7 @@ static void object_cause_damage(struct damage_data *damage, long index, short no
 
 /* the players, two of them, the second this machine's; the feed's last line
 on their screen; the prizes placed */
-struct player_datum { wchar_t name[12]; };
+struct player_datum { wchar_t name[12]; long unit_index; };
 struct data_iterator { long datum_index; };
 static struct player_datum players[2] = { { L"ANNA" }, { L"BOB" } };
 static void *player_data;
@@ -180,6 +181,25 @@ static void *object_try_and_get_and_verify_type(long index, unsigned long mask) 
 static boolean glassed_ai_in_a_box(real_point3d const *point) { return FALSE; }
 static short glassed_ai_out_of_boxes(real_point3d *point) { return 0; }
 static boolean glassed_ai_ground(real x, real y, real z, real_point3d *ground) { return FALSE; }
+/* the match log's calls, kept as words in the order made */
+struct royale_rules;
+static char told[4096];
+static struct royale_rules const *royale_rules_now(void) { return NULL; }
+/* (a broken copy's call that tells nothing) */
+__attribute__((unused)) static void untold(struct royale_rules const *rules, ...) { }
+static void glassed_events_hunter(struct royale_rules const *rules, short number, short of, char const *cause, long by,
+	real_point3d const *position)
+{
+	snprintf(told + strlen(told), sizeof(told) - strlen(told), "hunter %d of %d %s %ld;", number, of, cause, by);
+}
+static void glassed_events_prize(struct royale_rules const *rules, char const *what, char const *item, long slot,
+	long after, real_point3d const *position)
+{
+	snprintf(told + strlen(told), sizeof(told) - strlen(told), "prize %s %ld;", what, slot);
+}
+static char const *tag_get_name(long index) { return "a rocket launcher"; }
+static struct unit_datum *glassed_ai_living_player_unit(struct player_datum const *player) { return NULL; }
+static real distance3d(real_point3d const *a, real_point3d const *b) { return 0.0f; }
 static long royale_loot_place_prize(short tier, unsigned long seed, real_point3d const *position, char const **name)
 {
 	prizes++;
@@ -605,6 +625,43 @@ int main(int argc, char **argv)
 		/* (the screens name the player; the log their slot alone) */
 		CHECK(strstr(logged, "slot 0 KILLED THE HUNTERS"), "the feed's line in the log");
 		CHECK(!strstr(logged, "ANNA") && !strstr(logged, "BOB"), "a name in the log");
+		return 0;
+	}
+	CASE("told")
+	{
+		static char const *const two = "hunter 1 of 2 player 0;hunter 2 of 2 player 0;prize placed -1;";
+		long holder;
+
+		/* both Hunters by a player, the prize placed, then held by their unit */
+		set_up(0.03f);
+		glassed_ai.boss_config = &boss;
+		boss_fallen(BY_A_PLAYER);
+		CHECK(!strcmp(told, two), "two Hunters by a player: %s", told);
+		told[0] = 0;
+		prize_here = TRUE;
+		glassed_ai_prize_watch();
+		CHECK(!told[0], "a prize lying told: %s", told);
+		holder = follow(10.0f, 100.0f, 0.0f, _glassed_ai_group_squad);
+		units[holder].unit.player_index = 1;
+		prize_object.object.parent_object_index = holder;
+		glassed_ai_prize_watch();
+		glassed_ai_prize_watch();
+		CHECK(!strcmp(told, "prize taken 1;"), "a prize picked up: %s", told);
+		/* gone with no one near */
+		set_up(0.03f);
+		glassed_ai.boss_config = &boss;
+		told[0] = 0;
+		boss_fallen(BY_A_PLAYER);
+		told[0] = 0;
+		prize_here = TRUE;
+		glassed_ai_prize_watch();
+		prize_here = FALSE;
+		glassed_ai_prize_watch();
+		CHECK(!strcmp(told, "prize gone -1;"), "a prize gone: %s", told);
+		/* the fire takes the last: no prize */
+		told[0] = 0;
+		boss_fallen(BY_THE_FIRE);
+		CHECK(strstr(told, "hunter 2 of 2 fire -1;prize none -1;") && !strstr(told, "placed"), "the fire's: %s", told);
 		return 0;
 	}
 	CASE("prize")

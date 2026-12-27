@@ -16,10 +16,16 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from harness import CHECK_FAILED, build, enum_with, function, mutated, read, run, structure  # noqa: E402
 
 CASES = ["burns", "once-a-second", "spread", "players-safe", "host-only", "flag", "last-hunter",
-         "unit-group", "prize"]
+         "unit-group", "prize", "told"]
 
 # the code taken apart, and the case that must catch each fault
 NEGATIVE_CONTROLS = {
+    # the match log not told of a Hunter's death, the prize's placing, its taking, or that there is none
+    "hunter-untold": (("glassed_events_hunter(royale_rules_now()", "untold(royale_rules_now()"), "told"),
+    "placing-untold": (('glassed_events_prize(royale_rules_now(), glassed_ai.prize != NONE ? "placed" : "none", name,',
+                        'untold(royale_rules_now(), "", name,'), "told"),
+    "taking-untold": (('glassed_events_prize(royale_rules_now(), "taken",', 'untold(royale_rules_now(), "taken",'), "told"),
+    "no-prize-untold": (('glassed_events_prize(royale_rules_now(), "none",', 'untold(royale_rules_now(), "none",'), "told"),
     # the feed's line logged as the screens have it, the player's name in it
     "name-in-the-line": (("if (!fire && name[0])", "if (!fire && name[0] == 1)"), "last-hunter"),
     # a followed unit's group read as the first one's
@@ -114,7 +120,8 @@ def generated(fault=None):
                          "glassed_ai_boss_dead", "glassed_ai_boss_last", "glassed_ai_boss_feed", "glassed_ai_boss_death",
                          "glassed_ai_deaths", "glassed_ai_boss_tick", "glassed_ai_boss_take", "glassed_ai_write_four",
                          "glassed_ai_read_four", "glassed_ai_write_network_state", "glassed_ai_read_network_state",
-                         "glassed_ai_unit_group", "glassed_ai_prize_place", "glassed_ai_prize_mark"]])
+                         "glassed_ai_unit_group", "glassed_ai_prize_place", "glassed_ai_prize_mark",
+                         "glassed_ai_prize_watch"]])
     if fault:
         code = mutated(code, *fault)
     return (("under_test_header.inc", header), ("under_test.inc", code))
