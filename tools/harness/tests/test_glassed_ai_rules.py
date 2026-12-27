@@ -6,8 +6,9 @@ for slots 0 to 117 alone. The match's squads of the Covenant: three of those lis
 the match's seed alone (a fourth past 8 players, a fifth past 12, after the same three), the game's shared random untouched. A bot fights only a living unit no player has on the
 Covenant's team, and only with the Covenant on, or a Marine only once the Marines have turned on that bot. The Marines:
 their squad always drawn, first, with them on; no enemies of the Covenant until their fight starts, nor of a player
-until that player hurts one; a hit between the two sides' AI a share of its damage; the fight started by a player on
-the ground within the radius; their test's switch strict. The Covenant's sight test's switch strict; a guard's squad told of
+until that player hurts one; a hit between the two sides' AI a share of its damage; the fight started two seconds into
+the drop, held (no AI hurts the two groups) until a person on the ground is within the radius and again after a
+linger, each side told of the other again after a quiet spell; their test's switch strict. The Covenant's sight test's switch strict; a guard's squad told of
 an enemy player on the ground near it in its clear sight, not yet acknowledged, and of no other. The boss: its test's
 switch strict; the prize placed only once every unit is dead, once, and never when the fire took the last; a client's
 reading of a fall by the fire; the feed's line only for the boss's fall, and
@@ -25,19 +26,22 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from harness import CHECK_FAILED, build, function, mutated, read, run  # noqa: E402
 
 CASES = ["names", "strict", "bounds", "none", "kill", "kill_bounds", "teams", "team_slots", "off", "squads_draw", "squads_wanted",
-         "bot_fight", "squads_forced", "bot_marines", "marines_enemy", "marines_damage", "marines_start", "marines_test", "sight_test", "sight_tell", "sight_in_front", "boxes_out",
+         "bot_fight", "squads_forced", "bot_marines", "marines_enemy", "marines_damage", "marines_near", "marines_drop_start",
+         "marines_held", "marines_hit_held", "marines_retell", "marines_test", "sight_test", "sight_tell", "sight_in_front", "boxes_out",
          "boss_test", "boss_prize", "boss_fire_took", "boss_feed", "boss_feed_taken", "boss_killer", "drops", "fire_share"]
 
 # the interface the cases call, and the helpers it calls
 FUNCTIONS = ["glassed_ai_test_parse", "glassed_ai_kill_parse", "glassed_ai_player_team", "glassed_ai_squads_wanted", "glassed_ai_squads_draw",
              "glassed_ai_bot_may_fight", "glassed_ai_provoked", "glassed_ai_marines_enemy", "glassed_ai_marines_damage",
-             "glassed_ai_marines_start", "glassed_ai_marines_test_parse",
+             "glassed_ai_marines_near", "glassed_ai_marines_drop_start", "glassed_ai_marines_held",
+             "glassed_ai_marines_hit_held", "glassed_ai_marines_retell", "glassed_ai_marines_test_parse",
              "glassed_ai_sight_test_parse", "glassed_ai_sight_tell", "glassed_ai_sight_in_front", "glassed_ai_boxes_out",
              "glassed_ai_boss_test_parse", "glassed_ai_boss_prize_due", "glassed_ai_boss_fire_took",
              "glassed_ai_boss_feed_due", "glassed_ai_boss_feed_taken",
              "glassed_ai_boss_killer", "glassed_ai_fire_share",
              "glassed_ai_drop_rounds", "glassed_ai_drop_age", "glassed_ai_drop_grenades"]
-HELPERS = ["glassed_ai_rules_name_character", "glassed_ai_rules_seconds", "glassed_ai_rules_field"]
+HELPERS = ["glassed_ai_rules_name_character", "glassed_ai_rules_seconds", "glassed_ai_rules_field",
+           "glassed_ai_rules_ai_team"]
 
 # a fault in each rule, the case that must catch it, and the message of the check it must fail at
 NEGATIVE_CONTROLS = {
@@ -117,8 +121,38 @@ NEGATIVE_CONTROLS = {
                                    "marines_damage", "a player's hit on the AI scaled"),
     # the fight started by a player not on the ground (riding, falling)
     "marines-start-in-the-air": (("return on_ground && distance >= 0.0f && distance <= radius;",
-                                  "return distance >= 0.0f && distance <= radius;"), "marines_start",
-                                 "a player not on the ground started it"),
+                                  "return distance >= 0.0f && distance <= radius;"), "marines_near",
+                                 "a player not on the ground counted"),
+    # a bot taken for a person in a match with people
+    "bot-counts-with-people": (("if (!person && any_people)\n\t\treturn FALSE;\n", ""), "marines_near",
+                               "a bot counted in a match with people"),
+    # the fight never started by the drop, or only once the drop is over
+    "drop-start-never": (("return !inserting || phase_ticks >= start_ticks;", "return FALSE;"), "marines_drop_start",
+                         "not started after the drop's two seconds"),
+    "drop-start-waits-play": (("return !inserting || phase_ticks >= start_ticks;", "return !inserting;"),
+                              "marines_drop_start", "not started after the drop's two seconds"),
+    # never held, or held for good once somebody left
+    "held-never": (("return near_time == NONE || now - near_time > linger_ticks;", "return FALSE;"), "marines_held",
+                   "not held with nobody yet"),
+    "held-latched-open": (("return near_time == NONE || now - near_time > linger_ticks;", "return near_time == NONE;"),
+                          "marines_held", "not held past the linger"),
+    # a held side's own hit still hurts it
+    "held-own-side": (("return victim_grouped || (", "return (victim_grouped && victim_team != attacker_team) || ("),
+                      "marines_hit_held", "an AI's own side hurt"),
+    # a held fight holds players' hits too
+    "held-players": (("!held || !glassed_ai_rules_ai_team(attacker_team))\n\t\treturn FALSE;",
+                      "!held)\n\t\treturn FALSE;"), "marines_hit_held", "a player's hit held"),
+    # ... and hits between squads that are not the two groups
+    "held-everywhere": (("return victim_grouped || (attacker_team == GLASSED_AI_TEAM_MARINES && "
+                         "glassed_ai_rules_ai_team(victim_team));", "return TRUE;"), "marines_hit_held",
+                        "another squad's hit held"),
+    # a held hit dealt all the same
+    "held-unasked": (("\tif (held)\n\t\treturn 0.0f;\n", ""), "marines_damage", "a held hit did damage"),
+    # told again with a side all dead, or at once
+    "retell-dead": (("return both_alive && quiet_ticks >= limit_ticks;", "return quiet_ticks >= limit_ticks;"),
+                    "marines_retell", "told again with a side dead"),
+    "retell-always": (("return both_alive && quiet_ticks >= limit_ticks;", "return both_alive;"), "marines_retell",
+                      "told again while hits go on"),
     # the test's order unchecked
     "marines-test-order": (("test.watch_second >= test.step_second ||", "FALSE ||"), "marines_test",
                            "a step before the watch taken"),

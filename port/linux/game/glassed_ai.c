@@ -1220,7 +1220,7 @@ static void glassed_ai_players_near(
 		if (!glassed_ai_player_on_ground(iterator.datum_index, player, &origin))
 			continue;
 		distance = distance3d(&origin, &glassed_ai.middle);
-		if (!glassed_ai_marines_start(TRUE, distance, glassed_ai.marines_config->start_radius))
+		if (!glassed_ai_marines_near(TRUE, TRUE, FALSE, distance, glassed_ai.marines_config->start_radius))
 			continue;
 		snprintf(text + length, size - length, " %ld (%.1f)", glassed_ai_absolute(iterator.datum_index), distance);
 		length = strlen(text);
@@ -1258,7 +1258,7 @@ static void glassed_ai_fight_start(
 			nearest = glassed_ai_absolute(iterator.datum_index);
 			nearest_distance = distance;
 		}
-		if (starter == NONE && glassed_ai_marines_start(TRUE, distance, glassed_ai.marines_config->start_radius))
+		if (starter == NONE && glassed_ai_marines_near(TRUE, TRUE, FALSE, distance, glassed_ai.marines_config->start_radius))
 		{
 			starter = glassed_ai_absolute(iterator.datum_index);
 			starter_distance = distance;
@@ -2667,7 +2667,7 @@ void glassed_ai_damage(
 	}
 	share = glassed_ai_marines_damage(attacker_team_index, object->object.owner_team_index,
 		glassed_ai_marines_enemy(attacker_team_index, object->object.owner_team_index, glassed_ai.fight, glassed_ai.provoked),
-		glassed_ai.marines_config->ai_damage);
+		glassed_ai.marines_config->ai_damage, FALSE);
 	*damage *= share;
 	if ((attacker_team_index == GLASSED_AI_TEAM_MARINES && object->object.owner_team_index == GLASSED_AI_TEAM_COVENANT) ||
 		(attacker_team_index == GLASSED_AI_TEAM_COVENANT && object->object.owner_team_index == GLASSED_AI_TEAM_MARINES))

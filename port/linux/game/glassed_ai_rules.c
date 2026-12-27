@@ -222,9 +222,12 @@ real glassed_ai_marines_damage(
 	short attacker_team,
 	short victim_team,
 	short enemy,
-	real ai_damage)
+	real ai_damage,
+	boolean held)
 {
 	if (attacker_team == GLASSED_AI_TEAM_MARINES && enemy == FALSE)
+		return 0.0f;
+	if (held)
 		return 0.0f;
 	if ((attacker_team == GLASSED_AI_TEAM_MARINES && victim_team == GLASSED_AI_TEAM_COVENANT) ||
 		(attacker_team == GLASSED_AI_TEAM_COVENANT && victim_team == GLASSED_AI_TEAM_MARINES))
@@ -234,12 +237,58 @@ real glassed_ai_marines_damage(
 	return 1.0f;
 }
 
-boolean glassed_ai_marines_start(
+boolean glassed_ai_marines_near(
 	boolean on_ground,
+	boolean person,
+	boolean any_people,
 	real distance,
 	real radius)
 {
+	if (!person && any_people)
+		return FALSE;
 	return on_ground && distance >= 0.0f && distance <= radius;
+}
+
+boolean glassed_ai_marines_drop_start(
+	boolean inserting,
+	long phase_ticks,
+	long start_ticks)
+{
+	return !inserting || phase_ticks >= start_ticks;
+}
+
+boolean glassed_ai_marines_held(
+	long now,
+	long near_time,
+	long linger_ticks)
+{
+	return near_time == NONE || now - near_time > linger_ticks;
+}
+
+/* a team of the AI's, below the players' */
+static boolean glassed_ai_rules_ai_team(
+	short team)
+{
+	return team >= 0 && team < GLASSED_AI_PLAYER_TEAM_FIRST;
+}
+
+boolean glassed_ai_marines_hit_held(
+	boolean held,
+	short attacker_team,
+	short victim_team,
+	boolean victim_grouped)
+{
+	if (!held || !glassed_ai_rules_ai_team(attacker_team))
+		return FALSE;
+	return victim_grouped || (attacker_team == GLASSED_AI_TEAM_MARINES && glassed_ai_rules_ai_team(victim_team));
+}
+
+boolean glassed_ai_marines_retell(
+	long quiet_ticks,
+	long limit_ticks,
+	boolean both_alive)
+{
+	return both_alive && quiet_ticks >= limit_ticks;
 }
 
 /* one field of the Marines' test: whole digits up to maximum, ended by a

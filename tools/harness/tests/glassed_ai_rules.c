@@ -352,29 +352,71 @@ int main(int argc, char **argv)
 	}
 	else CASE("marines_damage")
 	{
-		CHECK(glassed_ai_marines_damage(2, 3, TRUE, 0.25f) == 0.25f, "a Marine's hit on the Covenant not a quarter (%f)",
-			glassed_ai_marines_damage(2, 3, TRUE, 0.25f));
-		CHECK(glassed_ai_marines_damage(3, 2, TRUE, 0.25f) == 0.25f, "the Covenant's hit on a Marine not a quarter (%f)",
-			glassed_ai_marines_damage(3, 2, TRUE, 0.25f));
-		CHECK(glassed_ai_marines_damage(10, 2, FALSE, 0.25f) == 1.0f && glassed_ai_marines_damage(12, 3, NONE, 0.25f) == 1.0f,
+		CHECK(glassed_ai_marines_damage(2, 3, TRUE, 0.25f, FALSE) == 0.25f, "a Marine's hit on the Covenant not a quarter (%f)",
+			glassed_ai_marines_damage(2, 3, TRUE, 0.25f, FALSE));
+		CHECK(glassed_ai_marines_damage(3, 2, TRUE, 0.25f, FALSE) == 0.25f, "the Covenant's hit on a Marine not a quarter (%f)",
+			glassed_ai_marines_damage(3, 2, TRUE, 0.25f, FALSE));
+		CHECK(glassed_ai_marines_damage(10, 2, FALSE, 0.25f, FALSE) == 1.0f && glassed_ai_marines_damage(12, 3, NONE, 0.25f, FALSE) == 1.0f,
 			"a player's hit on the AI scaled");
-		CHECK(glassed_ai_marines_damage(2, 10, TRUE, 0.25f) == 1.0f && glassed_ai_marines_damage(3, 11, NONE, 0.25f) == 1.0f,
+		CHECK(glassed_ai_marines_damage(2, 10, TRUE, 0.25f, FALSE) == 1.0f && glassed_ai_marines_damage(3, 11, NONE, 0.25f, FALSE) == 1.0f,
 			"the AI's hit on a player scaled");
-		CHECK(glassed_ai_marines_damage(2, 10, FALSE, 0.25f) == 0.0f,
+		CHECK(glassed_ai_marines_damage(2, 10, FALSE, 0.25f, FALSE) == 0.0f,
 			"a Marine's stray hit on a player it has not turned on did damage");
-		CHECK(glassed_ai_marines_damage(2, 3, FALSE, 0.25f) == 0.0f, "a Marine's hit on the Covenant before the fight did damage");
-		CHECK(glassed_ai_marines_damage(3, 3, NONE, 0.25f) == 1.0f && glassed_ai_marines_damage(2, 2, NONE, 0.25f) == 1.0f,
+		CHECK(glassed_ai_marines_damage(2, 3, FALSE, 0.25f, FALSE) == 0.0f, "a Marine's hit on the Covenant before the fight did damage");
+		CHECK(glassed_ai_marines_damage(3, 3, NONE, 0.25f, FALSE) == 1.0f && glassed_ai_marines_damage(2, 2, NONE, 0.25f, FALSE) == 1.0f,
 			"a side's hit on its own scaled");
-		CHECK(glassed_ai_marines_damage(NONE, 2, NONE, 0.25f) == 1.0f && glassed_ai_marines_damage(2, NONE, NONE, 0.25f) == 1.0f,
+		CHECK(glassed_ai_marines_damage(NONE, 2, NONE, 0.25f, FALSE) == 1.0f && glassed_ai_marines_damage(2, NONE, NONE, 0.25f, FALSE) == 1.0f,
 			"a hit with no team scaled");
+		CHECK(glassed_ai_marines_damage(2, 3, TRUE, 0.25f, TRUE) == 0.0f &&
+			glassed_ai_marines_damage(3, 3, NONE, 0.25f, TRUE) == 0.0f, "a held hit did damage");
 	}
-	else CASE("marines_start")
+	else CASE("marines_near")
 	{
-		CHECK(glassed_ai_marines_start(TRUE, 29.9f, 30.0f) && glassed_ai_marines_start(TRUE, 30.0f, 30.0f),
-			"a player on the ground within the radius did not start it");
-		CHECK(!glassed_ai_marines_start(TRUE, 30.1f, 30.0f), "a player past the radius started it");
-		CHECK(!glassed_ai_marines_start(FALSE, 5.0f, 30.0f), "a player not on the ground started it");
-		CHECK(!glassed_ai_marines_start(TRUE, -1.0f, 30.0f), "no distance started it");
+		CHECK(glassed_ai_marines_near(TRUE, TRUE, TRUE, 29.9f, 30.0f) &&
+			glassed_ai_marines_near(TRUE, TRUE, TRUE, 30.0f, 30.0f), "a person at the radius not counted");
+		CHECK(!glassed_ai_marines_near(TRUE, TRUE, TRUE, 30.1f, 30.0f), "a player past the radius counted");
+		CHECK(!glassed_ai_marines_near(FALSE, TRUE, TRUE, 5.0f, 30.0f), "a player not on the ground counted");
+		CHECK(!glassed_ai_marines_near(TRUE, TRUE, TRUE, -1.0f, 30.0f), "no distance counted");
+		CHECK(!glassed_ai_marines_near(TRUE, FALSE, TRUE, 5.0f, 30.0f), "a bot counted in a match with people");
+		CHECK(glassed_ai_marines_near(TRUE, FALSE, FALSE, 5.0f, 30.0f), "a bot not counted in a match with no people");
+		CHECK(!glassed_ai_marines_near(TRUE, FALSE, FALSE, 30.1f, 30.0f), "a bot past the radius counted");
+	}
+	else CASE("marines_drop_start")
+	{
+		CHECK(!glassed_ai_marines_drop_start(TRUE, 0, 60) && !glassed_ai_marines_drop_start(TRUE, 59, 60),
+			"started before the drop's two seconds");
+		CHECK(glassed_ai_marines_drop_start(TRUE, 60, 60), "not started after the drop's two seconds");
+		CHECK(glassed_ai_marines_drop_start(FALSE, 0, 60), "not started at once after the drop");
+	}
+	else CASE("marines_held")
+	{
+		CHECK(glassed_ai_marines_held(1000, NONE, 300), "not held with nobody yet");
+		CHECK(!glassed_ai_marines_held(1000, 1000, 300), "held with a person near");
+		CHECK(!glassed_ai_marines_held(1300, 1000, 300), "held within the linger");
+		CHECK(glassed_ai_marines_held(1301, 1000, 300), "not held past the linger");
+	}
+	else CASE("marines_hit_held")
+	{
+		CHECK(glassed_ai_marines_hit_held(TRUE, 3, 2, TRUE) && glassed_ai_marines_hit_held(TRUE, 2, 3, TRUE),
+			"a hit between the sides not held");
+		CHECK(glassed_ai_marines_hit_held(TRUE, 3, 3, TRUE) && glassed_ai_marines_hit_held(TRUE, 2, 2, TRUE),
+			"an AI's own side hurt");
+		CHECK(glassed_ai_marines_hit_held(TRUE, 2, 3, FALSE), "a Marine's hit on a passing squad not held");
+		CHECK(!glassed_ai_marines_hit_held(TRUE, 3, 3, FALSE), "another squad's hit held");
+		CHECK(!glassed_ai_marines_hit_held(TRUE, 10, 2, TRUE) && !glassed_ai_marines_hit_held(TRUE, 12, 3, TRUE) &&
+			!glassed_ai_marines_hit_held(TRUE, 127, 3, FALSE), "a player's hit held");
+		CHECK(!glassed_ai_marines_hit_held(TRUE, 2, 10, FALSE) && !glassed_ai_marines_hit_held(TRUE, 3, 10, FALSE),
+			"a hit on a player held");
+		CHECK(!glassed_ai_marines_hit_held(TRUE, NONE, 2, TRUE), "the fire's hit held");
+		CHECK(!glassed_ai_marines_hit_held(FALSE, 3, 2, TRUE) && !glassed_ai_marines_hit_held(FALSE, 2, 3, FALSE),
+			"held with a person near");
+	}
+	else CASE("marines_retell")
+	{
+		CHECK(glassed_ai_marines_retell(150, 150, TRUE) && glassed_ai_marines_retell(900, 150, TRUE),
+			"not told again after the quiet");
+		CHECK(!glassed_ai_marines_retell(149, 150, TRUE), "told again while hits go on");
+		CHECK(!glassed_ai_marines_retell(900, 150, FALSE), "told again with a side dead");
 	}
 	else CASE("marines_test")
 	{
