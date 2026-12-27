@@ -65,6 +65,7 @@ OBJECTS.C
 #include "vehicle_riding_bipeds.h" /* port: port/linux/game/vehicle_riding_bipeds.c */
 #include "network_standard.h" /* port: an OpenCE player's lane (port/linux/game/network_standard.c) */
 #include "garbage_bodies.h" /* port: game.max_bodies (port/linux/game/garbage_bodies.c) */
+#include "pool_watch.h" /* port: port/linux/game/pool_watch.c */
 /* port: object_bounds_cache.c's */
 void object_bounds_cache_update(long object_index, real_point3d const *center, real radius);
 /* port: port/linux/game/first_person_legs.c's */
@@ -747,6 +748,7 @@ static long object_header_new(
 		}
 		else
 		{
+			pool_watch_object_memory(size); /* port */
 			datum_delete(data, index);
 			index = NONE;
 		}
@@ -806,10 +808,20 @@ boolean object_header_block_allocate(
 	}
 	else
 	{
+		pool_watch_object_memory(size); /* port */
 		result = FALSE;
 	}
 
 	return result;
+}
+
+/* port: the objects' memory in use, for the pool watch
+(port/linux/game/pool_watch.c): it reads alone */
+long objects_port_memory_in_use(
+	long *size)
+{
+	*size = object_memory_pool ? OBJECT_MEMORY_POOL_SIZE : 0;
+	return object_memory_pool ? OBJECT_MEMORY_POOL_SIZE - memory_pool_get_free_size(object_memory_pool) : 0;
 }
 
 void object_scripting_set_collideable(

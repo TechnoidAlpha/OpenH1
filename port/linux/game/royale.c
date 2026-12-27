@@ -75,6 +75,7 @@ the fire it models when a beacon goes dark.
 #include "glassed_screen.h"
 #include "network_distributed.h"
 #include "network_standard.h"
+#include "pool_watch.h"
 #include "royale.h"
 #include "royale_rules.h"
 #include "royale_audio.h"
@@ -897,6 +898,7 @@ static void royale_start_lanes(
 	royale_vehicles_start(config);
 	glassed_screen_start(config);
 	glassed_map_start();
+	pool_watch_start();
 }
 
 void royale_reset(
@@ -955,6 +957,7 @@ void royale_reset(
 	glassed_ai_reset();
 	glassed_screen_reset();
 	glassed_map_reset();
+	pool_watch_reset();
 }
 
 /* ---- the host's rules each tick */
@@ -1979,6 +1982,8 @@ static void royale_log_results(
 {
 	short squad;
 
+	/* (every machine, each tick: its pools' highest counts and late lines) */
+	pool_watch_tick(royale.rules.match_time, royale.rules.play_start);
 	if (royale.results_logged || royale.rules.phase < ROYALE_RULES_PHASE_RESULTS)
 		return;
 	royale.results_logged = TRUE;
@@ -2005,6 +2010,8 @@ static void royale_log_results(
 		platform_log("royale: squad %d place %d kills %d+%d", squad, royale.rules.placement[squad],
 			royale_player_kills(a), royale_player_kills(b));
 	}
+	/* (the pools' lines, each machine's own) */
+	pool_watch_end();
 }
 
 static void royale_update(

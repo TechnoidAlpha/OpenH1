@@ -64,6 +64,7 @@ symbols in this file:
 
 #include "cseries.h"
 #include "data.h"
+#include "pool_watch.h" /* port: port/linux/game/pool_watch.c */
 
 /* ---------- constants */
 
@@ -106,6 +107,8 @@ void data_initialize(
 	data->signature = 'd@t@';
 	data->data = data+1;
 	data->valid = FALSE;
+	/* port: (port/linux/game/pool_watch.c) */
+	pool_watch_array(data);
 
 	return;
 }
@@ -246,6 +249,7 @@ void data_dispose(
 	struct data_array *data)
 {
 	data_verify(data);
+	pool_watch_forget(data); /* port */
 	csmemset(data, 0, sizeof(*data));
 	match_free("c:\\halo\\SOURCE\\memory\\data.c", 89, data);
 
@@ -335,7 +339,11 @@ long datum_new(
 	(datum_delete lowers it), rather than walking a full array again. A full
 	array (the AI's props, with many actors) was walked on every new datum. */
 	if (result == NONE)
+	{
 		data->first_free_absolute_index = data->maximum_count;
+		/* port: counted, and said now and then (port/linux/game/pool_watch.c) */
+		pool_watch_full(data);
+	}
 
 	return result;
 }

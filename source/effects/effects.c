@@ -172,6 +172,7 @@ symbols in this file:
 #include "tag_files/tag_files.h"
 #include "tag_files/tag_groups.h"
 #include "sim_rate.h" /* port: port/linux/game/sim_rate.c */
+#include "pool_watch.h" /* port: port/linux/game/pool_watch.c */
 #include "units/bipeds.h"
 #include "units/units.h"
 #undef real_local_random
@@ -1857,6 +1858,10 @@ static long effect_allocate(
 						break;
 					}
 				}
+				/* port: nothing to push out: an exact effect is lost, which is
+				counted apart (port/linux/game/pool_watch.c) */
+				if (effect_index == NONE)
+					pool_watch_effect_lost();
 			}
 
 			if (effect_index != NONE)
