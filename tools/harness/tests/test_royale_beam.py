@@ -7,7 +7,8 @@ fire kept off the gulag's players; its reach over the land (a box with its corne
 of the fire at each surge, all round), its refuge always on the land and the nearest safe point, and the HUD's way out
 past the farther of the creep and the surge. And Glassed's sealed door: its glow's columns kept on the passage's floor,
 a pocket over it left out, and its strip broken only where a column was left out. And the burning edges' eight bands:
-each point of the edges under one band alone, its nearest edge's, the corners square."""
+each point of the edges under one band alone, its nearest edge's, the corners square; and how near the fire is for
+them: a ring's by its front alone, never by the map's edge."""
 
 import re
 import sys
@@ -20,7 +21,7 @@ from harness import CHECK_FAILED, build, enum_with, function, mutated, read, run
 
 CASES = ["hold", "move", "end", "depth", "damage", "side", "line-questions", "ring-status", "ring-point",
          "ring-questions", "ring-arc", "gulag-no-fire", "land-reach", "land-sweep", "land-refuge", "hud-away", "margin-ahead",
-         "door-keep", "door-apart", "glow-bands", "readers"]
+         "door-keep", "door-apart", "glow-bands", "glow-fire-alone", "readers"]
 
 # the code taken apart, and the case that must catch each fault
 NEGATIVE_CONTROLS = {
@@ -142,6 +143,15 @@ NEGATIVE_CONTROLS = {
                           "strips[2].y0 = (short)(screen->y0 + inset + 2 * thickness); "
                           "strips[2].y1 = (short)(screen->y1 - inset - 2 * thickness);"), "glow-bands"),
     # the bands not stepped in: all on the screen's very edge
+    # (the burning edges' distance) the map's edge taken for the fire, as before
+    "glow-by-the-map-edge": (("\treturn MIN(-royale_beam_margin_at(geometry, fraction, x, y), 0.0f);", "\treturn depth;"),
+                             "glow-fire-alone"),
+    # a line's taken by its front alone too
+    "glow-line-changed": (("if (depth > 0.0f || geometry->shape != ROYALE_BEAM_RING)", "if (depth > 0.0f)"),
+                          "glow-fire-alone"),
+    # a burning player's glow by the front, not the depth
+    "glow-burning-by-the-front": (("if (depth > 0.0f || geometry->shape != ROYALE_BEAM_RING)",
+                                   "if (geometry->shape != ROYALE_BEAM_RING)"), "glow-fire-alone"),
     "glow-not-inset": (("\tshort inset = (short)(band * thickness);\n", "\tshort inset = (short)(0 * band * thickness);\n"),
                        "glow-bands"),
 }
@@ -184,6 +194,7 @@ def generated(fault=None):
         function(source, "royale_beam_door_keep"),
         function(source, "royale_beam_door_apart"),
         function(source, "royale_beam_glow_band"),
+        function(source, "royale_beam_glow_depth"),
     ])
     ahead = function(source, "royale_beam_margin_ahead")
     readers = "\n".join(function(source, name) for name in [
@@ -210,3 +221,34 @@ def test_negative_control(control):
     status, output = run(build("royale_beam", generated(fault)), case)
     assert status == CHECK_FAILED, \
         f"royale_beam with a fault ({control}) passed '{case}': the test cannot see it"
+
+
+def edges(beam):
+    """The screen's burning edges by the fire alone: [] if the draw asks royale_beam_glow_depth and takes the edges'
+    strength from its answer."""
+    draw = function(beam, "royale_beam_draw")
+    found = []
+    for line in ("glow = royale_beam_glow_depth(&royale_beam.geometry, royale_beam.status.front, depth, eye.x, eye.y);",
+                 "if (glow > -40.0f)", "real strength = glow > 0.0f ? 1.0f : 1.0f + glow / 40.0f;"):
+        if line not in draw:
+            found.append(f"{line} is not in the draw")
+    return found
+
+
+def test_the_edges_follow_the_fire():
+    assert edges(read("port/linux/game/royale_beam.c")) == []
+
+
+EDGE_CONTROLS = {
+    "edges-by-the-depth": ("if (glow > -40.0f)", "if (depth > -40.0f)"),
+    "strength-by-the-depth": ("real strength = glow > 0.0f ? 1.0f : 1.0f + glow / 40.0f;",
+                              "real strength = depth > 0.0f ? 1.0f : 1.0f + depth / 40.0f;"),
+    "glow-never-asked": ("\t\t\tglow = royale_beam_glow_depth(&royale_beam.geometry, royale_beam.status.front, depth, "
+                         "eye.x, eye.y);\n", "\t\t\tglow = depth;\n"),
+}
+
+
+@pytest.mark.parametrize("control", EDGE_CONTROLS)
+def test_edge_control(control):
+    beam = read("port/linux/game/royale_beam.c")
+    assert edges(mutated(beam, *EDGE_CONTROLS[control])), f"a fault ({control}) went unseen"

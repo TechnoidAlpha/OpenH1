@@ -2553,6 +2553,23 @@ static void royale_beam_glow_band(
 	strips[3].x1 = (short)(screen->x1 - inset); strips[3].x0 = (short)(strips[3].x1 - thickness);
 }
 
+/* how near the fire is, for the screen's burning edges (world units behind
+its front; negative ahead of it). A ring's (Glassed's), at a point the fire
+has not reached: by its front alone, since the map's edge is no fire and
+gives no glow. Behind the front or out of the bounds, where a player burns,
+and for a line (Royale's): the depth as it is */
+static real royale_beam_glow_depth(
+	struct royale_beam_geometry const *geometry,
+	real fraction,
+	real depth,
+	real x,
+	real y)
+{
+	if (depth > 0.0f || geometry->shape != ROYALE_BEAM_RING)
+		return depth;
+	return MIN(-royale_beam_margin_at(geometry, fraction, x, y), 0.0f);
+}
+
 void royale_beam_draw(
 	void)
 {
@@ -2560,6 +2577,7 @@ void royale_beam_draw(
 	rectangle2d screen;
 	real_point3d eye;
 	real depth;
+	real glow = -1.0e9f;
 	real seconds;
 	real wash = 1.0f;
 	short width, height;
@@ -2580,6 +2598,7 @@ void royale_beam_draw(
 		{
 			object_get_origin(player->unit_index, &eye);
 			depth = royale_beam_depth(&eye);
+			glow = royale_beam_glow_depth(&royale_beam.geometry, royale_beam.status.front, depth, eye.x, eye.y);
 		}
 		/* (their time in the fire, as this machine counts it: not the
 		lighter fire of one just back, which the host alone ends) */
@@ -2607,11 +2626,11 @@ void royale_beam_draw(
 	screen.y1 = (short)(bounds.y1 + height * ROYALE_BEAM_HUD_EDGE);
 
 	/* behind the front: the world's light orange-red, the screen's edges
-	burning; near it, the edges only, fainter */
-	if (depth > -40.0f)
+	burning; near it (royale_beam_glow_depth), the edges only, fainter */
+	if (glow > -40.0f)
 	{
 		real pulse = 0.5f + 0.5f * sinf(seconds * 6.0f);
-		real strength = depth > 0.0f ? 1.0f : 1.0f + depth / 40.0f;
+		real strength = glow > 0.0f ? 1.0f : 1.0f + glow / 40.0f;
 		short band;
 		short const bands = 8;
 		short const thickness = (short)MAX(4, height / 50);
