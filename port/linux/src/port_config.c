@@ -3263,7 +3263,8 @@ static const struct config_setting config_settings[] =
 		"its controls, weapon and health; for studying how people play." },
 	{ "debug.match_log", _config_string, "\"\"", "HALO_MATCH_LOG", _environment_value, _platform_all,
 		"A file a Glassed game's \"glassed event:\" and \"glassed pool:\" lines\n"
-		"are also added to the end of; it is never cleared. Empty for none." },
+		"are also added to the end of; it is never cleared. A relative name is\n"
+		"in the data folder. Empty for none." },
 	{ "debug.bot_player", _config_boolean, "false", "HALO_BOT_PLAYER", _environment_set_is_true, _platform_all,
 		"In a local game with bots (bots.count), a bot of its own plays the first\n"
 		"player too, its view drawn as the player's (for recorded footage)." },
