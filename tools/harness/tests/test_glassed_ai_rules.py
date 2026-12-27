@@ -26,7 +26,7 @@ from harness import CHECK_FAILED, build, function, mutated, read, run  # noqa: E
 
 CASES = ["names", "strict", "bounds", "none", "kill", "kill_bounds", "teams", "team_slots", "off", "squads_draw", "squads_wanted",
          "bot_fight", "squads_forced", "bot_marines", "marines_enemy", "marines_damage", "marines_start", "marines_test", "sight_test", "sight_tell", "sight_in_front", "boxes_out",
-         "boss_test", "boss_prize", "boss_fire_took", "boss_feed", "boss_feed_taken", "boss_killer", "drops"]
+         "boss_test", "boss_prize", "boss_fire_took", "boss_feed", "boss_feed_taken", "boss_killer", "drops", "fire_share"]
 
 # the interface the cases call, and the helpers it calls
 FUNCTIONS = ["glassed_ai_test_parse", "glassed_ai_kill_parse", "glassed_ai_player_team", "glassed_ai_squads_wanted", "glassed_ai_squads_draw",
@@ -35,7 +35,7 @@ FUNCTIONS = ["glassed_ai_test_parse", "glassed_ai_kill_parse", "glassed_ai_playe
              "glassed_ai_sight_test_parse", "glassed_ai_sight_tell", "glassed_ai_sight_in_front", "glassed_ai_boxes_out",
              "glassed_ai_boss_test_parse", "glassed_ai_boss_prize_due", "glassed_ai_boss_fire_took",
              "glassed_ai_boss_feed_due", "glassed_ai_boss_feed_taken",
-             "glassed_ai_boss_killer",
+             "glassed_ai_boss_killer", "glassed_ai_fire_share",
              "glassed_ai_drop_rounds", "glassed_ai_drop_age", "glassed_ai_drop_grenades"]
 HELPERS = ["glassed_ai_rules_name_character", "glassed_ai_rules_seconds", "glassed_ai_rules_field"]
 
@@ -192,6 +192,12 @@ NEGATIVE_CONTROLS = {
     # (a client's) the fall told again from each state
     "feed-taken-twice": (("return down && !told && taken;", "return down && taken;"), "boss_feed_taken",
                          "a feed line twice from the host's state"),
+    # the Hunters burnt as fast as the rest
+    "boss-burns-plain": (("return boss ? GLASSED_AI_BOSS_FIRE_SHARE : 1.0f;", "return 1.0f;"), "fire_share",
+                         "a boss's unit burnt at the plain rate"),
+    # everyone burnt as slowly as the Hunters
+    "all-burn-slow": (("return boss ? GLASSED_AI_BOSS_FIRE_SHARE : 1.0f;", "return GLASSED_AI_BOSS_FIRE_SHARE;"),
+                      "fire_share", "a squad's or a Marine's unit burnt at the boss's share"),
     # a stale hit named the killer (a player who hit long before the fire did it)
     "killer-stale-hit": ((" ||\n\t\t\tdeath_time - time[index] > GLASSED_AI_BOSS_KILLER_TICKS)", ")"), "boss_killer",
                          "a stale hit named the killer"),

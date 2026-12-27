@@ -28,9 +28,10 @@ between their eyes), in front of it, not in active camouflage and not yet
 acknowledged, is told of that player as b30's
 scripts tell an encounter: an actor took a player keeping still in plain
 view as unseen and never fired.
-The fire (the host's, glassed_ai_fire): the glassing beam burns the squads,
-the Marines and the boss behind its front as it burns players, awake or
-asleep, each once a second on a tick of its own, and each death by it is told.
+The fire (the host's, glassed_ai_fire): the glassing beam burns the squads
+and the Marines behind its front as it burns players, and the boss much more
+slowly (glassed_ai_fire_share), awake or asleep, each once a second on a tick
+of its own, and each death by it is told.
 
 The boss (the island file's [[boss]], with the Covenant on): the host
 places its encounter (b30's two Hunters at the valley lid) after the squads
@@ -361,6 +362,7 @@ static struct
 
 static void glassed_ai_boss_place(void);
 static void glassed_ai_boss_death(long unit_index, struct unit_datum *unit, boolean fire);
+static short glassed_ai_boss_index(long unit_index);
 
 static void glassed_ai_clear(
 	void)
@@ -642,10 +644,11 @@ static void glassed_ai_place(
 }
 
 /* (the host's, each tick) the fire over the followed units, as over players:
-each behind the front takes a second's share once a second, on a tick of its
-own. So a unit is not made to flinch thirty times a second, and a front that
-passes them all at once ends three of them in a tick at the most, never a
-whole squad's deaths and drops together */
+each behind the front is hit once a second, on a tick of its own, with a
+second's damage, the boss's units with their share of it. So a unit is not
+made to flinch thirty times a second, and a front that passes them all at once
+ends three of them in a tick at the most, never a whole squad's deaths and
+drops together */
 static void glassed_ai_fire(
 	void)
 {
@@ -656,7 +659,8 @@ static void glassed_ai_fire(
 	{
 		if ((time + tracked) % TICKS_PER_SECOND != 0 || glassed_ai.tracked_ended[tracked])
 			continue;
-		if (royale_beam_burn_unit(glassed_ai.tracked_unit[tracked], 1.0f))
+		if (royale_beam_burn_unit(glassed_ai.tracked_unit[tracked],
+			glassed_ai_fire_share(glassed_ai_boss_index(glassed_ai.tracked_unit[tracked]) != NONE)))
 		{
 			glassed_ai.tracked_fire[tracked] = TRUE;
 			platform_log("glassed ai: t%ld the fire took unit %ld", time,

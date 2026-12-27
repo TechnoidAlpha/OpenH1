@@ -25,6 +25,8 @@ glassed_ai.c and bots.c:
   of its damage (the island file's ai_damage).
 - HALO_GLASSED_MARINES_TEST: off, or <slot>:<watch>:<step>[:<provoke>].
 - HALO_GLASSED_SIGHT_TEST: <slot>:<second>:open or <slot>:<second>:cover.
+- The fire: the boss's units burn at a share of its rate, the other followed
+  units at the whole of it.
 - The Covenant's sight: a guard's squad is told of a player on the ground
   near the guard in its clear sight, whom it has not acknowledged.
 
@@ -424,6 +426,12 @@ boolean glassed_ai_boss_feed_taken(
 	boolean taken)
 {
 	return down && !told && taken;
+}
+
+real glassed_ai_fire_share(
+	boolean boss)
+{
+	return boss ? GLASSED_AI_BOSS_FIRE_SHARE : 1.0f;
 }
 
 short glassed_ai_boss_killer(

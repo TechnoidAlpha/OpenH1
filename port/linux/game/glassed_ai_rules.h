@@ -7,8 +7,8 @@ HALO_GLASSED_AI_KILL (<seconds>). Strict: a value is taken whole or not at
 all. The players' teams while the AI is on; the match's draw of the
 Covenant's squads; and which units a bot may fight. The Marines' rules:
 who is whose enemy, the share of damage between the two sides' AI, when
-their fight starts, and the test's switch (HALO_GLASSED_MARINES_TEST). Only
-basic types
+their fight starts, and the test's switch (HALO_GLASSED_MARINES_TEST). How
+hard the fire hits a followed unit. Only basic types
 (boolean, char, short, long, NONE), so the asset-free harness compiles it
 (tools/harness/tests/test_glassed_ai_rules.py). */
 #ifndef HALO_GLASSED_AI_RULES_H
@@ -193,6 +193,19 @@ NONE for none, the time it came and its damage): the latest hit with damage
 by a player that came within GLASSED_AI_BOSS_KILLER_TICKS before the death
 (death_time); NONE for none (the fire, a fall, the beam, the AI) */
 short glassed_ai_boss_killer(long const *player, long const *time, real const *damage, short count, long death_time);
+
+/* the share of the fire's rate the boss's units burn at (the other followed
+units burn at the whole rate), so that Hunters nobody touches usually live
+until two thirds of the round and the prize is there to be fought for; at the
+whole rate the fire ended them before half the round. Worked out from the
+island file's ring and stages and the Hunters' two places: untouched, the
+last dies 4:59 to 6:12 into the 7:30 (half by 5:10), wherever the ring's
+point is. Work it out again if the stages or those places move */
+#define GLASSED_AI_BOSS_FIRE_SHARE (1.0f / 9.0f)
+/* how many seconds of the stage's damage one of the fire's hits on a followed
+unit is worth, a hit a second: the boss's share for a unit of the boss, 1 for
+any other */
+real glassed_ai_fire_share(boolean boss);
 
 /* the drops of the Covenant's units, the Marines' and the boss's (each a
 followed unit's), rationed as the loot is: a weapon's rounds (loaded, or in

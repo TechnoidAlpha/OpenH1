@@ -16,9 +16,9 @@ so every machine has the same front, run to run.
 The damage: every player's unit behind the front (or out of the map's
 bounds) takes the stage's damage per second, a share each tick, from the
 host (a client's would be the host's twice). Downed players too; not the
-gulag's, nor those in a Pelican. Glassed's own Covenant, Marines and Hunters
-burn alike, a second's share once a second (royale_beam_burn_unit, asked by
-glassed_ai.c).
+gulag's, nor those in a Pelican. Glassed's own Covenant and Marines burn at
+the same rate, the Hunters much more slowly, each hit once a second
+(royale_beam_burn_unit, asked by glassed_ai.c).
 
 What is seen and heard (each machine's own, nothing simulated):
 - columns of energy at the front, from the ground to far up the sky, drawn
