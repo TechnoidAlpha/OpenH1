@@ -673,7 +673,7 @@ boolean royale_insertion_may_jump(long player_index);
 overlap: a row's top and bottom in the view's own coordinates (a split
 screen's window's). Row 0 the banner (core's), 1 the beam's countdown, 2 the
 beam's MOVE with its arrow in rows 3-4; a gulag player sees only the
-gulag's lines, in rows 0-1 (Glassed's in 0-2). Nothing else (a floating name tag) draws above
+gulag's lines, in rows 0-1 (Glassed's in 0-3). Nothing else (a floating name tag) draws above
 the bottom of row ROYALE_HUD_ROWS - 1. */
 #define ROYALE_HUD_ROW_BANNER 0
 #define ROYALE_HUD_ROW_COUNTDOWN 1

@@ -48,6 +48,13 @@ static struct
 } royale;
 static struct { struct { long fighter[2]; long fight_ticks; } queue; } royale_gulag;
 static short fake_side, fake_place, fake_opponent;
+/* the fights before the player's place (NONE: nobody to fight), the seconds
+the host gives their wait (NONE: it has not said), and the ticks since the
+gulag closed (NONE: open) */
+static short fake_fights;
+static long fake_wait = NONE, fake_closed = NONE;
+#define ROYALE_MAXIMUM_PLAYERS 128
+struct royale_beam_hud_state { long gulag_closed_ticks; real ticks_per_second; };
 static struct
 {
 	struct duel_rules rules;
@@ -89,6 +96,16 @@ static long local_player_get_player_index(short local_player_index) { return loc
 static short royale_gulag_queue_side(void const *queue, long player_index) { return fake_side; }
 static short royale_gulag_queue_place(void const *queue, long player_index) { return fake_place; }
 static short royale_gulag_queue_opponent_place(void const *queue) { return fake_opponent; }
+static void royale_gulag_queue_plan(void const *queue, short *fights_before) { fights_before[fake_place] = fake_fights; }
+static long royale_gulag_wait_seconds(long player_index) { return fake_wait; }
+static boolean royale_beam_gulag_closed(void) { return fake_closed != NONE; }
+static boolean royale_beam_hud_state(real_point3d const *point, struct royale_beam_hud_state *state)
+{
+	state->gulag_closed_ticks = fake_closed;
+	state->ticks_per_second = TICKS_PER_SECOND;
+	return TRUE;
+}
+static real_argb_color royale_hud_alarm_color(void) { real_argb_color red = { 1.0f, 1.0f, 0.2f, 0.2f }; return red; }
 #define duel_rules_fighter_side(rules, slot) fake_side
 #define duel_rules_waiting_place(rules, slot) fake_place
 static boolean duel_host(void) { return TRUE; }
@@ -422,48 +439,101 @@ int main(int argc, char **argv)
 			DRAWN(1, L"AT TIME UP, MOST HEALTH AND SHIELDS WINS");
 			CHECK(fake_text[0].y < fake_text[1].y && fake_text[1].y < fake_text[2].y, "two lines in one row");
 			inside("the fight");
-			/* (in line, a fight on: theirs to watch) */
+			/* (next, a fight on with 23 s left: the longest before theirs, and the
+			fight to watch under it) */
 			fake_view(view);
 			fake_side = NONE;
 			fake_place = 0;
+			fake_fights = 0;
+			royale_gulag.queue.fight_ticks = 37 * TICKS_PER_SECOND;
 			royale_gulag_draw();
 			DRAWN(1, L"GULAG: YOU FIGHT NEXT");
+			DRAWN(1, L"YOUR FIGHT STARTS IN 23 OR SOONER");
 			DRAWN(1, L"WATCHING SAM VS MASTERCHIEF");
-			CHECK(fake_count == 2, "%d lines in line", fake_count);
-			fake_opponent = 1;
+			CHECK(fake_count == 3, "%d lines in line", fake_count);
+			CHECK(fake_text[0].y < fake_text[1].y && fake_text[1].y < fake_text[2].y, "two lines in one row");
+			inside("next");
+			/* (a fight between: past a minute, in minutes) */
+			fake_view(view);
+			fake_fights = 1;
 			fake_place = 2;
 			royale_gulag_draw();
 			DRAWN(1, L"GULAG: YOU FIGHT SOON");
-			/* (the first's squadmate behind them, then an enemy: the enemy
-			fights next) */
+			DRAWN(1, L"YOUR FIGHT STARTS IN 1:23 OR SOONER");
+			inside("soon");
+			/* (nobody to fight, behind a fight) */
 			fake_view(view);
-			fake_opponent = 2;
-			fake_place = 1;
+			fake_fights = NONE;
+			fake_wait = 38;
 			royale_gulag_draw();
-			DRAWN(1, L"GULAG: YOU FIGHT SOON");
+			DRAWN(1, L"GULAG: WAITING FOR AN OPPONENT");
+			DRAWN(1, L"IF NO ONE COMES, YOU GO BACK IN 38");
+			DRAWN(1, L"WATCHING SAM VS MASTERCHIEF");
+			DRAWN(0, L"GULAG: YOU FIGHT NEXT");
+			CHECK(fake_count == 3 && fake_text[1].y < fake_text[2].y, "two lines in one row");
+			inside("odd behind a fight");
+			/* (the host's word that they wait holds over the line's) */
 			fake_view(view);
-			fake_place = 2;
+			fake_fights = 0;
 			royale_gulag_draw();
-			DRAWN(1, L"GULAG: YOU FIGHT NEXT");
-			fake_opponent = NONE;
-			/* (first in line with no one to fight: the win by default told) */
+			CHECK(said(L"IF NO ONE COMES, YOU GO BACK IN 38") == 1 && !said(L"GULAG: YOU FIGHT NEXT"),
+				"the host's word passed over");
+			/* (nobody to fight, and the host not yet heard) */
+			fake_view(view);
+			fake_fights = NONE;
+			fake_wait = NONE;
+			royale_gulag_draw();
+			DRAWN(1, L"GULAG: WAITING FOR AN OPPONENT");
+			CHECK(fake_count == 1, "%d lines before the host has said", fake_count);
+			/* (no fight on: the count, as it goes down) */
+			royale_gulag.queue.fighter[0] = royale_gulag.queue.fighter[1] = NONE;
 			fake_view(view);
 			fake_place = 0;
+			fake_wait = 17;
+			royale_gulag_draw();
+			DRAWN(1, L"IF NO ONE COMES, YOU GO BACK IN 17");
+			CHECK(fake_count == 2, "%d lines in the wait", fake_count);
+			inside("the wait");
+			fake_view(view);
+			fake_wait = 3;
+			royale_gulag_draw();
+			DRAWN(1, L"IF NO ONE COMES, YOU GO BACK IN 3");
+			/* (the gulag closing: said for 5 s, each their own) */
+			fake_view(view);
+			fake_wait = 4;
+			fake_closed = 0;
+			royale_gulag_draw();
+			DRAWN(1, L"YOU GO BACK IN 4");
+			DRAWN(1, L"THE GULAG IS CLOSED  -  YOU STILL GO BACK");
+			inside("closed, nobody to fight");
+			fake_view(view);
+			fake_wait = NONE;
+			fake_fights = 0;
+			royale_gulag_draw();
+			DRAWN(1, L"THE GULAG IS CLOSED  -  YOU STILL FIGHT");
+			DRAWN(0, L"THE GULAG IS CLOSED  -  YOU STILL GO BACK");
+			fake_view(view);
+			fake_side = 0;
+			fake_place = NONE;
+			royale_gulag.queue.fighter[0] = 0;
+			royale_gulag.queue.fighter[1] = 1;
+			royale_gulag_draw();
+			DRAWN(1, L"THE GULAG IS CLOSED  -  YOU STILL FIGHT");
+			DRAWN(0, L"THE GULAG IS CLOSED  -  YOU STILL GO BACK");
+			inside("closed, a fighter");
+			/* (after its 5 s, only the count says it) */
+			fake_view(view);
+			fake_side = NONE;
+			fake_place = 0;
+			fake_fights = NONE;
+			fake_wait = 4;
+			fake_closed = 5 * TICKS_PER_SECOND;
 			royale_gulag.queue.fighter[0] = royale_gulag.queue.fighter[1] = NONE;
 			royale_gulag_draw();
-			DRAWN(1, L"GULAG: WAITING FOR AN OPPONENT");
-			DRAWN(1, L"IF NO ONE COMES IN 20 SECONDS, YOU GO BACK");
-			inside("the wait");
-			/* (behind their squadmate, no one to fight either: no fight
-			promised, nor a way back in 20 seconds) */
-			fake_view(view);
-			fake_place = 1;
-			royale_gulag_draw();
-			DRAWN(1, L"GULAG: WAITING FOR AN OPPONENT");
-			DRAWN(1, L"YOUR SQUAD-MATE GOES FIRST");
-			DRAWN(0, L"GULAG: YOU FIGHT NEXT");
-			DRAWN(0, L"IF NO ONE COMES IN 20 SECONDS, YOU GO BACK");
-			inside("the wait behind a squadmate");
+			DRAWN(1, L"YOU GO BACK IN 4");
+			DRAWN(0, L"THE GULAG IS CLOSED  -  YOU STILL GO BACK");
+			fake_closed = NONE;
+			fake_wait = NONE;
 		}
 		return 0;
 	}

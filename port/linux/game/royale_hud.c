@@ -438,6 +438,12 @@ static real_argb_color royale_hud_flash_color(
 	return color;
 }
 
+real_argb_color royale_hud_alarm_color(
+	void)
+{
+	return royale_hud_flash_color(royale_hud_timer_colors(TRUE), TRUE, 0);
+}
+
 /* ---- squads and players left: bottom right, the HUD's digits */
 
 static void royale_hud_draw_counts(

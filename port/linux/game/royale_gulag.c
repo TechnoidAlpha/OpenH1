@@ -37,6 +37,7 @@ objects go to clients through the network.
 #include "tag_files/tag_groups.h"
 #include "units/units.h"
 #include "royale.h"
+#include "royale_beam.h"
 #include "royale_gulag.h"
 #include "royale_hud.h"
 #include "royale_insertion.h"
@@ -1474,12 +1475,64 @@ static void royale_gulag_text(
 	rasterizer_draw_unicode_string(&bounds, NULL, NULL, 0, text);
 }
 
+/* the longest before a paired player's fight starts, in seconds: what is left
+of the fight that is on, and a whole fight for each one between; NONE for one
+with nobody to fight */
+static long royale_gulag_fight_seconds(
+	long player_index)
+{
+	short fights_before[ROYALE_MAXIMUM_PLAYERS];
+	short place = royale_gulag_queue_place(&royale_gulag.queue, player_index);
+	long second = MAX(royale_seconds_to_ticks(1.0f), 1);
+	long fight = royale_seconds_to_ticks(ROYALE_GULAG_FIGHT_SECONDS);
+	long ticks;
+
+	royale_gulag_queue_plan(&royale_gulag.queue, fights_before);
+	if (place == NONE || fights_before[place] == NONE)
+		return NONE;
+	ticks = fights_before[place] * fight;
+	if (royale_gulag.queue.fighter[0] != NONE)
+		ticks += MAX(fight - royale_gulag.queue.fight_ticks, 0);
+	return MAX((ticks + second - 1) / second, 1L);
+}
+
+/* a wait's seconds as words: past 59, as minutes and seconds */
+static void royale_gulag_time_words(
+	long seconds,
+	wchar_t *text,
+	short count)
+{
+	if (seconds > 59)
+		usnprintf(text, count - 1, L"%ld:%02ld", seconds / 60, seconds % 60);
+	else
+		usnprintf(text, count - 1, L"%ld", seconds);
+	text[count - 1] = 0;
+}
+
+/* (Glassed's) for a few seconds from the surge that closes the gulag, under
+its lines, flashing: what that means for this player */
+static void royale_gulag_draw_closed(
+	boolean goes_back)
+{
+	struct royale_beam_hud_state beam;
+	real_argb_color color;
+
+	if (!royale_gulag_played() || !royale_beam_hud_state(NULL, &beam) || beam.gulag_closed_ticks == NONE ||
+		beam.gulag_closed_ticks >= (long)(ROYALE_HUD_GULAG_CLOSED_SECONDS * beam.ticks_per_second))
+	{
+		return;
+	}
+	color = royale_hud_alarm_color();
+	royale_gulag_text(3, goes_back ? L"THE GULAG IS CLOSED  -  YOU STILL GO BACK" :
+		L"THE GULAG IS CLOSED  -  YOU STILL FIGHT", &color);
+}
+
 /* a local gulag player's lines, in the HUD's top rows (all a gulag player
 sees of Royale's HUD): the fight's clock and the opponent, or their place
 in line and the fight they watch. Royale calls the gulag the Reclaimer;
 Glassed calls it the gulag, as its map does, and says who wins at time up,
-that a player nobody comes to fight goes back, and that one behind their
-squadmate waits for them to go */
+counts down to the way back or to the fight, and says what the gulag's
+closing means */
 void royale_gulag_draw(
 	void)
 {
@@ -1511,29 +1564,51 @@ void royale_gulag_draw(
 		royale_gulag_text(1, text, &white);
 		if (royale_glassed())
 			royale_gulag_text(2, L"AT TIME UP, MOST HEALTH AND SHIELDS WINS", &white);
+		if (royale_glassed())
+			royale_gulag_draw_closed(FALSE);
 	}
 	else if (place != NONE)
 	{
 		short opponent = royale_gulag_queue_opponent_place(&royale_gulag.queue);
-		/* (Glassed's: one with only their squadmate in line is alone too) */
+		/* (Royale's: the first in line, or anyone with no one to fight) */
 		boolean alone = royale_gulag.queue.fighter[0] == NONE && (place == 0 || opponent == NONE);
+		boolean next = place == 0 || place == opponent;
+		long wait = NONE;
 
+		/* (Glassed's: the host says who has nobody to fight; the line paired to
+		its end says who fights next) */
+		if (royale_glassed())
+		{
+			short fights_before[ROYALE_MAXIMUM_PLAYERS];
+
+			royale_gulag_queue_plan(&royale_gulag.queue, fights_before);
+			wait = royale_gulag_wait_seconds(player_index);
+			alone = wait != NONE || fights_before[place] == NONE;
+			next = fights_before[place] == 0;
+		}
 		if (alone)
 			usnprintf(text, NUMBEROF(text) - 1, royale_glassed() ? L"GULAG: WAITING FOR AN OPPONENT" :
 				L"RECLAIMER: WAITING FOR AN OPPONENT");
 		else
 			usnprintf(text, NUMBEROF(text) - 1, royale_glassed() ? L"GULAG: YOU FIGHT %s" : L"RECLAIMER: YOU FIGHT %s",
-				place == 0 || place == opponent ? L"NEXT" : L"SOON");
+				next ? L"NEXT" : L"SOON");
 		text[NUMBEROF(text) - 1] = 0;
 		royale_gulag_text(0, text, &gold);
-		if (alone && royale_glassed())
+		/* (nobody to fight, and the host's end of the wait not here yet: no
+		more, and no number) */
+		if (royale_glassed() && alone && wait == NONE)
+			return;
+		if (royale_glassed())
 		{
-			/* (the second waits for the first to go, by a fight or by default) */
-			if (place == 0)
-				usnprintf(text, NUMBEROF(text) - 1, L"IF NO ONE COMES IN %ld SECONDS, YOU GO BACK",
-					(long)ROYALE_GULAG_ALONE_SECONDS);
+			wchar_t time[16];
+
+			royale_gulag_time_words(alone ? wait : royale_gulag_fight_seconds(player_index), time, NUMBEROF(time));
+			if (!alone)
+				usnprintf(text, NUMBEROF(text) - 1, L"YOUR FIGHT STARTS IN %s OR SOONER", time);
+			else if (royale_beam_gulag_closed())
+				usnprintf(text, NUMBEROF(text) - 1, L"YOU GO BACK IN %s", time);
 			else
-				usnprintf(text, NUMBEROF(text) - 1, L"YOUR SQUAD-MATE GOES FIRST");
+				usnprintf(text, NUMBEROF(text) - 1, L"IF NO ONE COMES, YOU GO BACK IN %s", time);
 			text[NUMBEROF(text) - 1] = 0;
 			royale_gulag_text(1, text, &white);
 		}
@@ -1545,8 +1620,10 @@ void royale_gulag_draw(
 			royale_gulag_name(royale_gulag.queue.fighter[1], other, NUMBEROF(other));
 			usnprintf(text, NUMBEROF(text) - 1, L"WATCHING %s VS %s", name, other);
 			text[NUMBEROF(text) - 1] = 0;
-			royale_gulag_text(1, text, &white);
+			royale_gulag_text(royale_glassed() ? 2 : 1, text, &white);
 		}
+		if (royale_glassed())
+			royale_gulag_draw_closed(alone);
 	}
 }
 
