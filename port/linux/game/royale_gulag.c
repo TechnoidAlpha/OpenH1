@@ -561,8 +561,14 @@ void royale_gulag_tick(
 			royale_gulag_queue_leave(&royale_gulag.queue, player_index);
 	}
 
-	royale_gulag_queue_step(&royale_gulag.queue, royale_seconds_to_ticks(ROYALE_GULAG_ALONE_SECONDS),
-		royale_seconds_to_ticks(ROYALE_GULAG_FIGHT_SECONDS), &event);
+	/* (Glassed's: the round decided, the line stands still, so no default
+	win spawns its player behind the results) */
+	event.type = ROYALE_GULAG_EVENT_NONE;
+	if (!royale_glassed() || royale_phase() != ROYALE_PHASE_RESULTS)
+	{
+		royale_gulag_queue_step(&royale_gulag.queue, royale_seconds_to_ticks(ROYALE_GULAG_ALONE_SECONDS),
+			royale_seconds_to_ticks(ROYALE_GULAG_FIGHT_SECONDS), &event);
+	}
 	if (event.type != ROYALE_GULAG_EVENT_NONE)
 	{
 		error(_error_silent, "royale gulag: %s %ld %ld (%d waiting)", event.type == ROYALE_GULAG_EVENT_FIGHT ? "fight" :
@@ -637,6 +643,18 @@ void royale_gulag_tick(
 	}
 }
 
+/* (Glassed's line knows each one's squad: squadmates never fight) */
+static void royale_gulag_note_squad(
+	long player_index)
+{
+	if (royale_glassed() && VALID_INDEX(DATUM_INDEX_TO_ABSOLUTE_INDEX(player_index), ROYALE_MAXIMUM_PLAYERS))
+	{
+		short squad = royale_squad_of(player_index);
+
+		royale_gulag.queue.squad[DATUM_INDEX_TO_ABSOLUTE_INDEX(player_index)] = squad == NONE ? 0xFF : (byte)squad;
+	}
+}
+
 boolean royale_gulag_player_died(
 	long player_index,
 	long killer_player_index)
@@ -655,13 +673,7 @@ boolean royale_gulag_player_died(
 		royale_gulag_win(winner);
 		return FALSE;
 	}
-	/* (Glassed's line knows each one's squad: squadmates never fight) */
-	if (royale_glassed() && VALID_INDEX(DATUM_INDEX_TO_ABSOLUTE_INDEX(player_index), ROYALE_MAXIMUM_PLAYERS))
-	{
-		short squad = royale_squad_of(player_index);
-
-		royale_gulag.queue.squad[DATUM_INDEX_TO_ABSOLUTE_INDEX(player_index)] = squad == NONE ? 0xFF : (byte)squad;
-	}
+	royale_gulag_note_squad(player_index);
 	return royale_gulag_queue_enter(&royale_gulag.queue, player_index, royale_gulag_open());
 }
 
@@ -907,6 +919,8 @@ long royale_gulag_read_network_state(
 void royale_gulag_take_network_state(
 	void)
 {
+	short index;
+
 	if (!royale_gulag.have_received || royale_gulag_host())
 		return;
 	royale_gulag.have_received = FALSE;
@@ -920,6 +934,10 @@ void royale_gulag_take_network_state(
 			royale_gulag.received.waiting_count);
 	}
 	royale_gulag.queue = royale_gulag.received;
+	/* (the squads are not sent with the line: the rules' state, taken just
+	before, has them) */
+	for (index = 0; index < royale_gulag.queue.waiting_count; index++)
+		royale_gulag_note_squad(royale_gulag.queue.waiting[index]);
 	royale_gulag.fight_start = royale_gulag.received_fight_start;
 	if (royale_gulag.queue.fighter[0] != NONE)
 		royale_gulag.queue.fight_ticks = MAX(royale_match_time() - royale_gulag.fight_start, 0);
@@ -988,8 +1006,9 @@ static void royale_gulag_text(
 /* a local gulag player's lines, in the HUD's top rows (all a gulag player
 sees of Royale's HUD): the fight's clock and the opponent, or their place
 in line and the fight they watch. Royale calls the gulag the Reclaimer;
-Glassed calls it the gulag, as its map does, and says who wins at time up
-and that a player nobody comes to fight goes back */
+Glassed calls it the gulag, as its map does, and says who wins at time up,
+that a player nobody comes to fight goes back, and that one behind their
+squadmate waits for them to go */
 void royale_gulag_draw(
 	void)
 {
@@ -1024,20 +1043,26 @@ void royale_gulag_draw(
 	}
 	else if (place != NONE)
 	{
-		boolean alone = place == 0 && royale_gulag.queue.fighter[0] == NONE;
+		short opponent = royale_gulag_queue_opponent_place(&royale_gulag.queue);
+		/* (Glassed's: one with only their squadmate in line is alone too) */
+		boolean alone = royale_gulag.queue.fighter[0] == NONE && (place == 0 || opponent == NONE);
 
 		if (alone)
 			usnprintf(text, NUMBEROF(text) - 1, royale_glassed() ? L"GULAG: WAITING FOR AN OPPONENT" :
 				L"RECLAIMER: WAITING FOR AN OPPONENT");
 		else
 			usnprintf(text, NUMBEROF(text) - 1, royale_glassed() ? L"GULAG: YOU FIGHT %s" : L"RECLAIMER: YOU FIGHT %s",
-				place < 2 ? L"NEXT" : L"SOON");
+				place == 0 || place == opponent ? L"NEXT" : L"SOON");
 		text[NUMBEROF(text) - 1] = 0;
 		royale_gulag_text(0, text, &gold);
 		if (alone && royale_glassed())
 		{
-			usnprintf(text, NUMBEROF(text) - 1, L"IF NO ONE COMES IN %ld SECONDS, YOU GO BACK",
-				(long)ROYALE_GULAG_ALONE_SECONDS);
+			/* (the second waits for the first to go, by a fight or by default) */
+			if (place == 0)
+				usnprintf(text, NUMBEROF(text) - 1, L"IF NO ONE COMES IN %ld SECONDS, YOU GO BACK",
+					(long)ROYALE_GULAG_ALONE_SECONDS);
+			else
+				usnprintf(text, NUMBEROF(text) - 1, L"YOUR SQUAD-MATE GOES FIRST");
 			text[NUMBEROF(text) - 1] = 0;
 			royale_gulag_text(1, text, &white);
 		}

@@ -47,7 +47,7 @@ static struct
 	struct { long lobby_ticks; short squad_size; } settings;
 } royale;
 static struct { struct { long fighter[2]; long fight_ticks; } queue; } royale_gulag;
-static short fake_side, fake_place;
+static short fake_side, fake_place, fake_opponent;
 static struct
 {
 	struct duel_rules rules;
@@ -86,6 +86,7 @@ static struct player_datum *player_try_and_get(long player_index) { return playe
 static long local_player_get_player_index(short local_player_index) { return local_player_index; }
 static short royale_gulag_queue_side(void const *queue, long player_index) { return fake_side; }
 static short royale_gulag_queue_place(void const *queue, long player_index) { return fake_place; }
+static short royale_gulag_queue_opponent_place(void const *queue) { return fake_opponent; }
 #define duel_rules_fighter_side(rules, slot) fake_side
 #define duel_rules_waiting_place(rules, slot) fake_place
 static boolean duel_host(void) { return TRUE; }
@@ -246,7 +247,7 @@ static void fake_match(boolean glassed, short squad_size)
 	fake_phase_time = 3 * TICKS_PER_SECOND;
 	fake_state = ROYALE_PLAYER_ALIVE;
 	fake_door = NULL;
-	fake_side = fake_place = NONE;
+	fake_side = fake_place = fake_opponent = NONE;
 	fake_may_jump = fake_returning = fake_may_return = fake_none_left = fake_drawn = FALSE;
 }
 
@@ -349,10 +350,17 @@ int main(int argc, char **argv)
 		royale_gulag_draw();
 		DRAWN(1, L"RECLAIMER: YOU FIGHT NEXT");
 		DRAWN(1, L"WATCHING SAM VS MASTERCHIEF");
+		/* (no squads in its line: the second is always the first's) */
+		fake_opponent = 1;
 		fake_place = 2;
 		royale_gulag_draw();
 		DRAWN(1, L"RECLAIMER: YOU FIGHT SOON");
 		fake_view(0);
+		fake_place = 1;
+		royale_gulag_draw();
+		DRAWN(1, L"RECLAIMER: YOU FIGHT NEXT");
+		fake_view(0);
+		fake_opponent = NONE;
 		fake_place = 0;
 		royale_gulag.queue.fighter[0] = royale_gulag.queue.fighter[1] = NONE;
 		royale_gulag_draw();
@@ -420,9 +428,22 @@ int main(int argc, char **argv)
 			DRAWN(1, L"GULAG: YOU FIGHT NEXT");
 			DRAWN(1, L"WATCHING SAM VS MASTERCHIEF");
 			CHECK(fake_count == 2, "%d lines in line", fake_count);
+			fake_opponent = 1;
 			fake_place = 2;
 			royale_gulag_draw();
 			DRAWN(1, L"GULAG: YOU FIGHT SOON");
+			/* (the first's squadmate behind them, then an enemy: the enemy
+			fights next) */
+			fake_view(view);
+			fake_opponent = 2;
+			fake_place = 1;
+			royale_gulag_draw();
+			DRAWN(1, L"GULAG: YOU FIGHT SOON");
+			fake_view(view);
+			fake_place = 2;
+			royale_gulag_draw();
+			DRAWN(1, L"GULAG: YOU FIGHT NEXT");
+			fake_opponent = NONE;
 			/* (first in line with no one to fight: the win by default told) */
 			fake_view(view);
 			fake_place = 0;
@@ -431,6 +452,16 @@ int main(int argc, char **argv)
 			DRAWN(1, L"GULAG: WAITING FOR AN OPPONENT");
 			DRAWN(1, L"IF NO ONE COMES IN 20 SECONDS, YOU GO BACK");
 			inside("the wait");
+			/* (behind their squadmate, no one to fight either: no fight
+			promised, nor a way back in 20 seconds) */
+			fake_view(view);
+			fake_place = 1;
+			royale_gulag_draw();
+			DRAWN(1, L"GULAG: WAITING FOR AN OPPONENT");
+			DRAWN(1, L"YOUR SQUAD-MATE GOES FIRST");
+			DRAWN(0, L"GULAG: YOU FIGHT NEXT");
+			DRAWN(0, L"IF NO ONE COMES IN 20 SECONDS, YOU GO BACK");
+			inside("the wait behind a squadmate");
 		}
 		return 0;
 	}

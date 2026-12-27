@@ -48,6 +48,7 @@ A pod's crate and effects are every machine's own, at the same ticks.
 #include "units/units.h"
 #include "royale.h"
 #include "royale_loot.h"
+#include "glassed_ai.h"
 
 #include <math.h>
 
@@ -298,6 +299,20 @@ boolean royale_loot_purge_spares(
 	if (royale_loot_listed(kits, kit_count, object_index))
 		return FALSE;
 	return royale_loot_listed(placed, placed_count, object_index) || royale_loot_listed(held, held_count, object_index);
+}
+
+boolean royale_loot_sweeps(
+	boolean placed,
+	short phase,
+	long phase_time,
+	long second_ticks,
+	short guards)
+{
+	if (!placed)
+		return TRUE;
+	if ((phase != ROYALE_PHASE_LOBBY && phase != ROYALE_PHASE_INSERTION) || guards > 0)
+		return FALSE;
+	return phase_time % MAX(second_ticks, 1) == 0 && !(phase == ROYALE_PHASE_LOBBY && phase_time == 0);
 }
 
 /* ---------- the game */
@@ -802,6 +817,7 @@ void royale_loot_tick(
 	struct player_datum *player;
 	struct data_iterator iterator;
 	boolean host = !network_game_distributed_client();
+	long const *guards;
 
 	if (!royale_loot.started || !royale_active())
 		return;
@@ -810,12 +826,12 @@ void royale_loot_tick(
 		if (royale_phase() == ROYALE_PHASE_LOBBY || royale_phase() == ROYALE_PHASE_INSERTION)
 			royale_loot_note_held();
 		/* the ground loot placed at once, and the map's own items deleted
-		(again each second: scripts and BSP loads place theirs late) until
-		PLAY, when players can drop their own; not while a Glassed lobby
-		waits for its first player, its clock held at 0 (each tick else) */
-		if (!royale_loot.placed || ((royale_phase() == ROYALE_PHASE_LOBBY || royale_phase() == ROYALE_PHASE_INSERTION) &&
-			royale_phase_time() % MAX(royale_seconds_to_ticks(1.0f), 1) == 0 &&
-			!(royale_phase() == ROYALE_PHASE_LOBBY && royale_phase_time() == 0)))
+		(again each second) until PLAY, when players can drop their own, or
+		until a Glassed game's guards are out, who can drop theirs while
+		others still ride or fall (they come after this, on the drop's first
+		tick: its sweep, which takes the riders' pistols, is the last) */
+		if (royale_loot_sweeps(royale_loot.placed, (short)royale_phase(), royale_phase_time(),
+			royale_seconds_to_ticks(1.0f), glassed_ai_covenant_units(&guards)))
 		{
 			royale_loot_purge();
 		}

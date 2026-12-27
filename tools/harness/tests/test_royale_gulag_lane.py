@@ -1,0 +1,77 @@
+"""The game's side of Royale's gulag (port/linux/game/royale_gulag.c): a client knows each one's squad in the host's
+line, which does not send them, so every machine agrees who can fight whom; and the host's line stands still once a
+Glassed round is decided, so no one is spawned behind the results."""
+
+import re
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from harness import CHECK_FAILED, build, constant, enum_with, function, mutated, read, run, structure  # noqa: E402
+
+CASES = ["client-squads", "died-squads", "results-still", "results-royale", "play-default", "results-leave"]
+
+# a fault, the case that must catch it, and the check's message it must fail at
+NEGATIVE_CONTROLS = {
+    # the squads left as the network's read has them, none given: the host alone knows
+    "client-squads-unnoted": (("\tfor (index = 0; index < royale_gulag.queue.waiting_count; index++)\n"
+                               "\t\troyale_gulag_note_squad(royale_gulag.queue.waiting[index]);\n", "\n"), "client-squads",
+                              "a client has a squadmate as the first one's opponent"),
+    # Royale's line given squads, whose line has none
+    "royale-squads-noted": (("if (royale_glassed() && VALID_INDEX(DATUM_INDEX_TO_ABSOLUTE_INDEX(player_index)",
+                             "if (VALID_INDEX(DATUM_INDEX_TO_ABSOLUTE_INDEX(player_index)"), "client-squads",
+                            "Royale's line given squads"),
+    # the line's clock runs on behind the results
+    "results-run-on": (("if (!royale_glassed() || royale_phase() != ROYALE_PHASE_RESULTS)", "if (1)"), "results-still",
+                       "a unit asked for behind the results"),
+    # Royale's line stopped too
+    "royale-still": (("if (!royale_glassed() || royale_phase() != ROYALE_PHASE_RESULTS)",
+                      "if (royale_phase() != ROYALE_PHASE_RESULTS)"), "results-royale", "Royale's win by default"),
+    # the line stopped before the round is decided
+    "endgame-still": (("if (!royale_glassed() || royale_phase() != ROYALE_PHASE_RESULTS)",
+                       "if (!royale_glassed() || royale_phase() < ROYALE_PHASE_ENDGAME)"), "play-default",
+                      "a win by default in the endgame"),
+}
+
+
+def between(source, start, end):
+    """the text from one mark to the next"""
+    at = source.index(start)
+    return source[at:source.index(end, at)]
+
+
+def generated(fault=None):
+    royale = read("port/linux/game/royale.h")
+    header = read("port/linux/game/royale_gulag.h")
+    gulag = read("port/linux/game/royale_gulag.c")
+    players = constant(royale + read("port/linux/include/halo_port_limits.h"), "ROYALE_MAXIMUM_PLAYERS")
+    rules = "\n".join([
+        f"#define ROYALE_MAXIMUM_PLAYERS {players}", *re.findall(r"^#define ROYALE_GULAG_\w+_SECONDS.*$", header, re.M),
+        enum_with(royale, "ROYALE_PHASE_NONE = -1"), enum_with(royale, "ROYALE_PLAYER_NONE = -1"),
+        enum_with(royale, "ROYALE_BEAM_LINE = 0"),
+        enum_with(read("port/linux/game/royale_insertion.h"), "ROYALE_INSERTION_RIDE_GULAG = 0"),
+        enum_with(header, "ROYALE_GULAG_EVENT_FIGHT"), structure(header, "royale_gulag_event"),
+        structure(header, "royale_gulag_queue"), structure(royale, "royale_bounds"), structure(royale, "royale_gulag_arena")])
+    code = "\n".join([
+        between(gulag, "/* ---- the line and the arena", "boolean royale_gulag_spawn_point("),
+        *(function(gulag, name) for name in ("royale_gulag_player_of_slot", "royale_gulag_write_network_state",
+                                             "royale_gulag_read_network_state", "royale_gulag_take_network_state"))])
+    return ("rules.inc", rules), ("generated.inc", mutated(code, *fault) if fault else code)
+
+
+@pytest.mark.parametrize("case", CASES)
+def test_case(case):
+    status, output = run(build("royale_gulag_lane", generated()), case)
+    assert status == 0, output
+
+
+@pytest.mark.parametrize("control", NEGATIVE_CONTROLS)
+def test_negative_control(control):
+    fault, case, message = NEGATIVE_CONTROLS[control]
+    status, output = run(build("royale_gulag_lane", generated(fault)), case)
+    assert status == CHECK_FAILED, \
+        f"royale_gulag_lane with a fault ({control}) passed '{case}': the test cannot see it ({output})"
+    assert message in output, \
+        f"royale_gulag_lane with a fault ({control}) failed '{case}' at another check than {message!r}:\n{output}"

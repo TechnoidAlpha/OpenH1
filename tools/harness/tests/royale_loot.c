@@ -6,6 +6,7 @@ spot's kind drawn by its tier's rarity weights among the kinds the map has,
 the supply pods' spots, times and contents, all from the match's seed with
 the game's seeded random (seed_random_range, random_math.c). The same seed
 must give the same plan (every machine draws its own); another seed another.
+Then the rules of the game's side, and the host's tick as it asks them.
 test_royale_loot.py takes the code (generated.inc).
 */
 
@@ -17,7 +18,47 @@ test_royale_loot.py takes the code (generated.inc).
 #define NUMBEROF(array) ((long)(sizeof(array) / sizeof((array)[0])))
 #define csmemset memset
 
+struct player_datum { long unit_index; };
+struct data_iterator { long datum_index; };
+
 #include "generated.inc"
+
+/* ---------- the host's tick, its sweeps counted */
+static struct { boolean started, placed; } royale_loot;
+static enum royale_phase fake_phase;
+static long fake_phase_time, fake_sweeps;
+static short fake_guards;
+static struct data_array *player_data;
+
+static boolean network_game_distributed_client(void) { return FALSE; }
+static boolean royale_active(void) { return TRUE; }
+static enum royale_phase royale_phase(void) { return fake_phase; }
+static long royale_phase_time(void) { return fake_phase_time; }
+static long royale_seconds_to_ticks(real seconds) { return (long)(seconds * 30.0f); }
+static short glassed_ai_covenant_units(long const **units) { *units = NULL; return fake_guards; }
+static void data_iterator_new(struct data_iterator *iterator, struct data_array *data) { }
+static void *data_iterator_next(struct data_iterator *iterator) { return NULL; }
+static void royale_loot_note_held(void) { }
+static void royale_loot_purge(void) { fake_sweeps++; }
+static void royale_loot_place_ground(void) { }
+static void royale_loot_give_kit(long player_index) { }
+static void royale_loot_pods_tick(void) { }
+
+#include "tick.inc"
+
+/* the sweeps of one tick, the ground loot placed or not */
+static long swept(boolean placed, enum royale_phase phase, long phase_time, short guards)
+{
+	royale_loot.started = TRUE;
+	royale_loot.placed = placed;
+	fake_phase = phase;
+	fake_phase_time = phase_time;
+	fake_guards = guards;
+	fake_sweeps = 0;
+	royale_loot_tick();
+	CHECK(royale_loot.placed, "the ground loot not placed");
+	return fake_sweeps;
+}
 
 /* b30's kinds: no shotgun, sniper rifle or fuel rod gun */
 static unsigned long const b30 = (1UL << NUMBER_OF_ROYALE_LOOT_KINDS) - 1 &
@@ -244,6 +285,30 @@ int main(int argc, char **argv)
 		CHECK(royale_loot_purge_spares(22, placed, 2, held, 3, kits, 1), "a real drop swept");
 		CHECK(!royale_loot_purge_spares(40, placed, 2, held, 3, kits, 1), "the map's own spared");
 		CHECK(!royale_loot_purge_spares(31, placed, 2, held, 3, kits, 1), "a loose kit pistol spared");
+		return 0;
+	}
+	/* the sweep's times: before the ground loot, then each second of the
+	lobby and the drop, until a Glassed game's guards are out: what one of
+	them drops while others still land stays */
+	CASE("sweep-clock")
+	{
+		short phase;
+		long tick;
+
+		for (phase = ROYALE_PHASE_LOBBY; phase <= ROYALE_PHASE_RESULTS; phase++)
+			CHECK(swept(FALSE, phase, 7, 0) == 1, "phase %d: the map's own left under the ground loot", phase);
+		CHECK(swept(FALSE, ROYALE_PHASE_LOBBY, 0, 0) == 1, "the map's own left under the ground loot of a held lobby");
+		CHECK(!swept(TRUE, ROYALE_PHASE_LOBBY, 0, 0), "swept each tick of a lobby held at 0");
+		CHECK(swept(TRUE, ROYALE_PHASE_LOBBY, 30, 0) == 1, "a second of the lobby not swept");
+		CHECK(!swept(TRUE, ROYALE_PHASE_LOBBY, 31, 0), "the lobby swept between seconds");
+		/* (the drop's first tick: the guards come after it) */
+		CHECK(swept(TRUE, ROYALE_PHASE_INSERTION, 0, 0) == 1, "the drop's first tick not swept");
+		CHECK(swept(TRUE, ROYALE_PHASE_INSERTION, 60, 0) == 1, "a second of a drop with no guards not swept");
+		CHECK(!swept(TRUE, ROYALE_PHASE_INSERTION, 61, 0), "the drop swept between seconds");
+		for (tick = 1; tick <= 120 * 30; tick++)
+			CHECK(!swept(TRUE, ROYALE_PHASE_INSERTION, tick, 24), "a guard's drop swept at tick %ld of the drop", tick);
+		for (phase = ROYALE_PHASE_PLAY; phase <= ROYALE_PHASE_RESULTS; phase++)
+			CHECK(!swept(TRUE, phase, 60, 0), "phase %d swept", phase);
 		return 0;
 	}
 	/* the boss's prize: always something, never a health pack, of each tier,

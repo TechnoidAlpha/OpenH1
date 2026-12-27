@@ -11,9 +11,10 @@ fonts and the director's cameras, as a campaign cutscene would be:
   from that moment.
 - The victory: the first seconds of the results, the camera orbiting the
   winning squad, VICTORY for them and DEFEAT with the place for the rest
-  (Glassed's draw: about where the last of the drawn squads fell, DRAW for
-  them and their names; Glassed's lone squad taken by the fire: about where
-  it fell, CINEMA_NONE_LEFT_LINE, no place and no names).
+  (Glassed's winner waiting in the gulag's line, with no unit: about where
+  they last stood; its draw: about where the last of the drawn squads fell,
+  DRAW for them and their names; its lone squad taken by the fire: about
+  where it fell, CINEMA_NONE_LEFT_LINE, no place and no names).
 - The carnage report: the rest of the results, every squad by its place
   with its players and kills, in the look of Halo's postgame carnage report.
 - The Pelicans' bay lit while it carries its squads, so the riders read.
@@ -115,9 +116,9 @@ static struct
 {
 	struct royale_map_config const *config;
 	long pelican_definition; /* NONE, or not looked up (-2) */
-	/* (Glassed's, for a draw's orbit) where each player's unit stood alive
-	last, by its slot, and the match tick then (0: never seen); the victory
-	screen's log line written */
+	/* (Glassed's, for the orbit of a draw, or of a winner with no unit)
+	where each player's unit stood alive last, by its slot, and the match
+	tick then (0: never seen); the victory screen's log line written */
 	real_point3d last_alive[ROYALE_MAXIMUM_PLAYERS * 2];
 	long last_alive_tick[ROYALE_MAXIMUM_PLAYERS * 2];
 	boolean victory_logged;
@@ -189,21 +190,16 @@ static boolean cinema_winners_focus(
 	return TRUE;
 }
 
-/* (Glassed's draw) where the last of the first drawn squad fell (or of the
-lone squad the fire took): the place its player seen alive last stood then,
-as this machine saw it (the units' own places, kept each tick by
+/* (Glassed's) where the player of a squad seen alive last stood then, as
+this machine saw it (the units' own places, kept each tick by
 royale_cinema_tick), FALSE if none was seen */
-static boolean cinema_draw_focus(
+static boolean cinema_squad_last_focus(
+	short squad,
 	real_point3d *focus)
 {
-	short squad;
 	short seat;
 	long latest = 0;
 
-	for (squad = 0; squad < royale_squad_count() && !royale_squad_drew(squad) && !royale_round_none_left(); squad++)
-		;
-	if (squad >= royale_squad_count())
-		return FALSE;
 	for (seat = 0; seat < ROYALE_SQUAD_SIZE; seat++)
 	{
 		long player_index = royale_squad_member(squad, seat);
@@ -217,15 +213,35 @@ static boolean cinema_draw_focus(
 	return latest > 0;
 }
 
+/* (Glassed's draw) where the last of the first drawn squad fell (or of the
+lone squad the fire took) */
+static boolean cinema_draw_focus(
+	real_point3d *focus)
+{
+	short squad;
+
+	for (squad = 0; squad < royale_squad_count() && !royale_squad_drew(squad) && !royale_round_none_left(); squad++)
+		;
+	if (squad >= royale_squad_count())
+		return FALSE;
+	return cinema_squad_last_focus(squad, focus);
+}
+
 /* the victory orbit's focus: the winning squad's (cinema_winners_focus), or
-in Glassed's draw (or its lone squad's end) where the last player fell
-(cinema_draw_focus) */
+in Glassed, with none of them standing, where they last stood
+(cinema_squad_last_focus), and in its draw (or its lone squad's end) where
+the last player fell (cinema_draw_focus) */
 static boolean cinema_victory_focus(
 	real_point3d *focus)
 {
 	if (cinema_winners_focus(focus))
 		return TRUE;
-	return royale_glassed() && (royale_round_drawn() || royale_round_none_left()) && cinema_draw_focus(focus);
+	if (!royale_glassed())
+		return FALSE;
+	/* (the winner waits in the gulag's line, with no unit) */
+	if (royale_winning_squad() != NONE)
+		return cinema_squad_last_focus(royale_winning_squad(), focus);
+	return (royale_round_drawn() || royale_round_none_left()) && cinema_draw_focus(focus);
 }
 
 static boolean cinema_bounds_valid(
@@ -1325,8 +1341,9 @@ void royale_cinema_reset(
 	cinema.victory_logged = FALSE;
 }
 
-/* (Glassed's) where each player stands alive, for a draw's orbit, and a
-line in the log as the victory screen starts (a headless game draws none) */
+/* (Glassed's) where each player stands alive, for the orbit of a draw or of
+a winner with no unit, and a line in the log as the victory screen starts (a
+headless game draws none) */
 void royale_cinema_tick(
 	void)
 {
