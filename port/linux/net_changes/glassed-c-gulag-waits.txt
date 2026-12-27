@@ -1,5 +1,0 @@
-a Glassed game's Royale network state carries, after the boss's bytes and
-before the clock, the gulag's waiting players who have nobody to fight: their
-count, 2 at most, then for each their slot and the match tick their wait ends
-(royale_gulag.c's royale_gulag_waits_write), so every machine counts the same
-wait down; an older machine refuses the state

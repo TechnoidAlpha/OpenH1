@@ -105,7 +105,7 @@ takes it for a newer version and does not join. Raise it with any change to
 what a Standard game's machines send each other, and with every raise of
 HALO_PORT_NETWORK_VERSION: HALO_PORT_STANDARD_BASE_VERSION is the network
 version it was last raised for, and the build fails until they agree. */
-#define HALO_PORT_STANDARD_NETWORK_VERSION 50
+#define HALO_PORT_STANDARD_NETWORK_VERSION 51
 /* (1: the rate agreed; 2: the players' sub-steps sent, network_substeps.c;
 3: OpenCE players in the game, network_standard.c's mixed games; 4: a
 player moved to the other team by the host, network_host_controls.c; 5:
@@ -248,7 +248,20 @@ to a gulag fighter's, a spectator's or a player out's, and takes none from a
 player not in the fight; an older machine refuses them; 50: a Duel game's
 state carries its rounds, its line and their clock after Slayer's (duel.c's
 duel_write_network_state), so a client's players read Duel's lines of the HUD;
-an older machine refuses the state.
+an older machine refuses the state; 51: a Glassed island file may have a
+[fire] table (royale_config.c's royale_config_set_fire: the host's fire deals
+a player more the longer they stay in it, and less for a while after a
+return), which joins the map config's hash after the boss when the file has
+one, so a machine whose file differs is told; nothing new is sent for it; the
+first of the boss's 22 bytes in a Glassed game's Royale network state gains a
+bit, 2, for its prize once taken (glassed_ai.c's
+glassed_ai_write_network_state), so a machine that joins after the prize was
+picked up and dropped marks none on its map; an older machine refuses the
+byte; a Glassed game's Royale network state carries, after the boss's bytes
+and before the clock, the gulag's waiting players who have nobody to fight:
+their count, 2 at most, then for each their slot and the match tick their wait
+ends (royale_gulag.c's royale_gulag_waits_write), so every machine counts the
+same wait down; an older machine refuses the state.
 Legacy games, and what an OpenCE machine sees, are unchanged) */
 #define HALO_PORT_STANDARD_BASE_VERSION 44
 #define HALO_PORT_STANDARD_VERSION_BIT 0x8000
