@@ -1,6 +1,7 @@
 """The real fire on the players of a Glassed game (port/linux/game/royale_beam.c): it takes more the longer a player
 stays in it, by the shipped island file's [fire] table, holds for a while outside and then cools, is cleared by a
-death, a leave or a new player in the slot, and is the stage's alone from the last surge on; each player's own, on the
+death, a leave or a new player in the slot, is lighter for a player just back from the GULAG or by a beacon until
+they hurt a player of another squad, and is the stage's alone from the last surge on; each player's own, on the
 host alone, never in the stage's numbers the rest reads, and with no table the same sums as before."""
 
 import re
@@ -12,7 +13,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from harness import CHECK_FAILED, build, enum_with, function, mutated, read, run, structure  # noqa: E402
 
-CASES = ["build-up", "build-in-and-out", "build-last-surge", "build-cleared", "each-their-own", "who-burns",
+CASES = ["build-up", "build-in-and-out", "build-just-back", "build-back-hurt", "build-last-surge", "build-cleared", "each-their-own", "who-burns",
          "host-only", "plain-status", "royale-as-before"]
 
 # the code taken apart, and the case that must catch each fault
@@ -35,6 +36,24 @@ NEGATIVE_CONTROLS = {
     # the hold counted once, not again after a touch
     "hold-not-restarted": (("\t\tburn->outside = 0;\n\t\tif (burn->inside < fire->top_ticks)",
                             "\t\tif (burn->inside < fire->top_ticks)"), "build-in-and-out"),
+    "back-never": (("burn->back = fire->back_ticks;", "burn->back = 0;"), "build-just-back"),
+    # its time run while still aboard or falling
+    "back-from-the-call": (("if (burn->back > 0 && (state == ROYALE_PLAYER_ALIVE || state == ROYALE_PLAYER_DOWNED))",
+                            "if (burn->back > 0)"), "build-just-back"),
+    "back-for-ever": (("\t\tburn->back--;\n", ""), "build-just-back"),
+    "back-on-first-drop": (("burn->state == ROYALE_PLAYER_SPECTATING) &&",
+                            "burn->state == ROYALE_PLAYER_SPECTATING || burn->state == ROYALE_PLAYER_NONE) &&"),
+                           "build-just-back"),
+    "back-gulag-only": ((" || burn->state == ROYALE_PLAYER_SPECTATING) &&", ") &&"), "build-just-back"),
+    "back-hurt-ignored": (("royale_beam_burns[slot].back = 0;", ""), "build-back-hurt"),
+    "back-mate-ends-it": ((" || royale_glassed_mates(attacker, victim))", ")"), "build-back-hurt"),
+    "back-self-ends-it": ((" || attacker == victim", ""), "build-back-hurt"),
+    # armed again by the step from the Pelican to the fall
+    "back-armed-again-in-the-air": (("burn->state == ROYALE_PLAYER_SPECTATING) &&",
+                                     "burn->state == ROYALE_PLAYER_SPECTATING || "
+                                     "burn->state == ROYALE_PLAYER_IN_PELICAN) &&"), "build-back-hurt"),
+    # a returner still lighter in the last surge
+    "last-surge-halves-back": (("\tif (flat)\n\t\tburn->back = 0;\n", ""), "build-last-surge"),
     # still building in the last surge
     "last-surge-builds": (("flat ? 1.0f : royale_beam_build_share(", "royale_beam_build_share("), "build-last-surge"),
     # the check over once the sweep is done
@@ -60,7 +79,8 @@ NEGATIVE_CONTROLS = {
 }
 
 FUNCTIONS = ["royale_beam_fire_set", "royale_beam_state_burns", "royale_beam_build_share", "royale_beam_burn_flat",
-             "royale_beam_burn_step", "royale_beam_burn_tick", "royale_beam_hit", "royale_beam_damage_tick"]
+             "royale_beam_burn_step", "royale_beam_back_over", "royale_beam_burn_tick", "royale_beam_hit",
+             "royale_beam_damage_tick", "royale_beam_player_hurt"]
 
 
 def shipped_fire():
@@ -118,6 +138,39 @@ def wiring(beam):
     if "\troyale_beam_burn_tick();\n\troyale_beam_damage_tick();\n" not in tick:
         found.append("the count is not moved before the damage is dealt")
     return found
+
+
+def hits_told(royale):
+    """Royale's hook for a player's hit on a player: [] if the engine has it and it tells both."""
+    found = []
+    if "royale.engine.player_damaged_player = royale_player_damaged_player;" not in \
+            function(royale, "royale_engine_get"):
+        found.append("the engine is not given the hook")
+    hook = function(royale, "royale_player_damaged_player")
+    if "royale.slayer.player_damaged_player(damaging_player_index, dead_player_index, damage_type);" not in hook:
+        found.append("Slayer's own is not called")
+    if "royale_beam_player_hurt(damaging_player_index, dead_player_index);" not in hook:
+        found.append("the fire is not told")
+    return found
+
+
+def test_the_fire_is_told_of_hits():
+    assert hits_told(read("port/linux/game/royale.c")) == []
+
+
+HOOK_CONTROLS = {
+    "hook-not-set": ("\troyale.engine.player_damaged_player = royale_player_damaged_player;\n", ""),
+    "hook-skips-slayer": ("royale.slayer.player_damaged_player(damaging_player_index", "(void)(damaging_player_index"),
+    "hook-not-told": ("\troyale_beam_player_hurt(damaging_player_index, dead_player_index);\n", ""),
+    "hook-told-backwards": ("\troyale_beam_player_hurt(damaging_player_index, dead_player_index);",
+                            "\troyale_beam_player_hurt(dead_player_index, damaging_player_index);"),
+}
+
+
+@pytest.mark.parametrize("control", HOOK_CONTROLS)
+def test_hook_control(control):
+    royale = read("port/linux/game/royale.c")
+    assert hits_told(mutated(royale, *HOOK_CONTROLS[control])), f"a fault ({control}) went unseen"
 
 
 def test_the_beam_counts_the_fire():

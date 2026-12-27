@@ -69,6 +69,12 @@ static boolean royale_glassed(void) { return TRUE; }
 static long royale_match_time(void) { return royale_beam.ticks; }
 static long royale_beam_last_surge_start(void) { return LAST_SURGE; }
 static enum royale_player_state royale_player_state(long index) { return states[DATUM_INDEX_TO_ABSOLUTE_INDEX(index)]; }
+static struct player_datum *player_try_and_get(long index) { return &players[DATUM_INDEX_TO_ABSOLUTE_INDEX(index)]; }
+/* (the test's) squads of two: slots 0 and 1, 2 and 3 ... */
+static boolean royale_glassed_mates(long index, long other)
+{
+	return index != other && DATUM_INDEX_TO_ABSOLUTE_INDEX(index) / 2 == DATUM_INDEX_TO_ABSOLUTE_INDEX(other) / 2;
+}
 
 static void platform_log(char const *format, ...)
 {
@@ -182,6 +188,12 @@ static real share_of(long slot)
 	return royale_beam_burns[slot].share;
 }
 
+/* the share the fire took as a share of what the time in it alone gives */
+static real lighter(long slot)
+{
+	return share_of(slot) / royale_beam_build_share(&royale_beam.fire, royale_beam_burns[slot].heat);
+}
+
 /* the fire's damage to a slot, in seconds of the stage's */
 static double seconds_of(long slot)
 {
@@ -222,7 +234,7 @@ int main(int argc, char **argv)
 		}
 		CHECK(near(ticks / 30.0, 24.7, 0.05), "a full player dead after %.2f s", ticks / 30.0);
 		CHECK(strstr(log_text, "slot 0 in the fire, sweep tick 0\n"), "%s", log_text);
-		CHECK(strstr(log_text, "slot 0 burnt at share 2.0000 after 600 ticks in the fire, sweep tick 740\n"), "%s",
+		CHECK(strstr(log_text, "slot 0 burnt at share 2.0000 after 600 ticks in the fire, sweep tick 740, 0 lighter ticks left\n"), "%s",
 			log_text);
 		return 0;
 	}
@@ -267,6 +279,111 @@ int main(int argc, char **argv)
 		CHECK(royale_beam_burns[0].inside == 31, "a touch starts the hold again: %ld", royale_beam_burns[0].inside);
 		return 0;
 	}
+	CASE("build-just-back")
+	{
+		static enum royale_player_state const from[] =
+			{ ROYALE_PLAYER_GULAG, ROYALE_PLAYER_SPECTATING, ROYALE_PLAYER_GULAG };
+		/* (by Pelican and fall, the same from a beacon; and dropped at once) */
+		static short const aboard[] = { 100, 100, 0 };
+		short way;
+		long tick;
+
+		for (way = 0; way < 3; way++)
+		{
+			long light = 0;
+
+			world();
+			join(0, 1, TRUE);
+			units[0].object.body_vitality = 1.0f;
+			units[0].object.shield_vitality = 0.5f;
+			run_ticks(600);
+			states[0] = from[way];
+			run_ticks(30);
+			if (aboard[way])
+			{
+				states[0] = ROYALE_PLAYER_IN_PELICAN;
+				run_ticks(aboard[way]);
+			}
+			states[0] = ROYALE_PLAYER_FALLING;
+			run_ticks(100);
+			CHECK(royale_beam_burns[0].back == 300, "way %d: the time run in the air, %ld left", way,
+				royale_beam_burns[0].back);
+			states[0] = ROYALE_PLAYER_ALIVE;
+			for (tick = 0; tick < 600; tick++)
+			{
+				run_ticks(1);
+				if (near(lighter(0), 0.5, 1e-5))
+				{
+					CHECK(tick == light, "way %d: lighter again at tick %ld", way, tick);
+					light++;
+				}
+				else
+					CHECK(near(lighter(0), 1.0, 1e-5), "way %d, tick %ld: %.3f", way, tick, lighter(0));
+			}
+			CHECK(light == 300, "way %d: lighter for %ld ticks from standing", way, light);
+			CHECK(royale_beam_burns[0].inside == 600, "way %d: the count %ld", way, royale_beam_burns[0].inside);
+			CHECK(strstr(log_text, "slot 0 just back"), "%s", log_text);
+			CHECK(strstr(log_text, "lighter fire over (time), health 1.000, shields 0.500"), "%s", log_text);
+		}
+		/* (lands in the fire: half of half) */
+		world();
+		join(0, 1, TRUE);
+		states[0] = ROYALE_PLAYER_GULAG;
+		run_ticks(1);
+		states[0] = ROYALE_PLAYER_ALIVE;
+		run_ticks(1);
+		CHECK(share_of(0) == 0.25f, "a returner's first tick: %.3f", share_of(0));
+		/* (the first drop: nothing of it) */
+		world();
+		join(0, 1, TRUE);
+		states[0] = ROYALE_PLAYER_IN_PELICAN;
+		run_ticks(100);
+		states[0] = ROYALE_PLAYER_FALLING;
+		run_ticks(100);
+		states[0] = ROYALE_PLAYER_ALIVE;
+		run_ticks(1);
+		CHECK(near(lighter(0), 1.0, 1e-5), "the first drop: %.3f", lighter(0));
+		CHECK(!strstr(log_text, "just back"), "%s", log_text);
+		return 0;
+	}
+	CASE("build-back-hurt")
+	{
+		world();
+		join(0, 1, TRUE);
+		join(1, 1, FALSE);
+		join(2, 1, FALSE);
+		states[0] = ROYALE_PLAYER_GULAG;
+		run_ticks(1);
+		states[0] = ROYALE_PLAYER_ALIVE;
+		run_ticks(30);
+		royale_beam_player_hurt(ids[0], ids[0]);
+		run_ticks(1);
+		CHECK(near(lighter(0), 0.5, 1e-5), "%s", "their own hurt ended it");
+		royale_beam_player_hurt(ids[0], ids[1]);
+		run_ticks(1);
+		CHECK(near(lighter(0), 0.5, 1e-5), "%s", "a squad-mate's hurt ended it");
+		royale_beam_player_hurt(ids[2], ids[0]);
+		royale_beam_player_hurt(NONE, ids[0]);
+		run_ticks(1);
+		CHECK(near(lighter(0), 0.5, 1e-5), "%s", "being hurt ended it");
+		CHECK(!strstr(log_text, "lighter fire over"), "%s", log_text);
+		royale_beam_player_hurt(ids[0], ids[2]);
+		run_ticks(1);
+		CHECK(near(lighter(0), 1.0, 1e-5), "after a hit on another squad: %.3f", lighter(0));
+		CHECK(strstr(log_text, "slot 0's lighter fire over (they hurt another squad)"), "%s", log_text);
+		/* a hit from the Pelican: they land with none */
+		states[0] = ROYALE_PLAYER_SPECTATING;
+		run_ticks(1);
+		states[0] = ROYALE_PLAYER_IN_PELICAN;
+		run_ticks(10);
+		royale_beam_player_hurt(ids[0], ids[2]);
+		states[0] = ROYALE_PLAYER_FALLING;
+		run_ticks(10);
+		states[0] = ROYALE_PLAYER_ALIVE;
+		run_ticks(1);
+		CHECK(near(lighter(0), 1.0, 1e-5), "hit while aboard: %.3f", lighter(0));
+		return 0;
+	}
 	CASE("build-last-surge")
 	{
 		static long const tick[] = { LAST_SURGE, 13499, 13500, 20000 };
@@ -286,6 +403,23 @@ int main(int argc, char **argv)
 			CHECK(share_of(0) == 1.0f, "hot, at sweep tick %ld: %.3f", tick[index], share_of(0));
 			CHECK(share_of(1) == 1.0f, "cold, at sweep tick %ld: %.3f", tick[index], share_of(1));
 		}
+		/* (just back: before the last surge and in it) */
+		world();
+		join(0, 1, TRUE);
+		states[0] = ROYALE_PLAYER_GULAG;
+		royale_beam.ticks = LAST_SURGE - 100;
+		run_ticks(1);
+		states[0] = ROYALE_PLAYER_ALIVE;
+		run_ticks(1);
+		CHECK(share_of(0) == 0.25f, "just back before 6:45: %.3f", share_of(0));
+		royale_beam.ticks = LAST_SURGE;
+		run_ticks(1);
+		CHECK(share_of(0) == 1.0f, "and as it comes: %.3f", share_of(0));
+		states[0] = ROYALE_PLAYER_SPECTATING;
+		run_ticks(1);
+		states[0] = ROYALE_PLAYER_ALIVE;
+		run_ticks(1);
+		CHECK(share_of(0) == 1.0f, "back after 6:45: %.3f", share_of(0));
 		return 0;
 	}
 	CASE("build-cleared")

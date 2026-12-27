@@ -20,7 +20,8 @@ gulag's, nor those in a Pelican. Glassed's own Covenant and Marines burn at
 the same rate, the Hunters much more slowly, each hit once a second
 (royale_beam_burn_unit, asked by glassed_ai.c). (Glassed's) A player takes
 more the longer they stay in it (the island file's [fire] table), until the
-last surge; the AI does not.
+last surge; the AI does not. A player just back from the GULAG or by a
+beacon takes less for a while, until they hurt a player of another squad.
 
 What is seen and heard (each machine's own, nothing simulated):
 - columns of energy at the front, from the ground to far up the sky, drawn
@@ -639,6 +640,8 @@ struct royale_beam_fire
 	long rise_ticks;
 	long top_ticks;
 	long cool_ticks;
+	real back_share;
+	long back_ticks;
 };
 
 /* each slot's time in the fire, on every machine (only the host deals by
@@ -651,6 +654,7 @@ struct royale_beam_burn
 	long outside; /* ticks since they were last in it */
 	long heat; /* the count the last tick's share was taken from */
 	real share; /* the last tick's, of the stage's damage */
+	long back; /* just back: ticks of the lighter fire left */
 };
 
 static struct
@@ -808,6 +812,8 @@ static void royale_beam_fire_set(
 	fire->rise_ticks = (long)(file->rise_seconds * ticks_per_second + 0.5f);
 	fire->top_ticks = (long)(file->top_seconds * ticks_per_second + 0.5f);
 	fire->cool_ticks = (long)(file->cool_seconds * ticks_per_second + 0.5f);
+	fire->back_share = file->back_share;
+	fire->back_ticks = (long)(file->back_seconds * ticks_per_second + 0.5f);
 }
 
 void royale_beam_start(
@@ -1363,7 +1369,8 @@ static boolean royale_beam_burn_flat(
 /* one player's tick of the fire: the share of the stage's damage they take
 on it, by the count before this tick is added, then the count moved: up in
 the fire; out of it held for a while, then down a tick a tick. One out of
-the fight starts cold */
+the fight starts cold. One back from the GULAG or by a beacon takes less for
+a while, counted from when they stand on the island */
 static real royale_beam_burn_step(
 	struct royale_beam_fire const *fire,
 	struct royale_beam_burn *burn,
@@ -1373,15 +1380,28 @@ static real royale_beam_burn_step(
 {
 	real share;
 
+	if ((burn->state == ROYALE_PLAYER_GULAG || burn->state == ROYALE_PLAYER_SPECTATING) &&
+		(state == ROYALE_PLAYER_IN_PELICAN || state == ROYALE_PLAYER_FALLING || state == ROYALE_PLAYER_ALIVE))
+	{
+		burn->back = fire->back_ticks;
+	}
 	burn->state = (short)state;
 	if (state != ROYALE_PLAYER_ALIVE && state != ROYALE_PLAYER_DOWNED && state != ROYALE_PLAYER_IN_PELICAN &&
 		state != ROYALE_PLAYER_FALLING)
 	{
 		burn->inside = 0;
 		burn->outside = 0;
+		burn->back = 0;
 	}
+	if (flat)
+		burn->back = 0;
 	burn->heat = burn->inside;
 	share = flat ? 1.0f : royale_beam_build_share(fire, burn->inside);
+	if (burn->back > 0 && (state == ROYALE_PLAYER_ALIVE || state == ROYALE_PLAYER_DOWNED))
+	{
+		share *= fire->back_share;
+		burn->back--;
+	}
 	if (inside)
 	{
 		burn->outside = 0;
@@ -1394,6 +1414,19 @@ static real royale_beam_burn_step(
 	}
 	burn->share = share;
 	return share;
+}
+
+/* (the host's) a returner's lighter fire has ended, with what is left of
+them */
+static void royale_beam_back_over(
+	long slot,
+	long unit_index,
+	char const *why)
+{
+	struct unit_datum *unit = unit_index == NONE ? NULL : (struct unit_datum *)unit_try_and_get(unit_index);
+
+	platform_log("royale beam: slot %ld's lighter fire over (%s), health %.3f, shields %.3f, sweep tick %ld", slot, why,
+		unit ? unit->object.body_vitality : 0.0f, unit ? unit->object.shield_vitality : 0.0f, royale_beam.ticks);
 }
 
 /* every machine's: each slot's count moved a tick, one with no player
@@ -1419,6 +1452,7 @@ static void royale_beam_burn_tick(
 		real_point3d position;
 		boolean inside = FALSE;
 		long before;
+		long before_back;
 
 		slot = DATUM_INDEX_TO_ABSOLUTE_INDEX(iterator.datum_index);
 		if (!VALID_INDEX(slot, ROYALE_MAXIMUM_PLAYERS))
@@ -1438,6 +1472,7 @@ static void royale_beam_burn_tick(
 			inside = royale_beam_depth(&position) > 0.0f;
 		}
 		before = burn->inside;
+		before_back = burn->back;
 		royale_beam_burn_step(&royale_beam.fire, burn, state, inside, flat);
 		if (network_game_distributed_client())
 			continue;
@@ -1445,6 +1480,10 @@ static void royale_beam_burn_tick(
 			platform_log("royale beam: slot %ld in the fire, sweep tick %ld", slot, royale_beam.ticks);
 		else if (before > 0 && burn->inside == 0 && royale_beam_state_burns(state))
 			platform_log("royale beam: slot %ld cooled, sweep tick %ld", slot, royale_beam.ticks);
+		if (before_back == 0 && burn->back > 0)
+			platform_log("royale beam: slot %ld just back, the fire lighter for them, sweep tick %ld", slot, royale_beam.ticks);
+		else if (before_back > 0 && burn->back == 0 && !flat && royale_beam_state_burns(state))
+			royale_beam_back_over(slot, player->unit_index, "time");
 	}
 	for (slot = 0; slot < ROYALE_MAXIMUM_PLAYERS; slot++)
 	{
@@ -1530,12 +1569,32 @@ static void royale_beam_damage_tick(
 					slot, position.x, position.y, royale_match_time(), royale_beam.status.front);
 				if (royale_beam.fire.on)
 				{
-					platform_log("royale beam: slot %ld burnt at share %.4f after %ld ticks in the fire, sweep tick %ld",
-						slot, royale_beam_burns[slot].share, royale_beam_burns[slot].heat, royale_beam.ticks);
+					platform_log("royale beam: slot %ld burnt at share %.4f after %ld ticks in the fire, sweep tick %ld, "
+						"%ld lighter ticks left", slot, royale_beam_burns[slot].share, royale_beam_burns[slot].heat,
+						royale_beam.ticks, royale_beam_burns[slot].back);
 				}
 			}
 		}
 	}
+}
+
+/* (royale.c's, the host's) one player has hurt another: a returner who hurts
+a player of another squad burns as everyone does from then */
+void royale_beam_player_hurt(
+	long attacker,
+	long victim)
+{
+	long slot = attacker == NONE ? NONE : DATUM_INDEX_TO_ABSOLUTE_INDEX(attacker);
+	struct player_datum *player;
+
+	if (!VALID_INDEX(slot, ROYALE_MAXIMUM_PLAYERS) || royale_beam_burns[slot].holder != attacker ||
+		royale_beam_burns[slot].back <= 0 || attacker == victim || royale_glassed_mates(attacker, victim))
+	{
+		return;
+	}
+	royale_beam_burns[slot].back = 0;
+	player = player_try_and_get(attacker);
+	royale_beam_back_over(slot, player ? player->unit_index : NONE, "they hurt another squad");
 }
 
 boolean royale_beam_burn_unit(
