@@ -11480,6 +11480,10 @@ void game_engine_client_respawn_countdown(
 	if (player->quit_out_of_game == TRUE ||
 		player->statistics.deaths == 0 ||
 		player->respawn_timer <= 1 ||
+		/* port: not in a Duel, where a player with no unit waits in line or
+		for the round's own countdown (duel.c); the host's count stands still
+		there too (game_engine_should_spawn_player) */
+		duel_active() ||
 		game_engine_player_is_out_of_lives(player_index) ||
 		game_engine_player_is_odd_man_out(player_index) ||
 		game_engine_globals.postgame_state == game_engine_mode_postgame_rasterize ||
