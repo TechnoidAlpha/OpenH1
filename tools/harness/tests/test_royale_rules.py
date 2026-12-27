@@ -3,7 +3,8 @@ a player with a squadmate standing, a squadmate's held revive (and only theirs, 
 bleed-out credited to the downer, the gulag asked of every death, squads placed as they go out, the endgame, the
 last squad's win and the results' end; Glassed's draw (the last squads out on the same tick share the round, Royale's
 rule unchanged; a leave, a gulag death and a lane's word in the settlement's window; the endgame from the event);
-Glassed's bring-back (only a SPECTATING slot whose squad is in the fight, in PLAY or ENDGAME, with the setting)."""
+Glassed's bring-back (only a SPECTATING slot whose squad is in the fight, in PLAY or ENDGAME, with the setting);
+a player who takes a leaver's slot after the lobby (nothing of the leaver's kept)."""
 
 import re
 import sys
@@ -12,12 +13,12 @@ from pathlib import Path
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from harness import CHECK_FAILED, build, mutated, read, run  # noqa: E402
+from harness import CHECK_FAILED, build, function, mutated, read, run  # noqa: E402
 
 CASES = ["squads", "revive", "bleed-out", "gulag", "results", "downed-rule", "lane-states", "clock", "network",
          "take", "no-downs", "solos", "solos-limit", "leave-watching", "draw-two", "draw-three",
          "draw-leave", "draw-gulag", "draw-set-state", "draw-endgame", "bring-back", "lone-squad",
-         "none-left"]
+         "none-left", "new-player", "new-player-in-fight"]
 
 # a fault in each rule, and the case that must catch it
 NEGATIVE_CONTROLS = {
@@ -158,11 +159,28 @@ NEGATIVE_CONTROLS = {
                              "return rules->winner == SLOT_NONE && "), "none-left"),
 }
 
+# a fault in royale_rules_new_player alone (its lines are other functions' too), and the case that must catch it
+NEW_PLAYER_CONTROLS = {
+    # the leaver's squad kept: a win of a round never played
+    "squad-kept": (("\tentry->squad = SLOT_NONE;\n", ""), "new-player"),
+    "kills-kept": (("\tentry->kills = 0;\n", ""), "new-player"),
+    "gulag-kept": (("\tentry->reclaimer = ROYALE_RULES_RECLAIMER_NONE;\n", ""), "new-player"),
+    # a slot of the lobby cleared
+    "lobby-cleared": ((" || rules->phase == ROYALE_RULES_PHASE_LOBBY", ""), "new-player"),
+    # the squad not counted without its leaver: their mate waits for good
+    "not-left-first": (("\troyale_rules_leave(rules, settings, slot, NULL);\n", ""), "new-player-in-fight"),
+    # the leaver's down the new player's kill
+    "downer-kept": (("\t\t\trules->slots[other].downed_by = SLOT_NONE;\n", "\t\t\t;\n"), "new-player-in-fight"),
+}
 
-def generated(fault=None):
+
+def generated(fault=None, name=None):
     header = read("port/linux/game/royale_rules.h")
     body = re.sub(r'^#include "(royale_rules|cseries)\.h"$', "", read("port/linux/game/royale_rules.c"), flags=re.M)
-    if fault:
+    if fault and name:
+        text = function(body, name)
+        body = body.replace(text, mutated(text, *fault))
+    elif fault:
         body = mutated(body, *fault)
     return (("royale_rules.inc", header + "\n" + body),)
 
@@ -177,5 +195,13 @@ def test_case(case):
 def test_negative_control(control):
     fault, case = NEGATIVE_CONTROLS[control]
     status, output = run(build("royale_rules", generated(fault)), case)
+    assert status == CHECK_FAILED, \
+        f"royale_rules with a fault ({control}) passed '{case}': the test cannot see it"
+
+
+@pytest.mark.parametrize("control", NEW_PLAYER_CONTROLS)
+def test_new_player_negative_control(control):
+    fault, case = NEW_PLAYER_CONTROLS[control]
+    status, output = run(build("royale_rules", generated(fault, "royale_rules_new_player")), case)
     assert status == CHECK_FAILED, \
         f"royale_rules with a fault ({control}) passed '{case}': the test cannot see it"

@@ -496,6 +496,8 @@ void p2p_set_game_bots(int count);
 long game_engine_network_player_score(long player_index);
 #include "network_standard.h" /* port: port/linux/game/network_standard.c */
 #include "glassed_island.h" /* port: port/linux/game/glassed_island.c */
+#include "royale.h" /* port: port/linux/game/royale.c */
+#include "duel.h" /* port: port/linux/game/duel.c */
 #include "network_party.h" /* port: port/linux/game/network_party.c */
 
 /* ---------- constants */
@@ -1978,15 +1980,14 @@ static void network_game_server_list(
 		(int)network_standard_server_rate(state == _network_game_server_state_pregame && !in_progress));
 }
 
-/* port: a bot's score in the game in progress (game_engine.c's), 0 for none */
-static long network_game_server_port_bot_score(
+/* port: a bot's player (its datum) in the game in progress, NONE for none */
+static long network_game_server_port_bot_player(
 	struct network_player const *player)
 {
 	long *player_list = machine_get_player_list(player->machine_index);
-	long player_index = player_list && VALID_INDEX(player->controller_index, MAXIMUM_LOCAL_PLAYERS) ?
-		player_list[player->controller_index] : NONE;
 
-	return player_index != NONE ? game_engine_network_player_score(player_index) : 0;
+	return player_list && VALID_INDEX(player->controller_index, MAXIMUM_LOCAL_PLAYERS) ?
+		player_list[player->controller_index] : NONE;
 }
 
 /* port: the bots (port/linux/game/bots.c; the settings' bots.count,
@@ -2011,12 +2012,20 @@ before a player is in (the lobby's own first player).
   (and its most players), so in a network game a bot leaves as a player
   joins and comes back as one leaves, in the lobby and in the game in
   progress. A player who joins a game the bots fill takes a bot's place at
-  once (network_game_server_port_bots_make_room). Off (ADD), the bots stay,
+  once (network_game_server_port_bots_make_room). A Royale or Glassed round
+  starts with a place over the players' most for each bot it may have
+  (network_game_server_port_bots_start_room), so one who joins it to watch
+  takes no bot's place. Off (ADD), the bots stay,
   and a network game's most players are its players' alone: the game takes
   as many more as it has bots (network_game_server_port_bots_room).
 - In a game in progress, a bot leaves (one at a time: of the team with more
   players, the lowest scoring), and comes back a few seconds after a player
   left, while no player waits to join.
+- A Royale or Glassed round keeps the bots it began with (royale.c's
+  royale_bots_settled): one who joins in play only watches. Only a full game
+  gives one up then, one out of the round first (royale_bot_leave_rank). In
+  Duel, whose joiners play, one of its line goes first, and never a fighter
+  before the round is over (duel_player_in_round).
 The server browser's listing and the advertisement count the players alone
 (network_game_server_port_bots_humans), the bots apart. */
 
@@ -2105,6 +2114,33 @@ static long network_game_server_port_bots_human_maximum(
 	return network_game_server_bots.human_maximum;
 }
 
+/* a network game whose round keeps its bots (Royale, Glassed) */
+static boolean network_game_server_port_bots_round_kept(
+	struct network_game_server *server)
+{
+	short mode = game_modes_variant_mode(&server->game.variant, &server->game.variant_options);
+
+	return !network_game_is_splitscreen_local() && (mode == _game_mode_royale || mode == _game_mode_glassed);
+}
+
+/* (the start of a game, before its settings go out) a Royale or Glassed
+round the bots fill takes the most bots FILL TO can ask for over its players'
+most, so there is a place for each person who joins to watch, and no bot
+leaves for them. People are held to the players' most still
+(network_game_server_has_room_for_player), and the lobby shows that one */
+static void network_game_server_port_bots_start_room(
+	struct network_game_server *server)
+{
+	long human_maximum = network_game_server_port_bots_human_maximum(server);
+	long room;
+
+	if (!network_game_server_port_bots_round_kept(server) || !bots_make_room())
+		return;
+	room = MIN(PIN(bots_wanted_count(), 0, BOTS_MAXIMUM), MIN(bots_fill_to(), human_maximum));
+	server->game.maximum_players = (byte)MIN(human_maximum + room, MAXIMUM_NETWORK_PLAYER_COUNT);
+	network_game_server_bots.written_maximum = server->game.maximum_players;
+}
+
 /* the game's most players for that many bots: its players' and, in a network
 game whose bots do not make room for players, as many more as it has bots
 (as far as the session holds); TRUE if that changed it */
@@ -2117,6 +2153,10 @@ static boolean network_game_server_port_bots_room(
 	byte maximum = (byte)MIN(human_maximum + room, MAXIMUM_NETWORK_PLAYER_COUNT);
 	boolean changed = server->game.maximum_players != maximum;
 
+	/* (not once a Royale or Glassed round has started: each machine keeps
+	the number it was started with, and adds no player past it) */
+	if (network_game_server_port_bots_round_kept(server) && !network_game_server_lobby_is_open(server))
+		return FALSE;
 	server->game.maximum_players = maximum;
 	network_game_server_bots.written_maximum = maximum;
 	return changed;
@@ -2162,9 +2202,10 @@ static long network_game_server_port_bots_team(
 	return team_counts[1] < team_counts[0] ? 1 : 0;
 }
 
-/* the bot that leaves to make room: in a game in progress, of the team with
-more players (a team game's), and of those the one with the lowest score;
-in the lobby, the last */
+/* the bot that leaves to make room: in a game in progress, (Royale's,
+Glassed's and Duel's) one out of the round before one in it, then of the team
+with more players (a team game's), and of those the one with the lowest
+score; in the lobby, the last */
 static long network_game_server_port_bots_leaver(
 	struct network_game_server *server,
 	struct network_game_server_bots_census const *census)
@@ -2172,6 +2213,7 @@ static long network_game_server_port_bots_leaver(
 	boolean teams = server->game.variant.universal_variant.teams;
 	boolean ingame = server->state == _network_game_server_state_ingame;
 	long best_slot = NONE;
+	long best_rank = 0;
 	long best_team_size = 0;
 	long best_score = 0;
 	long bot_index;
@@ -2180,6 +2222,8 @@ static long network_game_server_port_bots_leaver(
 	{
 		long slot = census->slot_of_bot[bot_index];
 		struct network_player *player;
+		long player_index;
+		long rank;
 		long team_size;
 		long score;
 
@@ -2188,12 +2232,16 @@ static long network_game_server_port_bots_leaver(
 		if (!ingame)
 			return slot;
 		player = &server->game.players[slot];
+		player_index = network_game_server_port_bot_player(player);
+		rank = royale_bot_leave_rank(player_index) + (duel_player_in_round(player_index) ? 1 : 0);
 		team_size = teams && VALID_INDEX(player->team_index, NUMBER_OF_MULTIPLAYER_TEAMS) ?
 			census->team_counts[player->team_index] : 0;
-		score = network_game_server_port_bot_score(player);
-		if (best_slot == NONE || team_size > best_team_size || (team_size == best_team_size && score < best_score))
+		score = player_index != NONE ? game_engine_network_player_score(player_index) : 0;
+		if (best_slot == NONE || rank < best_rank || (rank == best_rank && (team_size > best_team_size ||
+			(team_size == best_team_size && score < best_score))))
 		{
 			best_slot = slot;
+			best_rank = rank;
 			best_team_size = team_size;
 			best_score = score;
 		}
@@ -2319,10 +2367,19 @@ static void network_game_server_port_bots_ingame(
 	if (census.humans < network_game_server_bots.humans)
 		network_game_server_bots.changed_time = system_milliseconds();
 	network_game_server_bots.humans = census.humans;
+	/* port: (a Royale or Glassed round keeps the bots it began with: one who
+	joins in play only watches, and a bot back in play would too. Settled in
+	the next lobby. With no player left they go, as in any game) */
+	if (census.humans > 0 && royale_bots_settled(NETWORK_GAME_PLAYER_QUIT_DELAY))
+		return;
 	if (census.bots > wanted)
 	{
 		long slot = network_game_server_port_bots_leaver(server, &census);
 
+		/* port: (not a fighter of a Duel round, which it would void: once the
+		round is over) */
+		if (slot != NONE && duel_player_in_round(network_game_server_port_bot_player(&server->game.players[slot])))
+			return;
 		if (slot != NONE && network_game_server_port_bots_leave(server, slot))
 			network_game_server_port_bots_room(server, census.bots - 1);
 		return;
@@ -2742,6 +2799,7 @@ boolean network_game_server_start_network_game(
 		A machine still downloading the map is left out of this start, and so
 		are its players: they spawn when it joins, not while it is downloading. */
 		network_game_server_hold_map_fetcher_players(server);
+		network_game_server_port_bots_start_room(server);
 		if (network_game_server_send_game_settings_to_all_machines(server, &server->game, sizeof(server->game)) &&
 			((message = create_network_game_message(
 				_message_server_begin_game,
@@ -5569,6 +5627,9 @@ static void network_game_server_port_settings_apply(
 	{
 		server->game.maximum_players = (byte)PIN(network_game_server_port_settings.maximum_players, 2,
 			MAXIMUM_NETWORK_PLAYER_COUNT);
+		/* (the host's own number, though it be the one the bots had raised
+		it to: network_game_server_port_bots_human_maximum) */
+		network_game_server_bots.written_maximum = NONE;
 	}
 }
 
@@ -5582,7 +5643,21 @@ void network_game_server_port_set_settings(
 	network_game_server_port_settings.name[NETWORK_GAME_NAME_LENGTH - 1] = 0;
 	network_game_server_port_settings.maximum_players = maximum_players;
 	if (server)
+	{
+		byte started_maximum = server->game.maximum_players;
+
 		network_game_server_port_settings_apply(server);
+		/* (a Royale or Glassed round that has started keeps the number every
+		machine was started with, its bots' places in it: the people's most
+		alone is the new one) */
+		if (network_game_server_port_bots_round_kept(server) && maximum_players > 0 &&
+			!network_game_server_lobby_is_open(server))
+		{
+			network_game_server_port_bots_human_maximum(server);
+			server->game.maximum_players = started_maximum;
+			network_game_server_bots.written_maximum = started_maximum;
+		}
+	}
 }
 
 void network_game_server_port_cooperative_won(

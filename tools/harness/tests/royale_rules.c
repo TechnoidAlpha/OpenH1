@@ -649,6 +649,129 @@ static void case_leave_watching(void)
 	}
 }
 
+/* two squads: a's kills one of the other, then leaves; another player (or
+nobody) takes a's slot; the rest of the other squad dies to a's mate */
+static void leaver_replaced(struct royale_rules_settings const *with, boolean joined, long *a, long *mate)
+{
+	long enemy;
+	long enemy_mate;
+
+	start(4, 3);
+	*a = 0;
+	*mate = royale_rules_squadmate(&rules, *a);
+	enemy = enemy_of(*a);
+	enemy_mate = royale_rules_squadmate(&rules, enemy);
+	royale_rules_died(&rules, with, enemy, *a, gulag);
+	royale_rules_tick(&rules, with, revivers, events, 1234, gulag);
+	CHECK(rules.slots[*a].kills == 1, "%d kills for the leaver", rules.slots[*a].kills);
+	rules.slots[*a].reclaimer = ROYALE_RULES_RECLAIMER_WON;
+	royale_rules_leave(&rules, with, *a, gulag);
+	royale_rules_tick(&rules, with, revivers, events, 1234, gulag);
+	if (joined)
+		royale_rules_new_player(&rules, with, *a);
+	royale_rules_tick(&rules, with, revivers, events, 1234, gulag);
+	CHECK(rules.phase < ROYALE_RULES_PHASE_RESULTS, "over before the other squad was out: phase %d", rules.phase);
+	royale_rules_died(&rules, with, enemy_mate, *mate, gulag);
+	royale_rules_tick(&rules, with, revivers, events, 1234, gulag);
+}
+
+/* a player who joins in a leaver's slot has nothing of theirs: no squad, no
+kills, no gulag; the round goes on as with nobody there, and its winner is
+the mate's squad, which the new player is not in; a client is not told of the
+slot, as of one never used; in the lobby nothing is cleared */
+static void case_new_player(void)
+{
+	struct royale_rules_settings with = settings;
+	int draws;
+
+	for (draws = 0; draws < 2; draws++)
+	{
+		static byte state[4096];
+		struct royale_rules without;
+		struct royale_rules read;
+		long size;
+		long a;
+		long mate;
+		short squad;
+
+		with.draws = draws != 0;
+		leaver_replaced(&with, FALSE, &a, &mate);
+		without = rules;
+		leaver_replaced(&with, TRUE, &a, &mate);
+		CHECK(rules.slots[a].state == ROYALE_RULES_NONE, "the new player's state %d", rules.slots[a].state);
+		CHECK(rules.slots[a].squad == SLOT_NONE, "the new player in the leaver's squad %d", rules.slots[a].squad);
+		CHECK(rules.slots[a].kills == 0, "the new player has the leaver's %d kills", rules.slots[a].kills);
+		CHECK(rules.slots[a].reclaimer == ROYALE_RULES_RECLAIMER_NONE, "the new player has the leaver's gulag");
+		CHECK(rules.phase == ROYALE_RULES_PHASE_RESULTS && rules.winner == rules.slots[mate].squad,
+			"draws %d: phase %d, winner %d, the mate's squad %d", draws, rules.phase, rules.winner,
+			rules.slots[mate].squad);
+		CHECK(rules.phase == without.phase && rules.winner == without.winner &&
+			rules.squads_alive == without.squads_alive && rules.match_time == without.match_time,
+			"draws %d: the round went otherwise for the joiner", draws);
+		for (squad = 0; squad < rules.squad_count; squad++)
+			CHECK(rules.placement[squad] == without.placement[squad], "draws %d: squad %d placed %d, not %d", draws,
+				squad, rules.placement[squad], without.placement[squad]);
+		CHECK(rules.slots[mate].kills == without.slots[mate].kills && royale_rules_squadmate(&rules, mate) == NONE,
+			"the mate's kills changed, or the new player is their squadmate");
+		size = royale_rules_write_discrete(&rules, state, sizeof(state));
+		CHECK(size > 0 && royale_rules_read_discrete(state, size, &read) == size, "the state not read");
+		CHECK(read.slots[a].state == ROYALE_RULES_NONE && read.slots[a].squad == SLOT_NONE && !read.slots[a].kills,
+			"a client told of the new player's slot");
+		CHECK(read.winner == rules.winner, "a client's winner %d", read.winner);
+	}
+	/* (the lobby: a player who takes a slot there joins as any does) */
+	royale_rules_reset(&rules);
+	royale_rules_join(&rules, 0);
+	royale_rules_new_player(&rules, &settings, 0);
+	CHECK(rules.slots[0].state == ROYALE_RULES_IN_PELICAN, "a player put out in the lobby: state %d",
+		rules.slots[0].state);
+}
+
+/* the slot filled again before its leaver was heard to go: they leave first,
+so their squad is placed and the round goes as if they had; one the leaver
+downed is nobody's kill */
+static void case_new_player_in_fight(void)
+{
+	struct royale_rules_settings with = settings;
+	int draws;
+
+	for (draws = 0; draws < 2; draws++)
+	{
+		long a = 0;
+		long mate;
+		byte squad;
+
+		with.draws = draws != 0;
+		start(4, 3);
+		mate = royale_rules_squadmate(&rules, a);
+		squad = rules.slots[a].squad;
+		royale_rules_died(&rules, &with, mate, NONE, gulag);
+		royale_rules_tick(&rules, &with, revivers, events, 1234, gulag);
+		CHECK(rules.slots[mate].state == ROYALE_RULES_SPECTATING, "the mate's state %d", rules.slots[mate].state);
+		royale_rules_new_player(&rules, &with, a);
+		royale_rules_tick(&rules, &with, revivers, events, 1234, gulag);
+		CHECK(rules.slots[a].state == ROYALE_RULES_NONE, "the new player's state %d", rules.slots[a].state);
+		CHECK(rules.slots[mate].state == ROYALE_RULES_ELIMINATED, "draws %d: the mate waits for good: state %d", draws,
+			rules.slots[mate].state);
+		CHECK(rules.placement[squad] == 2, "draws %d: the leaver's squad placed %d", draws, rules.placement[squad]);
+		CHECK(rules.phase == ROYALE_RULES_PHASE_RESULTS && rules.winner == !squad, "draws %d: phase %d, winner %d", draws,
+			rules.phase, rules.winner);
+	}
+	{
+		long a = 0;
+		long downed;
+		long slot;
+
+		start(6, 3);
+		downed = enemy_of(a);
+		CHECK(royale_rules_lethal(&rules, &settings, downed, a), "not downed");
+		royale_rules_new_player(&rules, &settings, a);
+		bleed_out(downed);
+		for (slot = 0; slot < 6; slot++)
+			CHECK(!rules.slots[slot].kills, "the leaver's down is slot %ld's kill", slot);
+	}
+}
+
 /* the lanes move only what they may: a landing never stands the downed nor
 brings back one out */
 static void case_lane_states(void)
@@ -1097,6 +1220,10 @@ int main(int argc, char **argv)
 		case_solos_limit();
 	else if (!strcmp(name, "leave-watching"))
 		case_leave_watching();
+	else if (!strcmp(name, "new-player"))
+		case_new_player();
+	else if (!strcmp(name, "new-player-in-fight"))
+		case_new_player_in_fight();
 	else if (!strcmp(name, "draw-two"))
 		case_draw_two();
 	else if (!strcmp(name, "draw-three"))

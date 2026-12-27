@@ -101,6 +101,10 @@ enum royale_player_state
 };
 
 enum royale_player_state royale_player_state(long player_index);
+/* out of the fight or never in it, once the drop has begun: one who watches
+(they may have no death to their name: a late joiner, or one put out before
+their unit came). FALSE in every other game */
+boolean royale_player_watching(long player_index);
 /* lanes move players between their own states: insertion (IN_PELICAN ->
 FALLING -> ALIVE), gulag (GULAG -> ALIVE on a win, ELIMINATED on a loss).
 Core moves ALIVE -> DOWNED -> ALIVE / GULAG / ELIMINATED. */
@@ -123,6 +127,18 @@ enum royale_reclaimer_result
 };
 
 enum royale_reclaimer_result royale_player_reclaimer(long player_index);
+
+/* ---- the bots of a round (the server's: network_server_manager.c) */
+
+/* a Royale round's bots are settled, none to leave or come: it has begun, or
+begins before one told to leave now (quit_ticks) would be gone, and drawn
+into a squad first. FALSE in every other game */
+boolean royale_bots_settled(long quit_ticks);
+/* which bot a full game gives up first, the lowest: one out for good, then one
+out whose squadmate fights on, one in the fight whose squadmate is too, the
+last of a squad, and after all of those a person's squadmates in the same
+order. 0 in every other game */
+long royale_bot_leave_rank(long player_index);
 
 /* ---- placement and kills (the results screen) */
 

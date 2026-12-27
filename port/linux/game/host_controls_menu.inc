@@ -557,6 +557,18 @@ static struct network_game *host_game(void)
 	return server ? network_game_server_get_game(server) : NULL;
 }
 
+/* the most players of the game this machine hosts: its people's, as the host
+chose it (a Royale or Glassed round in progress has its bots' places over it:
+network_server_manager.c) */
+static short host_game_most_players(struct network_game *game)
+{
+	long most = game->maximum_players;
+
+	if (royale_active())
+		network_game_server_port_bots_humans(global_network_game_server_get(), NULL, &most);
+	return (short)most;
+}
+
 /* whether the game (the lobby's, or the one played) has teams */
 static boolean host_game_teams(void)
 {
@@ -813,7 +825,7 @@ static void host_game_row_text(short row, wchar_t *label, wchar_t *value, wchar_
 		break;
 	case _host_game_maximum_players:
 		usnprintf(label, size - 1, L"MAX PLAYERS");
-		usnprintf(value, size - 1, L"%d", game ? (int)game->maximum_players : 0);
+		usnprintf(value, size - 1, L"%d", game ? (int)host_game_most_players(game) : 0);
 		usnprintf(help, size - 1, L"The most players who can be in the game (%d are in it now).",
 			game ? (int)game->player_count : 0);
 		break;
@@ -1105,9 +1117,9 @@ static void host_game_row_change(struct widget_instance *row_widget, short row, 
 			return;
 		for (index = 0; index < NUMBEROF(maximum_players); index++)
 			values[index] = maximum_players[index];
-		chosen = network_host_controls_maximum_step(values, NUMBEROF(values), game->maximum_players,
+		chosen = network_host_controls_maximum_step(values, NUMBEROF(values), host_game_most_players(game),
 			game->player_count, (short)(step ? step : 1));
-		if (chosen == game->maximum_players)
+		if (chosen == host_game_most_players(game))
 		{
 			ui_play_audio_feedback_sound(SOUND_ERROR);
 			return;

@@ -416,7 +416,8 @@ static boolean cinema_anyone_to_watch(
 /* the camera's mode: the flyover's, the orbit's, or for a player with no
 unit and no one to watch (the game's death camera would hang where the
 view last was, or over a body long gone: out of the level, nothing drawn)
-the island's overview */
+the island's overview (from the drop on for one not in the round, who joined
+while everyone is still aboard; from PLAY for the rest) */
 static enum cinema_mode cinema_camera_mode(
 	short local_player_index)
 {
@@ -427,7 +428,8 @@ static enum cinema_mode cinema_camera_mode(
 	if (mode == CINEMA_FLYOVER || mode == CINEMA_ORBIT)
 		return mode;
 	if (!player || !royale_active() || cinematic_in_progress() || !cinema_bounds_valid() ||
-		royale_phase() < ROYALE_PHASE_PLAY || player->unit_index != NONE || cinema_anyone_to_watch(player_index))
+		royale_phase() < (royale_player_state(player_index) == ROYALE_PLAYER_NONE ? ROYALE_PHASE_INSERTION : ROYALE_PHASE_PLAY) ||
+		player->unit_index != NONE || cinema_anyone_to_watch(player_index))
 	{
 		return CINEMA_NONE;
 	}

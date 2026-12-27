@@ -127,6 +127,7 @@ symbols in this file:
 #include "dead_spectate.h" /* port: port/linux/game/dead_spectate.c */
 #include "royale_cinema.h" /* port: port/linux/game/royale_cinema.c */
 #include "duel.h" /* port: port/linux/game/duel.c */
+#include "royale.h" /* port: port/linux/game/royale.c */
 #include "editor_flying_camera.h"
 #include "first_person_camera.h"
 #include "flying_camera.h"
@@ -828,7 +829,8 @@ static void director_choose_camera_game(
 		the level's first checkpoint, watches too */
 		boolean use_dead_camera = player->unit_index == NONE &&
 			(player->statistics.deaths > 0 || players_coop_waiting_to_start(player_index) ||
-				duel_player_waiting(player_index)); /* port: Duel's line watches (duel.c) */
+				duel_player_waiting(player_index) || /* port: Duel's line watches (duel.c) */
+				royale_player_watching(player_index)); /* port: one who joined a Royale round in progress (royale.c) */
 		/* port: the living teammate a dead player watches (port/linux/game/
 		dead_spectate.c), read every frame, alive too, so that a press of its
 		button is counted once */

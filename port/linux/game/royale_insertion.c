@@ -510,6 +510,11 @@ boolean royale_insertion_landed_on_ground(long ticks_falling, long ground_ticks,
 		ticks_falling >= ROYALE_INSERTION_FALL_LIMIT_TICKS);
 }
 
+boolean royale_insertion_fall_spent(long ticks_falling, boolean airborne)
+{
+	return !airborne && ticks_falling >= ROYALE_INSERTION_FALL_LIMIT_TICKS;
+}
+
 long royale_insertion_steady_ticks(long steady_ticks, real *steady_z, real z, boolean airborne)
 {
 	if (airborne || fabsf(z - *steady_z) > ROYALE_INSERTION_STEADY_HEIGHT)
@@ -1246,6 +1251,10 @@ static void insertion_fall(void)
 					biped->object.position.y, biped->object.position.z, royale_match_time());
 			}
 		}
+		/* (past the fall's limit any tick on the ground ends it: one who hops
+		without a break never settles) */
+		if (royale_insertion_fall_spent(state->falling_ticks, airborne))
+			landed = TRUE;
 		if (landed)
 		{
 			if (royale_glassed())

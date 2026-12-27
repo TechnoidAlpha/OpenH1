@@ -68,6 +68,7 @@ the fire it models when a beacon goes dark.
 #include "text/unicode.h"
 #include "units/units.h"
 #include "units/unit_control_data.h"
+#include "bots.h"
 #include "game_modes.h"
 #include "glassed_ai.h"
 #include "glassed_map.h"
@@ -202,6 +203,9 @@ static struct
 	ticks such a player has waited on a spawn asked for */
 	long unitless_ticks[ROYALE_RULES_MAXIMUM_SLOTS];
 	long spawn_waited_ticks[ROYALE_RULES_MAXIMUM_SLOTS];
+	/* the host's: the player who holds each slot, NONE before anyone (a
+	player keeps theirs all match: royale_take_player) */
+	long slot_player[ROYALE_RULES_MAXIMUM_SLOTS];
 	/* the host's: the clock's bytes at the end of the state last written
 	(royale_network_state_clock_size); a client's: the host's clock taken */
 	long clock_bytes;
@@ -366,6 +370,16 @@ enum royale_phase royale_phase(
 	if (!royale_active())
 		return ROYALE_PHASE_NONE;
 	return royale.rules.phase >= ROYALE_RULES_PHASE_RESULTS ? ROYALE_PHASE_RESULTS : (enum royale_phase)royale.rules.phase;
+}
+
+boolean royale_player_watching(
+	long player_index)
+{
+	enum royale_player_state state = royale_player_state(player_index);
+
+	/* (ROYALE_PHASE_NONE outside Royale: below every phase) */
+	return royale_phase() >= ROYALE_PHASE_INSERTION && (state == ROYALE_PLAYER_NONE ||
+		state == ROYALE_PLAYER_SPECTATING || state == ROYALE_PLAYER_ELIMINATED);
 }
 
 long royale_phase_time(void) { return royale_active() ? royale.rules.phase_time : 0; }
@@ -575,6 +589,53 @@ void royale_request_spawn(
 		royale.spawn_requested[slot] = TRUE;
 }
 
+/* ---- the bots (network_server_manager.c) */
+
+boolean royale_bots_settled(
+	long quit_ticks)
+{
+	/* (ten ticks more, so the leaving and the draw are never on one tick) */
+	return royale_active() && (royale.rules.phase != ROYALE_RULES_PHASE_LOBBY ||
+		royale.settings.lobby_ticks - royale.rules.phase_time <= quit_ticks + 10);
+}
+
+/* (pure) a bot's place in the order a full game gives them up in, by its
+state, its squadmate's (ROYALE_RULES_NONE for none), and whether that is a
+person */
+static long royale_leave_rank_rule(
+	byte state,
+	byte mate_state,
+	boolean mate_person)
+{
+	long rank;
+
+	if (state == ROYALE_RULES_NONE || state == ROYALE_RULES_ELIMINATED)
+		return 0;
+	if (state == ROYALE_RULES_SPECTATING)
+		rank = 1;
+	else
+		rank = royale_rules_out(mate_state) ? 3 : 2;
+	return mate_person ? rank + 3 : rank;
+}
+
+long royale_bot_leave_rank(
+	long player_index)
+{
+	long slot = royale_slot(player_index);
+	long mate;
+	long mate_player;
+	struct player_datum *mate_datum;
+
+	if (!royale_active() || slot == NONE)
+		return 0;
+	mate = royale_rules_squadmate(&royale.rules, slot);
+	mate_player = royale_player_of_slot(mate);
+	mate_datum = mate_player != NONE ? player_try_and_get(mate_player) : NULL;
+	return royale_leave_rank_rule(royale.rules.slots[slot].state,
+		mate != NONE ? royale.rules.slots[mate].state : ROYALE_RULES_NONE,
+		mate_datum && !mate_datum->quit_out_of_game && !bots_player_is_bot(mate_player));
+}
+
 /* ---- the rules' settings and the game's start */
 
 boolean network_test_hooks(void);
@@ -755,6 +816,7 @@ static boolean royale_initialize_for_new_map(
 		royale.bled_unit[slot] = NONE;
 		royale.unitless_ticks[slot] = 0;
 		royale.spawn_waited_ticks[slot] = 0;
+		royale.slot_player[slot] = NONE;
 	}
 	royale_beacon_clear();
 	royale.started = FALSE;
@@ -864,6 +926,7 @@ void royale_reset(
 		royale.bled_unit[slot] = NONE;
 		royale.unitless_ticks[slot] = 0;
 		royale.spawn_waited_ticks[slot] = 0;
+		royale.slot_player[slot] = NONE;
 	}
 	royale_map_reset();
 	royale_loot_reset();
@@ -1698,6 +1761,27 @@ static boolean royale_spawn_wait_holds(
 	return ++*waited < ROYALE_SPAWN_WAIT_SECONDS * TICKS_PER_SECOND;
 }
 
+/* (the host's) the slot's player now. Another than it had, after the lobby,
+starts with nothing of the one who left: a slot is a player's index, which
+the next to join takes */
+static void royale_take_player(
+	long slot,
+	long player_index)
+{
+	if (royale.slot_player[slot] == player_index)
+		return;
+	royale.slot_player[slot] = player_index;
+	if (royale.rules.phase == ROYALE_RULES_PHASE_LOBBY)
+		return;
+	if (royale.rules.slots[slot].state != ROYALE_RULES_NONE)
+		platform_log("royale: slot %ld has a new player, watching, match tick %ld", slot, royale.rules.match_time);
+	royale_rules_new_player(&royale.rules, &royale.settings, slot);
+	royale.spawn_requested[slot] = FALSE;
+	royale.bled_unit[slot] = NONE;
+	royale.unitless_ticks[slot] = 0;
+	royale.spawn_waited_ticks[slot] = 0;
+}
+
 static void royale_host_tick(
 	void)
 {
@@ -1719,7 +1803,10 @@ static void royale_host_tick(
 		if (player->quit_out_of_game)
 			royale_rules_leave(&royale.rules, &royale.settings, slot, royale_gulag_proc);
 		else
+		{
+			royale_take_player(slot, iterator.datum_index);
 			royale_rules_join(&royale.rules, slot);
+		}
 	}
 	for (slot = 0; slot < ROYALE_RULES_MAXIMUM_SLOTS; slot++)
 	{

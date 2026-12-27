@@ -26,6 +26,10 @@ boolean duel_waits_for_opponent(void);
 /* a player of a Duel game with no unit, waiting or out of the round, who
 watches (director.c's dead camera, dead_spectate.c) */
 boolean duel_player_waiting(long player_index);
+/* one of the two of a round in its countdown or its fight, whose leaving would
+void it (the server's bots, network_server_manager.c). FALSE in every other
+game */
+boolean duel_player_in_round(long player_index);
 /* the dead camera of a player who watches with no unit to watch (director.c):
 in a Duel game, if it has no body to look at either, it looks at the
 round's first start (the host's) or the map's first Slayer start, at the
