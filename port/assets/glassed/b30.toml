@@ -865,3 +865,18 @@ ai_damage = 0.25
 [[boss]]
 encounter = "valley_lid"
 prize = "legendary"
+
+# the fire on a player (Glassed's keys: Royale's reader skips them), as shares of the stage's damage_per_second. It
+# starts at start_share, is at all of it after full_seconds inside, rises again after rise_seconds and is at top_share
+# by top_seconds. Outside it holds for cool_seconds, then cools a second for each second. A player back from the gulag
+# or a beacon takes back_share of it for back_seconds. Exactly these eight keys, each once, in one table at most; with
+# no table the fire does the stage's damage alone
+[fire]
+start_share = 0.5    # the share of the stage's damage at the first moment inside
+full_seconds = 4.0   # inside this long: all of it
+rise_seconds = 10.0  # inside longer than this: more than all of it
+top_seconds = 20.0   # inside this long: the most
+top_share = 2.0      # the most
+cool_seconds = 6.0   # outside this long before it cools, then a second for each second
+back_seconds = 10.0  # after a return: this long
+back_share = 0.5     # at this share

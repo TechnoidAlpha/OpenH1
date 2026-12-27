@@ -1553,6 +1553,21 @@ static struct
 		"# item of the loot of the prize's tier at the second one's body\n"
 		"[[boss]]\n"
 		"encounter = \"valley_lid\"\n"
-		"prize = \"legendary\"\n" },
+		"prize = \"legendary\"\n"
+		"\n"
+		"# the fire on a player (Glassed's keys: Royale's reader skips them), as shares of the stage's damage_per_second. It\n"
+		"# starts at start_share, is at all of it after full_seconds inside, rises again after rise_seconds and is at top_share\n"
+		"# by top_seconds. Outside it holds for cool_seconds, then cools a second for each second. A player back from the gulag\n"
+		"# or a beacon takes back_share of it for back_seconds. Exactly these eight keys, each once, in one table at most; with\n"
+		"# no table the fire does the stage's damage alone\n"
+		"[fire]\n"
+		"start_share = 0.5    # the share of the stage's damage at the first moment inside\n"
+		"full_seconds = 4.0   # inside this long: all of it\n"
+		"rise_seconds = 10.0  # inside longer than this: more than all of it\n"
+		"top_seconds = 20.0   # inside this long: the most\n"
+		"top_share = 2.0      # the most\n"
+		"cool_seconds = 6.0   # outside this long before it cools, then a second for each second\n"
+		"back_seconds = 10.0  # after a return: this long\n"
+		"back_share = 0.5     # at this share\n" },
 	{ NULL, NULL },
 };

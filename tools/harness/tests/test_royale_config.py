@@ -12,7 +12,9 @@ its squads; its boss (one table: an encounter by name, no squad's or the Marines
 Royale's reader skipping it, and the file before it hashes as it shipped with its Marines; its sealed doors (on a
 blocked box: the sides glowing by name and the line, each once, the line 1 to 23 printable letters and only with a
 glow) read, Royale's reader skipping them, the shipped b30 glowing on the three sides a player reaches, and left out of
-the hash (each machine's own)."""
+the hash (each machine's own); its fire (one table of eight numbers, each once and within its limits) read, Royale's
+reader skipping it, the file before it hashing as it shipped with its boss, and the shipped stages' order kept: the most
+the fire rises to is no more than the last surge's damage."""
 
 import re
 import sys
@@ -25,7 +27,7 @@ from harness import CHECK_FAILED, build, enum_with, mutated, read, run, structur
 
 CASES = ["good", "not-finite", "bounds", "structure-bsp", "speed-duration", "stage-order", "glassed-file", "glassed-keys",
          "royale-hash", "beacons", "glassed-hash", "covenant", "covenant-hash", "marines", "marines-hash",
-         "boss", "boss-hash", "doors", "doors-hash"]
+         "boss", "boss-hash", "doors", "doors-hash", "fire", "fire-hash", "fire-shipped-order"]
 
 # a check taken out, the case that must catch it, and (where given) the check's message it must fail at
 NEGATIVE_CONTROLS = {
@@ -176,11 +178,11 @@ NEGATIVE_CONTROLS = {
                             ""), "boss", "a boss on a squad's encounter read"),
     "boss-on-marines-read": (("\t\t\tif (!strcmp(glassed->marines[other].encounter, boss->encounter))\n\t\t\t\treturn FALSE;\n",
                               ""), "boss", "a boss on the Marines' encounter read"),
-    "boss-hashed-always": (("glassed->boss_count > 0 ?\n\t\t(unsigned long)offsetof(struct royale_glassed_config, door_count)",
-                            "TRUE ?\n\t\t(unsigned long)offsetof(struct royale_glassed_config, door_count)"), "boss-hash",
+    "boss-hashed-always": (("glassed->boss_count > 0 ?\n\t\t(unsigned long)offsetof(struct royale_glassed_config, fire_count)",
+                            "TRUE ?\n\t\t(unsigned long)offsetof(struct royale_glassed_config, fire_count)"), "boss-hash",
                            "Glassed's b30 before its boss hashes to"),
-    "boss-unhashed": (("glassed->boss_count > 0 ?\n\t\t(unsigned long)offsetof(struct royale_glassed_config, door_count)",
-                       "FALSE ?\n\t\t(unsigned long)offsetof(struct royale_glassed_config, door_count)"), "boss-hash",
+    "boss-unhashed": (("glassed->boss_count > 0 ?\n\t\t(unsigned long)offsetof(struct royale_glassed_config, fire_count)",
+                       "FALSE ?\n\t\t(unsigned long)offsetof(struct royale_glassed_config, fire_count)"), "boss-hash",
                       "the boss left out of the hash"),
     # (the sealed doors) never read
     "doors-skipped": (('else if (section == _section_blocked && glassed && (!strcmp(key, "glow") || '
@@ -205,9 +207,28 @@ NEGATIVE_CONTROLS = {
     "door-line-alone-read": (("\t\tif (!glassed->doors[index].sides)\n\t\t\treturn FALSE;\n", ""), "doors",
                              "a line with no glow read"),
     # the doors hashed: every Glassed b30 hash moves with them
-    "doors-hashed": (("glassed->boss_count > 0 ?\n\t\t(unsigned long)offsetof(struct royale_glassed_config, door_count)",
-                      "glassed->boss_count > 0 ?\n\t\t(unsigned long)sizeof(*glassed)"), "doors-hash",
+    "doors-hashed": (("glassed->fire_count > 0 ?\n\t\t(unsigned long)offsetof(struct royale_glassed_config, door_count)",
+                      "glassed->fire_count > 0 ?\n\t\t(unsigned long)sizeof(*glassed)"), "doors-hash",
                      "Glassed's b30 with its door hashes to"),
+    # (the fire) never read
+    "fire-skipped": (('if (!array && glassed && !strcmp(name, "fire"))', "if (FALSE)"), "fire",
+                     "the shipped fire read as"),
+    # a key given twice let through
+    "fire-key-twice-read": (("if (bit == NUMBER_OF_FIRE_KEYS || TEST_FLAG(*keys, bit))", "if (bit == NUMBER_OF_FIRE_KEYS)"),
+                            "fire", "a key given twice read"),
+    # a table short of a key let through
+    "fire-missing-key-read": (("\t\tif (fire_keys != FLAG(NUMBER_OF_FIRE_KEYS) - 1)\n\t\t\treturn FALSE;\n", ""), "fire",
+                              "a fire with no cool_seconds read"),
+    # the most reached before the rise starts
+    "fire-top-before-rise-read": (("fire->top_seconds > fire->rise_seconds &&", "fire->top_seconds > 0.0f &&"), "fire",
+                                  "a top before the rise read"),
+    # the fire never hashed
+    "fire-unhashed": (("glassed->fire_count > 0 ?", "FALSE ?"), "fire-hash", "the fire left out of the hash"),
+    # the fire's bytes hashed with no table: every file with none moves
+    "fire-count-hashed-without-table": (("glassed->fire_count > 0 ?", "TRUE ?"), "fire-hash",
+                                        "Glassed's b30 before its fire hashes to"),
+    # (the shipped file) the most the fire rises to past the last surge's damage
+    "top-share-huge": (('"top_share = 2.0 ', '"top_share = 4.0 '), "fire-shipped-order", "the fire rises to"),
 }
 
 LIMITS = ["ROYALE_MAXIMUM_FLIGHT_PATHS", "ROYALE_MAXIMUM_BEAM_STAGES", "ROYALE_MAXIMUM_LOOT_SPOTS",
@@ -216,7 +237,8 @@ LIMITS = ["ROYALE_MAXIMUM_FLIGHT_PATHS", "ROYALE_MAXIMUM_BEAM_STAGES", "ROYALE_M
           "ROYALE_GLASSED_MAXIMUM_MARINES", "ROYALE_GLASSED_MAXIMUM_BOSSES", "ROYALE_GLASSED_MAXIMUM_DOORS",
           "ROYALE_GLASSED_DOOR_LINE_LENGTH"]
 STRUCTURES = ["royale_bounds", "royale_flight_path", "royale_beam_stage", "royale_loot_spot", "royale_glassed_vehicle",
-              "royale_glassed_covenant", "royale_glassed_marines", "royale_glassed_boss", "royale_glassed_door",
+              "royale_glassed_covenant", "royale_glassed_marines", "royale_glassed_boss", "royale_glassed_fire",
+              "royale_glassed_door",
               "royale_glassed_config", "royale_blocked_entrance", "royale_gulag_arena", "royale_map_config"]
 
 
@@ -225,14 +247,17 @@ def generated(fault=None):
     body = read("port/linux/game/royale_config.c")
     body = re.sub(r'^#include [<"].*[>"]$', "", body, flags=re.M)
     body = body.replace('#include "royale_maps.inc"', "")
-    if fault:
+    maps = read("port/linux/game/royale_maps.inc")
+    if fault and fault[0] in body:
         body = mutated(body, *fault)
+    elif fault:
+        maps = mutated(maps, *fault)
     head = "".join(re.search(r"^#define " + name + r" .*$", royale, re.M).group(0) + "\n" for name in LIMITS)
     head += enum_with(royale, "ROYALE_SIDE_NORTH = 0") + "\n" + enum_with(royale, "ROYALE_LOOT_COMMON = 0") + "\n"
     head += enum_with(royale, "ROYALE_BEAM_LINE = 0") + "\n"
     head += "\n".join(structure(royale, name) for name in STRUCTURES) + "\n"
     # (the built-in configs as the game has them: Royale's and Glassed's, tools/royale_maps.py's)
-    head += "#include <math.h>\n#include <stddef.h>\n" + read("port/linux/game/royale_maps.inc") + "\n"
+    head += "#include <math.h>\n#include <stddef.h>\n" + maps + "\n"
     return (("royale_config.inc", head + body),)
 
 

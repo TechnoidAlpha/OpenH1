@@ -102,6 +102,18 @@ are):
 	                              #   its units are dead (as a loot spot's);
 	                              #   exactly these two keys, each once
 
+	[fire]                        # the fire on a player: one table at most,
+	start_share = 0.5             #   the share of the stage's damage at the
+	full_seconds = 4.0            #   first moment inside (over 0, up to 1),
+	rise_seconds = 10.0           #   when it is all of it (over 0), when it
+	top_seconds = 20.0            #   rises again (not before that), when it
+	top_share = 2.0               #   is the most (after that, up to 120) and
+	cool_seconds = 6.0            #   what the most is (1 to 4), how long
+	back_seconds = 10.0           #   outside before it cools (0 to 60), and
+	back_share = 0.5              #   after a return how long (0 to 60) at
+	                              #   what share (over 0, up to 1); exactly
+	                              #   these eight keys, each once
+
 	[[blocked]]                   # (Glassed's keys on a blocked box: Royale's
 	glow = ["west", "north"]      #   reader skips them) the box drawn as a
 	sealed_line = "GULAG SEALED"  #   sealed door: a glow on these sides
@@ -150,7 +162,8 @@ enum
 	_section_vehicle,
 	_section_covenant,
 	_section_marines,
-	_section_boss
+	_section_boss,
+	_section_fire
 };
 
 /* (Glassed's) a vehicle's keys, a flag each: each once, and no other */
@@ -186,6 +199,21 @@ enum
 	NUMBER_OF_BOSS_KEYS
 };
 
+/* (Glassed's) the fire's keys, a flag each: each once, and no other (struct
+royale_glassed_fire's order) */
+enum
+{
+	_fire_key_start_share = 0,
+	_fire_key_full_seconds,
+	_fire_key_rise_seconds,
+	_fire_key_top_seconds,
+	_fire_key_top_share,
+	_fire_key_cool_seconds,
+	_fire_key_back_seconds,
+	_fire_key_back_share,
+	NUMBER_OF_FIRE_KEYS
+};
+
 /* (Glassed's) a sealed door's keys, a flag each: each once */
 enum
 {
@@ -197,6 +225,17 @@ enum
 gap, so a file with no boss hashes over the bytes it did before */
 typedef char royale_config_boss_after_marines[offsetof(struct royale_glassed_config, boss_count) ==
 	offsetof(struct royale_glassed_config, marines) + sizeof(((struct royale_glassed_config *)0)->marines) ? 1 : -1];
+/* (Glassed's) the fire's count starts where the boss's padding ends, so a
+file with no [fire] table hashes over the bytes it did before */
+typedef char royale_config_fire_after_boss[offsetof(struct royale_glassed_config, fire_count) ==
+	((offsetof(struct royale_glassed_config, boss) + sizeof(((struct royale_glassed_config *)0)->boss) +
+		sizeof(long) - 1) & ~(sizeof(long) - 1)) ? 1 : -1];
+
+/* (Glassed's) the longest the fire may take to reach the most, and to cool or
+to let a returned player off, seconds; and the most it may rise to */
+#define ROYALE_CONFIG_FIRE_TOP_LIMIT 120.0f
+#define ROYALE_CONFIG_FIRE_WAIT_LIMIT 60.0f
+#define ROYALE_CONFIG_FIRE_SHARE_LIMIT 4.0f
 
 /* (Glassed's) the farthest a fight's start may reach, world units */
 #define ROYALE_CONFIG_MARINES_RADIUS_LIMIT 200.0f
@@ -737,6 +776,32 @@ static boolean royale_config_set_boss(
 	return TRUE;
 }
 
+/* (Glassed's) the fire's key and its value: FALSE for a key it has not, a
+key given twice, or a value that is not a number (its limits are
+royale_config_glassed_valid's) */
+static boolean royale_config_set_fire(
+	struct royale_glassed_fire *fire,
+	char const *key,
+	short *keys,
+	struct royale_config_value const *value)
+{
+	static char const *const names[NUMBER_OF_FIRE_KEYS] = { "start_share", "full_seconds", "rise_seconds",
+		"top_seconds", "top_share", "cool_seconds", "back_seconds", "back_share" };
+	real *const numbers[NUMBER_OF_FIRE_KEYS] = { &fire->start_share, &fire->full_seconds, &fire->rise_seconds,
+		&fire->top_seconds, &fire->top_share, &fire->cool_seconds, &fire->back_seconds, &fire->back_share };
+	short bit;
+
+	for (bit = 0; bit < NUMBER_OF_FIRE_KEYS; bit++)
+	{
+		if (!strcmp(key, names[bit]))
+			break;
+	}
+	if (bit == NUMBER_OF_FIRE_KEYS || TEST_FLAG(*keys, bit))
+		return FALSE;
+	*keys |= FLAG(bit);
+	return royale_config_number(value, numbers[bit]);
+}
+
 /* (Glassed's) a sealed door's key ("glow", "sealed_line") on the blocked box
 from 0, and its value: the box's door (made with its first key, as a fifth
 fails), FALSE for a key given twice or a value of the wrong kind (the glow's
@@ -811,8 +876,9 @@ the gulag's box and every blocked box, and each Covenant squad has its two
 keys (covenant_keys), an encounter no other lists, and a loot spot of the
 file's, and the Marines have their four keys (marines_keys), an encounter no
 squad lists, and a squad of the file's to fight, and the boss its two keys
-(boss_keys) and an encounter no squad and not the Marines list, and each
-sealed door its glow */
+(boss_keys) and an encounter no squad and not the Marines list, the fire its
+eight keys (fire_keys), each within its limits, and each sealed door its
+glow */
 static boolean royale_config_glassed_valid(
 	struct royale_map_config const *config,
 	struct royale_glassed_config const *glassed,
@@ -820,7 +886,8 @@ static boolean royale_config_glassed_valid(
 	short const *vehicle_keys,
 	short const *covenant_keys,
 	short const *marines_keys,
-	short const *boss_keys)
+	short const *boss_keys,
+	short fire_keys)
 {
 	real middle_x = 0.5f * (glassed->land_minimum[0] + glassed->land_maximum[0]);
 	real middle_y = 0.5f * (glassed->land_minimum[1] + glassed->land_maximum[1]);
@@ -937,6 +1004,29 @@ static boolean royale_config_glassed_valid(
 		if (!fought)
 			return FALSE;
 	}
+	if (glassed->fire_count)
+	{
+		struct royale_glassed_fire const *fire = &glassed->fire;
+
+		if (fire_keys != FLAG(NUMBER_OF_FIRE_KEYS) - 1)
+			return FALSE;
+		if (!(fire->start_share > 0.0f && fire->start_share <= 1.0f && fire->full_seconds > 0.0f))
+			return FALSE;
+		if (!(fire->rise_seconds >= fire->full_seconds && fire->top_seconds > fire->rise_seconds &&
+			fire->top_seconds <= ROYALE_CONFIG_FIRE_TOP_LIMIT))
+		{
+			return FALSE;
+		}
+		if (!(fire->top_share >= 1.0f && fire->top_share <= ROYALE_CONFIG_FIRE_SHARE_LIMIT))
+			return FALSE;
+		if (!(fire->cool_seconds >= 0.0f && fire->cool_seconds <= ROYALE_CONFIG_FIRE_WAIT_LIMIT &&
+			fire->back_seconds >= 0.0f && fire->back_seconds <= ROYALE_CONFIG_FIRE_WAIT_LIMIT))
+		{
+			return FALSE;
+		}
+		if (!(fire->back_share > 0.0f && fire->back_share <= 1.0f))
+			return FALSE;
+	}
 	/* (a door's line only with its glow) */
 	for (index = 0; index < glassed->door_count; index++)
 	{
@@ -1040,6 +1130,7 @@ static boolean royale_config_parse_text(
 	short covenant_keys[ROYALE_GLASSED_MAXIMUM_COVENANT] = { 0 };
 	short marines_keys[ROYALE_GLASSED_MAXIMUM_MARINES] = { 0 };
 	short boss_keys[ROYALE_GLASSED_MAXIMUM_BOSSES] = { 0 };
+	short fire_keys = 0;
 	short door_keys[ROYALE_GLASSED_MAXIMUM_DOORS] = { 0 };
 
 	csmemset(config, 0, sizeof(*config));
@@ -1110,6 +1201,15 @@ static boolean royale_config_parse_text(
 					goto fail;
 				glassed->boss_count++;
 				section = _section_boss;
+				continue;
+			}
+			/* (Glassed's fire, one table) */
+			if (!array && glassed && !strcmp(name, "fire"))
+			{
+				if (glassed->fire_count)
+					goto fail;
+				glassed->fire_count++;
+				section = _section_fire;
 				continue;
 			}
 			section = royale_config_section(config, name, array);
@@ -1189,6 +1289,11 @@ static boolean royale_config_parse_text(
 				if (!royale_config_set_boss(&glassed->boss[boss], key, &boss_keys[boss], &value))
 					goto fail;
 			}
+			else if (section == _section_fire)
+			{
+				if (!royale_config_set_fire(&glassed->fire, key, &fire_keys, &value))
+					goto fail;
+			}
 			else if (section == _section_blocked && glassed && (!strcmp(key, "glow") || !strcmp(key, "sealed_line")))
 			{
 				/* (Glassed's keys on a blocked box; Royale's reader skips them
@@ -1201,7 +1306,7 @@ static boolean royale_config_parse_text(
 		}
 	}
 	if (!royale_config_valid(config) || (glassed && !royale_config_glassed_valid(config, glassed, beacon_placed,
-		vehicle_keys, covenant_keys, marines_keys, boss_keys)))
+		vehicle_keys, covenant_keys, marines_keys, boss_keys, fire_keys)))
 	{
 		platform_log("royale: map config: a value out of range");
 		csmemset(config, 0, sizeof(*config));
@@ -1351,10 +1456,13 @@ unsigned long royale_glassed_config_hash(
 	/* (then the Marines, only when the file has some: the same) */
 	unsigned long marines_size = glassed->marines_count > 0 ?
 		(unsigned long)offsetof(struct royale_glassed_config, boss_count) : 0;
-	/* (then the boss, last, only when the file has one: the same; the sealed
+	/* (then the boss, only when the file has one: the same) */
+	unsigned long boss_size = glassed->boss_count > 0 ?
+		(unsigned long)offsetof(struct royale_glassed_config, fire_count) : 0;
+	/* (then the fire's table, only when the file has it: the same; the sealed
 	doors after it are each machine's own, as their drawing is, and are left
 	out) */
-	unsigned long boss_size = glassed->boss_count > 0 ?
+	unsigned long fire_size = glassed->fire_count > 0 ?
 		(unsigned long)offsetof(struct royale_glassed_config, door_count) : 0;
 	unsigned long index;
 	unsigned long vehicle_index;
@@ -1372,6 +1480,8 @@ unsigned long royale_glassed_config_hash(
 	for (index = (unsigned long)offsetof(struct royale_glassed_config, marines_count); index < marines_size; index++)
 		hash = ((hash ^ bytes[index]) * 16777619UL) & 0xFFFFFFFFUL;
 	for (index = (unsigned long)offsetof(struct royale_glassed_config, boss_count); index < boss_size; index++)
+		hash = ((hash ^ bytes[index]) * 16777619UL) & 0xFFFFFFFFUL;
+	for (index = (unsigned long)offsetof(struct royale_glassed_config, fire_count); index < fire_size; index++)
 		hash = ((hash ^ bytes[index]) * 16777619UL) & 0xFFFFFFFFUL;
 	return hash;
 }

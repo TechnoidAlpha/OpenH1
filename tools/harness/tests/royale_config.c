@@ -268,6 +268,60 @@ static boolean boss_read(char const *lines)
 the hash, so it must hash so still with them */
 #define GLASSED_B30_BOSS_HASH 0x69fa5c51UL
 
+/* Glassed's b30 hashed with its [fire] table: the shipped file's */
+#define GLASSED_B30_FIRE_HASH 0xee491833UL
+
+/* the fire's eight keys, as the shipped file has them, and each alone */
+#define FIRE_START "start_share = 0.5\n"
+#define FIRE_FULL "full_seconds = 4.0\n"
+#define FIRE_RISE "rise_seconds = 10.0\n"
+#define FIRE_TOP "top_seconds = 20.0\n"
+#define FIRE_SHARE "top_share = 2.0\n"
+#define FIRE_COOL "cool_seconds = 6.0\n"
+#define FIRE_BACK "back_seconds = 10.0\n"
+#define FIRE_BACK_SHARE "back_share = 0.5\n"
+#define FIRE_KEYS FIRE_START FIRE_FULL FIRE_RISE FIRE_TOP FIRE_SHARE FIRE_COOL FIRE_BACK FIRE_BACK_SHARE
+
+/* Glassed's shipped b30 up to its fire, with extra appended */
+static char const *b30_before_fire(char const *extra)
+{
+	static char text[64 * 1024];
+	char const *base = b30_text(TRUE);
+	char const *fire = base ? strstr(base, "\n[fire]") : NULL;
+	int length = fire ? (int)(fire - base + 1) : 0;
+
+	CHECK(fire && (size_t)length + strlen(extra) < sizeof(text), "no Glassed b30, or no fire in it");
+	snprintf(text, sizeof(text), "%.*s%s", length, base, extra);
+	return text;
+}
+
+static boolean glassed_reads_before_fire(char const *extra)
+{
+	return royale_map_config_parse_glassed(b30_before_fire(extra), &beacon_config, &beacon_keys);
+}
+
+/* one fire table: whether the file reads with it after the shipped file's
+boss */
+static boolean fire_reads(char const *lines)
+{
+	static char extra[1024];
+
+	snprintf(extra, sizeof(extra), "\n[fire]\n%s", lines);
+	return glassed_reads_before_fire(extra);
+}
+
+/* the shipped keys with the line of one of them another: whether the file
+reads */
+static boolean fire_reads_with(char const *line, char const *other)
+{
+	static char lines[1024];
+	char const *at = strstr(FIRE_KEYS, line);
+
+	CHECK(at, "no line %s", line);
+	snprintf(lines, sizeof(lines), "%.*s%s%s", (int)(at - (char const *)FIRE_KEYS), FIRE_KEYS, other, at + strlen(line));
+	return fire_reads(lines);
+}
+
 /* the north tower box's sides, as Glassed's b30 draws them: the west and
 east ends of the passage and its open strip to the north; not the south,
 which faces the ramp down to the tunnels, where no player on the island
@@ -873,6 +927,100 @@ int main(int argc, char **argv)
 	/* the sealed doors are each machine's own: Glassed's b30 hashes as it
 	shipped with its boss, with its door or without, and another door's keys
 	hash the same */
+	/* the fire: one table at most, its eight keys each once and no other,
+	each a number within its limits; Royale's reader skips it */
+	CASE("fire")
+	{
+		static char const *const names[] = { "start_share", "full_seconds", "rise_seconds", "top_seconds", "top_share",
+			"cool_seconds", "back_seconds", "back_share" };
+		static char const *const lines[] = { FIRE_START, FIRE_FULL, FIRE_RISE, FIRE_TOP, FIRE_SHARE, FIRE_COOL, FIRE_BACK,
+			FIRE_BACK_SHARE };
+		static char const *const refused[][2] = {
+			{ FIRE_START, "start_share = 0\n" }, { FIRE_START, "start_share = 1.01\n" },
+			{ FIRE_FULL, "full_seconds = 0\n" }, { FIRE_RISE, "rise_seconds = 3.9\n" },
+			{ FIRE_TOP, "top_seconds = 120.5\n" }, { FIRE_SHARE, "top_share = 0.9\n" },
+			{ FIRE_SHARE, "top_share = 4.1\n" }, { FIRE_COOL, "cool_seconds = -1\n" },
+			{ FIRE_COOL, "cool_seconds = 61\n" }, { FIRE_BACK, "back_seconds = -1\n" },
+			{ FIRE_BACK, "back_seconds = 61\n" }, { FIRE_BACK_SHARE, "back_share = 0\n" },
+			{ FIRE_BACK_SHARE, "back_share = 1.01\n" }, { FIRE_SHARE, "top_share = \"two\"\n" },
+			{ FIRE_SHARE, "top_share = [2, 3]\n" } };
+		struct royale_glassed_fire const *fire = &beacon_keys.fire;
+		short index;
+
+		CHECK(royale_map_config_parse_glassed(b30_text(TRUE), &beacon_config, &beacon_keys),
+			"%s", "the shipped b30 refused");
+		CHECK(beacon_keys.fire_count == 1 && fire->start_share == 0.5f && fire->full_seconds == 4.0f &&
+			fire->rise_seconds == 10.0f && fire->top_seconds == 20.0f && fire->top_share == 2.0f &&
+			fire->cool_seconds == 6.0f && fire->back_seconds == 10.0f && fire->back_share == 0.5f,
+			"the shipped fire read as %d: %f %f %f %f %f %f %f %f", (int)beacon_keys.fire_count, fire->start_share,
+			fire->full_seconds, fire->rise_seconds, fire->top_seconds, fire->top_share, fire->cool_seconds,
+			fire->back_seconds, fire->back_share);
+		CHECK(glassed_reads_before_fire("") && beacon_keys.fire_count == 0, "the file before its fire read with %d",
+			(int)beacon_keys.fire_count);
+		CHECK(fire_reads(FIRE_KEYS), "%s", "the shipped keys refused");
+		CHECK(!fire_reads_with(FIRE_TOP, "top_seconds = 9\n"), "%s", "a top before the rise read");
+		CHECK(fire_reads("start_share = 1\nfull_seconds = 120\nrise_seconds = 120\ntop_seconds = 120\n"
+			"top_share = 1\ncool_seconds = 0\nback_seconds = 0\nback_share = 1\n") == FALSE,
+			"%s", "a top no later than the rise read");
+		CHECK(fire_reads("start_share = 1\nfull_seconds = 119\nrise_seconds = 119\ntop_seconds = 120\n"
+			"top_share = 4\ncool_seconds = 60\nback_seconds = 60\nback_share = 1\n"), "%s", "the limits refused");
+		for (index = 0; index < (short)NUMBEROF(lines); index++)
+		{
+			CHECK(!fire_reads_with(lines[index], ""), "a fire with no %s read", names[index]);
+		}
+		for (index = 0; index < (short)NUMBEROF(refused); index++)
+		{
+			CHECK(!fire_reads_with(refused[index][0], refused[index][1]), "read with %s", refused[index][1]);
+		}
+		CHECK(!fire_reads(FIRE_KEYS FIRE_COOL), "%s", "a key given twice read");
+		CHECK(!fire_reads(FIRE_KEYS "heat = 1\n"), "%s", "the fire's unknown key read");
+		CHECK(!glassed_reads_before_fire("\n[fire]\n" FIRE_KEYS "\n[fire]\n"), "%s", "a second table read");
+		{
+			static struct royale_map_config with;
+
+			CHECK(royale_map_config_parse(b30_text(TRUE), &with) &&
+				royale_map_config_parse(b30_before_fire(""), &config) && !memcmp(&with, &config, sizeof(config)),
+				"%s", "the shipped fire changed the map config Royale's reader makes");
+		}
+		return 0;
+	}
+	/* Glassed's b30 before its fire hashes as it shipped with its boss; the
+	shipped file has its own number, and any one of its numbers moves it */
+	CASE("fire-hash")
+	{
+		unsigned long plain;
+		unsigned long shipped;
+
+		CHECK(glassed_reads_before_fire(""), "%s", "Glassed's b30 before its fire refused");
+		plain = royale_glassed_config_hash(royale_map_config_hash(&beacon_config), &beacon_keys);
+		CHECK(plain == GLASSED_B30_BOSS_HASH, "Glassed's b30 before its fire hashes to %08lx, not %08lx", plain,
+			(unsigned long)GLASSED_B30_BOSS_HASH);
+		CHECK(royale_map_config_parse_glassed(b30_text(TRUE), &beacon_config, &beacon_keys),
+			"%s", "the shipped b30 refused");
+		shipped = royale_glassed_config_hash(royale_map_config_hash(&beacon_config), &beacon_keys);
+		CHECK(shipped != plain, "%s", "the fire left out of the hash");
+		CHECK(shipped == GLASSED_B30_FIRE_HASH, "Glassed's b30 hashes to %08lx, not %08lx", shipped,
+			(unsigned long)GLASSED_B30_FIRE_HASH);
+		CHECK(fire_reads_with(FIRE_BACK_SHARE, "back_share = 0.75\n"), "%s", "another share refused");
+		CHECK(royale_glassed_config_hash(royale_map_config_hash(&beacon_config), &beacon_keys) != shipped,
+			"%s", "another share hashes the same");
+		return 0;
+	}
+	/* the shipped fire never makes a creep or surge before the last harder than
+	the last: the stage before the last, the fire at its most, does no more
+	than the last */
+	CASE("fire-shipped-order")
+	{
+		struct royale_beam_stage const *last;
+
+		CHECK(royale_map_config_parse_glassed(b30_text(TRUE), &beacon_config, &beacon_keys) &&
+			beacon_config.beam_stage_count > 1, "%s", "the shipped b30 refused");
+		last = &beacon_config.beam_stages[beacon_config.beam_stage_count - 1];
+		CHECK(last[-1].damage_per_second * beacon_keys.fire.top_share <= last->damage_per_second,
+			"the fire rises to %f a second before the last surge's %f",
+			last[-1].damage_per_second * beacon_keys.fire.top_share, last->damage_per_second);
+		return 0;
+	}
 	CASE("doors-hash")
 	{
 		unsigned long shipped;
@@ -880,8 +1028,8 @@ int main(int argc, char **argv)
 		CHECK(royale_map_config_parse_glassed(b30_text(TRUE), &beacon_config, &beacon_keys) &&
 			beacon_keys.door_count == 1, "%s", "the shipped b30 refused, or read with no door");
 		shipped = royale_glassed_config_hash(royale_map_config_hash(&beacon_config), &beacon_keys);
-		CHECK(shipped == GLASSED_B30_BOSS_HASH, "Glassed's b30 with its door hashes to %08lx, not %08lx", shipped,
-			(unsigned long)GLASSED_B30_BOSS_HASH);
+		CHECK(shipped == GLASSED_B30_FIRE_HASH, "Glassed's b30 with its door hashes to %08lx, not %08lx", shipped,
+			(unsigned long)GLASSED_B30_FIRE_HASH);
 		CHECK(glassed_reads_doors("") && royale_glassed_config_hash(royale_map_config_hash(&beacon_config),
 			&beacon_keys) == shipped, "%s", "Glassed's b30 without its door hashes otherwise");
 		CHECK(glassed_reads_doors("glow = [\"south\"]\nsealed_line = \"GULAG SHUT\"\n") &&

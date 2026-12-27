@@ -332,6 +332,21 @@ struct royale_glassed_boss
 	short prize_tier;
 };
 
+/* (Glassed's) the fire on a player, the island file's [fire] table: the share
+of the stage's damage it starts at, how it builds with the time inside, how
+long it takes to cool, and the share for a while after a return */
+struct royale_glassed_fire
+{
+	real start_share; /* at the first moment inside */
+	real full_seconds; /* inside this long: all of the stage's damage */
+	real rise_seconds; /* inside longer than this: more than all of it */
+	real top_seconds; /* inside this long: the most */
+	real top_share; /* the most */
+	real cool_seconds; /* outside this long before it cools */
+	real back_seconds; /* after a return: this long */
+	real back_share; /* at this share */
+};
+
 /* (Glassed's) a blocked box drawn as a sealed door: its glow on the sides a
 player can walk up to, and the line a player standing at one sees (none:
 no line). Each machine draws and shows its own; nothing is sent */
@@ -364,7 +379,7 @@ fight may be called back to (royale_beacon_*); the vehicles'
 spots, from which the host draws each match's (royale_vehicles.c); the
 Covenant's squads, from which the host draws each match's (glassed_ai.c);
 the Marines, with the squad they fight (glassed_ai.c); the boss, with its
-prize (glassed_ai.c); and the blocked boxes drawn as sealed doors
+prize (glassed_ai.c); the fire on a player; and the blocked boxes drawn as sealed doors
 (royale_beam.c draws them, royale_map.c tells a player standing at one) */
 struct royale_glassed_config
 {
@@ -399,9 +414,12 @@ struct royale_glassed_config
 	read) */
 	short boss_count;
 	struct royale_glassed_boss boss[ROYALE_GLASSED_MAXIMUM_BOSSES];
-	/* (after the boss and its padding, and last: each machine's own, as their
-	drawing is, so left out of the hash: no file's hash moved with them. A
-	long, so the boss's padding is the struct's end as it was) */
+	/* (straight after the boss and its padding: a file with no [fire] table
+	hashes as before it was read. A long, so the boss's padding is as it was) */
+	long fire_count;
+	struct royale_glassed_fire fire;
+	/* (each machine's own, as their drawing is, so left out of the hash: no
+	file's hash moved with them) */
 	long door_count;
 	struct royale_glassed_door doors[ROYALE_GLASSED_MAXIMUM_DOORS];
 };
