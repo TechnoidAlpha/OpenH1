@@ -1,0 +1,139 @@
+"""The real fire on the players of a Glassed game (port/linux/game/royale_beam.c): it takes more the longer a player
+stays in it, by the shipped island file's [fire] table, holds for a while outside and then cools, is cleared by a
+death, a leave or a new player in the slot, and is the stage's alone from the last surge on; each player's own, on the
+host alone, never in the stage's numbers the rest reads, and with no table the same sums as before."""
+
+import re
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from harness import CHECK_FAILED, build, enum_with, function, mutated, read, run, structure  # noqa: E402
+
+CASES = ["build-up", "build-in-and-out", "build-last-surge", "build-cleared", "each-their-own", "who-burns",
+         "host-only", "plain-status", "royale-as-before"]
+
+# the code taken apart, and the case that must catch each fault
+NEGATIVE_CONTROLS = {
+    # the same all the way, as before
+    "build-flat": (("if (ticks < fire->full_ticks)", "return 1.0f;\n\tif (ticks < fire->full_ticks)"), "build-up"),
+    # never more than the whole of the stage's damage
+    "build-no-rise": (("if (ticks < fire->top_ticks)\n\t{", "return 1.0f;\n\tif (ticks < fire->top_ticks)\n\t{"),
+                      "build-up"),
+    # rising for ever
+    "build-no-top": (("if (ticks < fire->top_ticks)\n\t{", "if (TRUE)\n\t{"), "build-up"),
+    # the count never stops, so it takes for ever to cool
+    "count-uncapped": (("if (burn->inside < fire->top_ticks)", "if (TRUE)"), "build-up"),
+    # cleared on leaving the fire
+    "out-resets": (("\telse if (++burn->outside > fire->cool_ticks && burn->inside > 0)",
+                    "\telse if ((burn->inside = 0), FALSE)"), "build-in-and-out"),
+    # cools at once
+    "cool-no-hold": (("++burn->outside > fire->cool_ticks", "++burn->outside > 0"), "build-in-and-out"),
+    "never-cools": (("++burn->outside > fire->cool_ticks && burn->inside > 0", "FALSE"), "build-in-and-out"),
+    # the hold counted once, not again after a touch
+    "hold-not-restarted": (("\t\tburn->outside = 0;\n\t\tif (burn->inside < fire->top_ticks)",
+                            "\t\tif (burn->inside < fire->top_ticks)"), "build-in-and-out"),
+    # still building in the last surge
+    "last-surge-builds": (("flat ? 1.0f : royale_beam_build_share(", "royale_beam_build_share("), "build-last-surge"),
+    # the check over once the sweep is done
+    "last-surge-lets-off": (("tick >= last_surge;", "tick >= last_surge && tick < 13500;"), "build-last-surge"),
+    "death-keeps-heat": (("\t\tburn->inside = 0;\n\t\tburn->outside = 0;\n", ""), "build-cleared"),
+    # a new player takes the count of the one who left
+    "slot-keeps-heat": (("if (burn->holder != iterator.datum_index)", "if (!burn->holder)"), "build-cleared"),
+    # every player burnt by the first slot's time in it
+    "share-of-first-slot": (("per_tick *= royale_beam_burns[slot].share;", "per_tick *= royale_beam_burns[0].share;"),
+                            "each-their-own"),
+    "gulag-burns-here": (("return state == ROYALE_PLAYER_ALIVE || state == ROYALE_PLAYER_DOWNED;",
+                          "return state == ROYALE_PLAYER_ALIVE || state == ROYALE_PLAYER_DOWNED || "
+                          "state == ROYALE_PLAYER_GULAG;"), "who-burns"),
+    "client-deals": (("if (network_game_distributed_client() || royale_beam.damage == NONE ||",
+                      "if (royale_beam.damage == NONE ||"), "host-only"),
+    # the share written into the stage's own damage, which the AI's fire and the HUD read
+    "share-into-status": (("per_tick *= royale_beam_burns[slot].share;",
+                           "per_tick *= royale_beam_burns[slot].share, "
+                           "royale_beam.status.damage_per_second *= royale_beam_burns[slot].share;"), "plain-status"),
+    # Royale's players built up too, with no table
+    "royale-builds": (("if (royale_beam.fire.on && VALID_INDEX(slot, ROYALE_MAXIMUM_PLAYERS))",
+                       "if (VALID_INDEX(slot, ROYALE_MAXIMUM_PLAYERS))"), "royale-as-before"),
+}
+
+FUNCTIONS = ["royale_beam_fire_set", "royale_beam_state_burns", "royale_beam_build_share", "royale_beam_burn_flat",
+             "royale_beam_burn_step", "royale_beam_burn_tick", "royale_beam_hit", "royale_beam_damage_tick"]
+
+
+def shipped_fire():
+    """The shipped island file's [fire] table, as struct royale_glassed_fire's values."""
+    table = read("port/assets/glassed/b30.toml").split("\n[fire]\n", 1)[1].split("\n[", 1)[0]
+    values = dict(re.findall(r"^(\w+)\s*=\s*([\d.]+)", table, re.M))
+    names = re.findall(r"^\treal (\w+);", structure(read("port/linux/game/royale.h"), "royale_glassed_fire"), re.M)
+    return "{ " + ", ".join(f"{float(values[name])}f" for name in names) + " }"
+
+
+def generated(fault=None):
+    header = read("port/linux/game/royale.h")
+    beam = read("port/linux/game/royale_beam.c")
+    top = "\n".join([
+        re.search(r"^#define HALO_PORT_MAXIMUM_NETWORK_PLAYERS\b.*$",
+                  read("port/linux/include/halo_port_limits.h"), re.M).group(0),
+        re.search(r"^#define ROYALE_MAXIMUM_PLAYERS\b.*$", header, re.M).group(0),
+        re.search(r"^#define ROYALE_BEAM_DAMAGE_SCALE\b.*$", beam, re.M).group(0),
+        enum_with(header, "ROYALE_PLAYER_NONE = -1"),
+        structure(header, "royale_glassed_fire"),
+        structure(beam, "royale_beam_fire"),
+        structure(beam, "royale_beam_burn"),
+        f"#define SHIPPED_FIRE {shipped_fire()}",
+    ]) + "\n"
+    code = "\n".join(function(beam, name) for name in FUNCTIONS)
+    if fault:
+        code = mutated(code, *fault)
+    return (("under_test_header.inc", top), ("under_test.inc", code))
+
+
+@pytest.mark.parametrize("case", CASES)
+def test_case(case):
+    status, output = run(build("royale_beam_burn", generated()), case)
+    assert status == 0, output
+
+
+@pytest.mark.parametrize("control", NEGATIVE_CONTROLS)
+def test_negative_control(control):
+    fault, case = NEGATIVE_CONTROLS[control]
+    status, output = run(build("royale_beam_burn", generated(fault)), case)
+    assert status == CHECK_FAILED, \
+        f"royale_beam_burn with a fault ({control}) passed '{case}': the test cannot see it"
+
+
+def wiring(beam):
+    """Where the beam starts and ticks the players' fire: [] if all is there."""
+    found = []
+    start = function(beam, "royale_beam_start")
+    if "csmemset(royale_beam_burns, 0, sizeof(royale_beam_burns));" not in start:
+        found.append("a match starts with the last one's time in the fire")
+    if "if (glassed && glassed->fire_count > 0)\n\t\troyale_beam_fire_set(&royale_beam.fire, &glassed->fire," \
+            not in start:
+        found.append("the island file's table is not taken")
+    tick = function(beam, "royale_beam_tick")
+    if "\troyale_beam_burn_tick();\n\troyale_beam_damage_tick();\n" not in tick:
+        found.append("the count is not moved before the damage is dealt")
+    return found
+
+
+def test_the_beam_counts_the_fire():
+    assert wiring(read("port/linux/game/royale_beam.c")) == []
+
+
+WIRING_CONTROLS = {
+    "start-keeps-heat": ("sizeof(royale_beam_burns));\n\troyale_beam.play_start = NONE;\n\troyale_beam.hum",
+                         "sizeof(royale_beam_burns[0]));\n\troyale_beam.play_start = NONE;\n\troyale_beam.hum"),
+    "fire-not-set": ("if (glassed && glassed->fire_count > 0)", "if (FALSE)"),
+    "burn-after-damage": ("\troyale_beam_burn_tick();\n\troyale_beam_damage_tick();\n",
+                          "\troyale_beam_damage_tick();\n\troyale_beam_burn_tick();\n"),
+}
+
+
+@pytest.mark.parametrize("control", WIRING_CONTROLS)
+def test_wiring_control(control):
+    beam = read("port/linux/game/royale_beam.c")
+    assert wiring(mutated(beam, *WIRING_CONTROLS[control])), f"a fault ({control}) went unseen"
