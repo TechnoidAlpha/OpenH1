@@ -1,7 +1,8 @@
 """The real fire on the players of a Glassed game (port/linux/game/royale_beam.c): it takes more the longer a player
 stays in it, by the shipped island file's [fire] table, holds for a while outside and then cools, is cleared by a
 death, a leave or a new player in the slot, is lighter for a player just back from the GULAG or by a beacon until
-they hurt a player of another squad, and is the stage's alone from the last surge on; each player's own, on the
+they hurt a player of another squad, is the stage's alone from the last surge on, and shows as a red that grows with
+the time in it; each player's own, on the
 host alone, never in the stage's numbers the rest reads, and with no table the same sums as before."""
 
 import re
@@ -13,7 +14,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from harness import CHECK_FAILED, build, enum_with, function, mutated, read, run, structure  # noqa: E402
 
-CASES = ["build-up", "build-in-and-out", "build-just-back", "build-back-hurt", "build-last-surge", "build-cleared", "each-their-own", "who-burns",
+CASES = ["build-up", "build-in-and-out", "build-just-back", "build-back-hurt", "build-last-surge", "build-cleared", "build-wash", "each-their-own", "who-burns",
          "host-only", "plain-status", "royale-as-before"]
 
 # the code taken apart, and the case that must catch each fault
@@ -58,6 +59,9 @@ NEGATIVE_CONTROLS = {
     "last-surge-builds": (("flat ? 1.0f : royale_beam_build_share(", "royale_beam_build_share("), "build-last-surge"),
     # the check over once the sweep is done
     "last-surge-lets-off": (("tick >= last_surge;", "tick >= last_surge && tick < 13500;"), "build-last-surge"),
+    "wash-flat": (("0.6f + 0.4f * build;", "1.0f + 0.0f * build;"), "build-wash"),
+    "wash-last-surge-fades": (("return flat && wash < 1.0f ? 1.0f : wash;", "return flat && FALSE ? 1.0f : wash;"),
+                              "build-wash"),
     "death-keeps-heat": (("\t\tburn->inside = 0;\n\t\tburn->outside = 0;\n", ""), "build-cleared"),
     # a new player takes the count of the one who left
     "slot-keeps-heat": (("if (burn->holder != iterator.datum_index)", "if (!burn->holder)"), "build-cleared"),
@@ -79,7 +83,7 @@ NEGATIVE_CONTROLS = {
 }
 
 FUNCTIONS = ["royale_beam_fire_set", "royale_beam_state_burns", "royale_beam_build_share", "royale_beam_burn_flat",
-             "royale_beam_burn_step", "royale_beam_back_over", "royale_beam_burn_tick", "royale_beam_hit",
+             "royale_beam_wash", "royale_beam_burn_step", "royale_beam_back_over", "royale_beam_burn_tick", "royale_beam_hit",
              "royale_beam_damage_tick", "royale_beam_player_hurt"]
 
 
@@ -171,6 +175,38 @@ HOOK_CONTROLS = {
 def test_hook_control(control):
     royale = read("port/linux/game/royale.c")
     assert hits_told(mutated(royale, *HOOK_CONTROLS[control])), f"a fault ({control}) went unseen"
+
+
+def red(beam):
+    """The screen's red by the time in the fire: [] if both the wash and the burning edges take it."""
+    draw = function(beam, "royale_beam_draw")
+    found = []
+    if "royale_beam_wash(royale_beam_build_share(&royale_beam_fire, royale_beam_burns[slot].inside)," not in draw:
+        found.append("the red is not worked out from the time in the fire")
+    if "if (depth > 0.0f && royale_beam_fire.on)" not in draw:
+        found.append("the red changes outside the fire or with no table")
+    for alpha in ("wash * (0.11f + 0.05f * pulse)", "wash * alpha * 0.55f"):
+        if alpha not in draw:
+            found.append(f"{alpha} is not drawn")
+    return found
+
+
+def test_the_red_follows_the_fire():
+    assert red(read("port/linux/game/royale_beam.c")) == []
+
+
+RED_CONTROLS = {
+    "wash-not-worked-out": ("wash = royale_beam_wash(", "wash = 1.0f * ("),
+    "wash-outside-too": ("if (depth > 0.0f && royale_beam_fire.on)", "if (royale_beam_fire.on)"),
+    "haze-unchanged": ("wash * (0.11f + 0.05f * pulse)", "0.11f + 0.05f * pulse"),
+    "edges-unchanged": ("wash * alpha * 0.55f", "alpha * 0.55f"),
+}
+
+
+@pytest.mark.parametrize("control", RED_CONTROLS)
+def test_red_control(control):
+    beam = read("port/linux/game/royale_beam.c")
+    assert red(mutated(beam, *RED_CONTROLS[control])), f"a fault ({control}) went unseen"
 
 
 def test_the_beam_counts_the_fire():

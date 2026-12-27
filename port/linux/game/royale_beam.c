@@ -1368,6 +1368,18 @@ static boolean royale_beam_burn_flat(
 	return last_surge != NONE && tick >= last_surge;
 }
 
+/* the strength of the fire's red on a player's screen, by the share their
+time in it gives: fainter at first, stronger the longer they stay; never
+fainter than the plain red in the last surge */
+static real royale_beam_wash(
+	real build,
+	boolean flat)
+{
+	real wash = 0.6f + 0.4f * build;
+
+	return flat && wash < 1.0f ? 1.0f : wash;
+}
+
 /* one player's tick of the fire: the share of the stage's damage they take
 on it, by the count before this tick is added, then the count moved: up in
 the fire; out of it held for a while, then down a tick a tick. One out of
@@ -2538,6 +2550,7 @@ void royale_beam_draw(
 	real_point3d eye;
 	real depth;
 	real seconds;
+	real wash = 1.0f;
 	short width, height;
 
 	if (!royale_beam_sweeping())
@@ -2556,6 +2569,18 @@ void royale_beam_draw(
 		{
 			object_get_origin(player->unit_index, &eye);
 			depth = royale_beam_depth(&eye);
+		}
+		/* (their time in the fire, as this machine counts it: not the
+		lighter fire of one just back, which the host alone ends) */
+		if (depth > 0.0f && royale_beam_fire.on)
+		{
+			long slot = DATUM_INDEX_TO_ABSOLUTE_INDEX(player_index);
+
+			if (VALID_INDEX(slot, ROYALE_MAXIMUM_PLAYERS) && royale_beam_burns[slot].holder == player_index)
+			{
+				wash = royale_beam_wash(royale_beam_build_share(&royale_beam_fire, royale_beam_burns[slot].inside),
+					royale_beam_burn_flat(royale_beam.ticks, royale_beam_last_surge_start()));
+			}
 		}
 	}
 	/* (in the view's own coordinates: a split screen's lower window's too) */
@@ -2584,12 +2609,12 @@ void royale_beam_draw(
 		{
 			rectangle2d whole = screen;
 
-			draw_quad(&whole, royale_beam_hud_pixel(1.0f, 0.32f, 0.06f, 0.11f + 0.05f * pulse));
+			draw_quad(&whole, royale_beam_hud_pixel(1.0f, 0.32f, 0.06f, wash * (0.11f + 0.05f * pulse)));
 		}
 		for (band = 0; band < bands; band++)
 		{
 			real alpha = strength * (0.5f + 0.25f * pulse) * (1.0f - (real)band / (real)bands);
-			pixel32 color = royale_beam_hud_pixel(1.0f, 0.18f + 0.02f * band, 0.04f, alpha * 0.55f);
+			pixel32 color = royale_beam_hud_pixel(1.0f, 0.18f + 0.02f * band, 0.04f, wash * alpha * 0.55f);
 			rectangle2d strips[4];
 			short strip;
 

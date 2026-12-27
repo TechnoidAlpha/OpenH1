@@ -423,6 +423,24 @@ int main(int argc, char **argv)
 		CHECK(share_of(0) == 1.0f, "back after 6:45: %.3f", share_of(0));
 		return 0;
 	}
+	CASE("build-wash")
+	{
+		real start;
+		real full;
+		real top;
+
+		world();
+		start = royale_beam_build_share(&royale_beam_fire, 0);
+		full = royale_beam_build_share(&royale_beam_fire, 120);
+		top = royale_beam_build_share(&royale_beam_fire, 600);
+		CHECK(near(royale_beam_wash(start, FALSE), 0.8, 1e-5), "at first %.3f", royale_beam_wash(start, FALSE));
+		CHECK(near(royale_beam_wash(full, FALSE), 1.0, 1e-5), "full %.3f", royale_beam_wash(full, FALSE));
+		CHECK(near(royale_beam_wash(top, FALSE), 1.4, 1e-5), "at the most %.3f", royale_beam_wash(top, FALSE));
+		CHECK(royale_beam_wash(start, TRUE) == 1.0f, "in the last surge, cold: %.3f", royale_beam_wash(start, TRUE));
+		CHECK(near(royale_beam_wash(top, TRUE), 1.4, 1e-5), "in the last surge, hot: %.3f",
+			royale_beam_wash(top, TRUE));
+		return 0;
+	}
 	CASE("build-cleared")
 	{
 		static enum royale_player_state const out[] =
