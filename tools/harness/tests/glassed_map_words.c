@@ -1330,7 +1330,7 @@ int main(int argc, char **argv)
 		for (time = 0; time < 5; time++)
 		{
 			long index, quiet = 0, called = 0, taken = 0;
-			real called_height = 0.0f;
+			real called_height = 0.0f, taken_height = 0.0f;
 			unsigned long pale = 0;
 
 			fake_milliseconds = times[time];
@@ -1357,11 +1357,12 @@ int main(int argc, char **argv)
 				if (fabsf(fake_sprites[index].x - x) < 0.5f)
 				{
 					taken++;
-					CHECK(fake_sprites[index].color == GLASSED_MAP_GREY && fabsf(fake_sprites[index].height - base) < 0.01f,
-						"a beacon the fire took beats at %lu ms", times[time]);
+					taken_height = fake_sprites[index].height;
+					CHECK(fake_sprites[index].color == GLASSED_MAP_GREY, "a beacon the fire took beats at %lu ms", times[time]);
 				}
 			}
 			CHECK(quiet == 1 && taken == 1, "%ld quiet and %ld taken at %lu ms", quiet, taken, times[time]);
+			CHECK(fabsf(taken_height - base) < 0.01f, "a beacon the fire took beats at %lu ms", times[time]);
 			CHECK(fabsf(called_height - base * (1.0f + 0.35f * beats[time])) < 0.05f, "a called beacon of height %f at %lu ms",
 				called_height, times[time]);
 			CHECK(fabsf((float)pale - 255.0f * beats[time]) < 2.0f, "a called beacon pale by %lu at %lu ms", pale, times[time]);
