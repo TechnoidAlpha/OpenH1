@@ -5627,6 +5627,9 @@ static void network_game_server_port_settings_apply(
 	{
 		server->game.maximum_players = (byte)PIN(network_game_server_port_settings.maximum_players, 2,
 			MAXIMUM_NETWORK_PLAYER_COUNT);
+		/* (the host's own number, though it be the one the bots had raised
+		it to: network_game_server_port_bots_human_maximum) */
+		network_game_server_bots.written_maximum = NONE;
 	}
 }
 
@@ -5640,7 +5643,21 @@ void network_game_server_port_set_settings(
 	network_game_server_port_settings.name[NETWORK_GAME_NAME_LENGTH - 1] = 0;
 	network_game_server_port_settings.maximum_players = maximum_players;
 	if (server)
+	{
+		byte started_maximum = server->game.maximum_players;
+
 		network_game_server_port_settings_apply(server);
+		/* (a Royale or Glassed round that has started keeps the number every
+		machine was started with, its bots' places in it: the people's most
+		alone is the new one) */
+		if (network_game_server_port_bots_round_kept(server) && maximum_players > 0 &&
+			!network_game_server_lobby_is_open(server))
+		{
+			network_game_server_port_bots_human_maximum(server);
+			server->game.maximum_players = started_maximum;
+			network_game_server_bots.written_maximum = started_maximum;
+		}
+	}
 }
 
 void network_game_server_port_cooperative_won(

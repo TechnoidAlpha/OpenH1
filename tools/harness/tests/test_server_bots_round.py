@@ -1,7 +1,8 @@
 """The bots of a game in progress as people come and go (source/networking/network_server_manager.c): a Royale or
 Glassed round keeps the bots it began with, since one who joins in play only watches; a full game gives up a bot that
 is out before one in the fight, and a person's squadmate last (port/linux/game/royale.c), and one the bots
-fill starts with places over its people's most, so it is not full; a Duel fighter stays to the
+fill starts with places over its people's most, so it is not full, and the host's MAX PLAYERS is taken whatever it
+is, the clients' number left alone once the round has started; a Duel fighter stays to the
 end of the round (port/linux/game/duel.c); every other game's bots leave and come back as before."""
 
 import re
@@ -14,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from harness import CHECK_FAILED, build, constant, enum_with, function, mutated, read, run, structure  # noqa: E402
 
 CASES = ["joiner-in-play", "leaver-in-play", "lobby-phase", "no-people", "full-out-first", "full-order", "duel-line",
-         "slayer", "room-kept", "numbers-agree", "people-capped", "other-room", "top"]
+         "slayer", "room-kept", "numbers-agree", "people-capped", "other-room", "top", "max-raised", "max-new-game", "max-again", "max-past", "max-slayer"]
 
 SERVER = "source/networking/network_server_manager.c"
 ROYALE = "port/linux/game/royale.c"
@@ -30,6 +31,7 @@ FUNCTIONS = [
     (SERVER, "network_game_server_port_bots_leaver"), (SERVER, "network_game_server_port_bots_leave"),
     (SERVER, "network_game_server_port_bots_ingame"), (SERVER, "network_game_server_port_bots_make_room"),
     (SERVER, "network_game_server_has_room_for_player"),
+    (SERVER, "network_game_server_port_settings_apply"), (SERVER, "network_game_server_port_set_settings"),
 ]
 
 # a fault, the function it is in, and the cases that must catch it
@@ -62,6 +64,12 @@ NEGATIVE_CONTROLS = {
                          "FALSE"), "network_game_server_port_bots_room", ["numbers-agree"]),
     "room-for-all": (("(mode == _game_mode_royale || mode == _game_mode_glassed)", "(TRUE || mode)"),
                      "network_game_server_port_bots_round_kept", ["other-room"]),
+    # (the host's pick of the number the bots had raised it to, taken for no pick)
+    "pick-unseen": (("network_game_server_bots.written_maximum = NONE;", ""),
+                    "network_game_server_port_settings_apply", ["max-raised", "max-new-game"]),
+    # (the clients' number written over in a round that has started)
+    "number-wiped": (("network_game_server_port_bots_round_kept(server) && maximum_players > 0", "FALSE"),
+                     "network_game_server_port_set_settings", ["max-again", "max-past"]),
 }
 
 

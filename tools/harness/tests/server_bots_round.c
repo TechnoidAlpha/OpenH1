@@ -7,13 +7,15 @@ people make one number, so a person who joined took a bot out of the game:
 in a Royale or Glassed round, where they can only watch, a bot still in the
 fight, and in Duel one of the two fighting. A round keeps its bots now, and a
 game with no free place gives up one that is out first. One the bots fill
-starts with places to spare, a number every machine keeps from the start.
+starts with places to spare, a number every machine keeps from the start,
+and the host's MAX PLAYERS, set again or changed, leaves that number alone.
 test_server_bots_round.py takes the constants (config.inc), the server's
 records (records.inc), Royale's and Duel's rules (rules.inc) and the code
 (under_test.inc).
 */
 
 #include "harness.h"
+#include <wchar.h>
 
 #define VALID_INDEX(index, count) ((index) >= 0 && (index) < (count))
 #define MIN(a, b) ((a) > (b) ? (b) : (a))
@@ -43,6 +45,7 @@ struct game_variant_options { short mode; };
 
 struct network_game
 {
+	wchar_t name[16];
 	short player_count;
 	byte maximum_players;
 	struct game_variant variant;
@@ -226,6 +229,9 @@ static long duel_slot(long player_index)
 	return player_index != NONE ? DATUM_INDEX_TO_ABSOLUTE_INDEX(player_index) : NONE;
 }
 
+static void ustrncpy(wchar_t *to, void const *from, long count) { (void)from; memset(to, 0, count * sizeof(*to)); }
+static struct network_game_server *global_network_game_server_get(void) { return &server; }
+static struct { wchar_t name[16]; long maximum_players; } network_game_server_port_settings;
 #include "under_test.inc"
 
 /* ---------- the fixture */
@@ -643,6 +649,70 @@ static void case_top(void)
 	CHECK(quits == 1 && quit_slot == 100, "%d bots left, slot %ld, not the one out", quits, quit_slot);
 }
 
+static long most(void) { return network_game_server_port_bots_human_maximum(&server); }
+static void case_max_raised(void)
+{
+	game(_game_mode_glassed, 1, 7, 16, 8, FALSE);
+	starts();
+	round_in_play();
+	network_game_server_port_set_settings(NULL, 24);
+	CHECK(most() == 24, "MAX PLAYERS put to 24 in play is %ld", most());
+	CHECK(server.game.maximum_players <= started_maximum, "the host takes %d, its clients %ld", server.game.maximum_players, started_maximum);
+}
+static void case_max_new_game(void)
+{
+	game(_game_mode_glassed, 1, 15, 16, 16, FALSE);
+	starts();
+	round_in_play();
+	memset(&server, 0, sizeof(server));
+	memset(server.game.players, NONE, sizeof(server.game.players));
+	server.state = _network_game_server_state_pregame;
+	server.game.variant_options.mode = _game_mode_glassed;
+	network_game_server_port_settings.maximum_players = 32;
+	network_game_server_port_settings_apply(&server);
+	network_game_server_port_bots_room(&server, 0);
+	CHECK(server.game.maximum_players == 32, "a new lobby of 32 has %d places", server.game.maximum_players);
+}
+/* a dedicated server's settings applied again in play, the number the same */
+static void case_max_again(void)
+{
+	game(_game_mode_glassed, 1, 15, 16, 16, FALSE);
+	starts();
+	round_in_play();
+	CHECK(person_joins(1), "%s", "refused");
+	network_game_server_port_set_settings(NULL, 16);
+	CHECK(most() == 16, "the people's most is %ld", most());
+	CHECK(person_joins(2), "%s", "refused");
+	passes(200);
+	CHECK(!quits, "%d bots left for one who watches", quits);
+	clients_agree("the settings applied again");
+}
+/* past what the clients hold: the host's number is never over theirs */
+static void case_max_past(void)
+{
+	long machine;
+
+	game(_game_mode_glassed, 1, 15, 16, 16, FALSE);
+	starts();
+	round_in_play();
+	network_game_server_port_set_settings(NULL, 64);
+	for (machine = 1; machine < 40; machine++)
+		person_joins(machine);
+	clients_agree("a raise past the clients' number");
+}
+/* another game, in play and with ADD: the new number, the bots' places over it at the next look */
+static void case_max_slayer(void)
+{
+	game(_game_mode_none, 1, 4, 16, 16, FALSE);
+	settings.make_room = FALSE;
+	settings.count = 4;
+	network_game_server_port_set_settings(NULL, 24);
+	CHECK(most() == 24 && server.game.maximum_players == 24, "%ld and %d", most(), server.game.maximum_players);
+	settings.count = 3;
+	passes(1);
+	CHECK(server.game.maximum_players == 27, "%d", server.game.maximum_players);
+}
+
 int main(int argc, char **argv)
 {
 	const char *name = argc > 1 ? argv[1] : "";
@@ -660,6 +730,11 @@ int main(int argc, char **argv)
 	else if (!strcmp(name, "people-capped")) case_people_capped();
 	else if (!strcmp(name, "other-room")) case_other_room();
 	else if (!strcmp(name, "top")) case_top();
+	else if (!strcmp(name, "max-raised")) case_max_raised();
+	else if (!strcmp(name, "max-new-game")) case_max_new_game();
+	else if (!strcmp(name, "max-again")) case_max_again();
+	else if (!strcmp(name, "max-past")) case_max_past();
+	else if (!strcmp(name, "max-slayer")) case_max_slayer();
 	else
 	{
 		fprintf(stderr, "no case %s\n", name);
