@@ -231,11 +231,33 @@ void pool_watch_object_memory(
 	pool_watch_refuse(pool);
 }
 
+/* the match's own file is tried once as a match starts, and the log told
+how it went: a line that cannot be added to it is dropped without a word.
+(The file's name is kept out of the log: it may hold a person's.) */
+static void pool_watch_log_try(
+	void)
+{
+	char const *name = config_string("debug.match_log");
+	boolean opened;
+	FILE *file;
+
+	if (!name || !name[0])
+		return;
+	file = fopen(name, "a");
+	opened = file != NULL;
+	if (file)
+		fclose(file);
+	platform_log(opened ? "match log: adding to the file debug.match_log names" :
+		"match log: could not open the file debug.match_log names");
+}
+
 void pool_watch_start(
 	void)
 {
 	pool_watch_reset();
 	pool_watch.on = royale_glassed() && !demo_playing();
+	if (pool_watch.on)
+		pool_watch_log_try();
 }
 
 void pool_watch_tick(

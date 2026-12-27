@@ -13,7 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from harness import CHECK_FAILED, ROOT, build, function, mutated, read, run, structure  # noqa: E402
 
 CASES = ["fifth-of-four", "hundreds", "free-path", "same-results", "most", "not-on-the-list", "effect-pushed-out",
-         "object-memory", "off", "thrown-away", "match-log"]
+         "object-memory", "off", "thrown-away", "match-log", "match-log-unopened"]
 
 WATCH = "port/linux/game/pool_watch.c"
 DATA = "source/memory/data.c"
@@ -45,6 +45,15 @@ NEGATIVE_CONTROLS = {
     # the file begun again with each line, so a second match loses the first
     "match-log-cleared": (WATCH, 'fopen(path, "a")', 'fopen(path, "w")', "match-log"),
     "match-log-unwritten": (WATCH, 'fprintf(file, "%s\\n", line);', ";", "match-log"),
+    # a file that cannot be opened passed over in silence, as it was
+    "match-log-unsaid": (WATCH, "\tif (pool_watch.on)\n\t\tpool_watch_log_try();\n", "", "match-log-unopened"),
+    # every start says the file is being added to
+    "match-log-always-good": (WATCH, "\topened = file != NULL;\n", "\topened = TRUE;\n", "match-log-unopened"),
+    # the file tried when none is named
+    "match-log-unnamed-tried": (WATCH, "\tif (!name || !name[0])\n\t\treturn;\n", "", "match-log-unopened"),
+    # and outside Glassed
+    "match-log-said-in-royale": (WATCH, "\tif (pool_watch.on)\n\t\tpool_watch_log_try();\n",
+                                 "\tpool_watch_log_try();\n", "match-log-unopened"),
 }
 
 

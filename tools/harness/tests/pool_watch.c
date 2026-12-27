@@ -430,6 +430,37 @@ int main(int argc, char **argv)
 		CHECK(!strncmp(text, "glassed pool: ", 14) && text[length - 1] == '\n', "not a line each: %s", text);
 		/* and the log has them too */
 		CHECK(line_count >= 4, "the log has %ld", line_count);
+		/* each start said the file could be added to */
+		CHECK(count_lines("match log: adding to ") == 2 && !count_lines("match log: could not open "),
+			"the file's opening said %ld times", count_lines("match log: adding to "));
+		return 0;
+	}
+	CASE("match-log-unopened")
+	{
+		/* a file in a folder that is not there: said once at the start, and the
+		lines still reach the log */
+		struct data_array *data = array_new("particle", 4, 16);
+
+		snprintf(fake_match_log, sizeof(fake_match_log), "%s.no-such-folder/match.log", argv[0]);
+		pool_watch_start();
+		CHECK(count_lines("match log: could not open ") == 1 && !count_lines("match log: adding to "),
+			"a file that cannot be opened said %ld times", count_lines("match log: could not open "));
+		CHECK(!strstr(line_with("match log: "), "no-such-folder"), "the file's name is in the log: %s",
+			line_with("match log: "));
+		tick(30);
+		for (index = 0; index < 5; index++)
+			datum_new(data);
+		pool_watch_end();
+		CHECK(count_lines("do=full pool=particle") == 1, "the line is lost with the file: %ld",
+			count_lines("do=full pool=particle"));
+		/* and with no file named, nothing is said of one */
+		fake_match_log[0] = 0;
+		pool_watch_start();
+		CHECK(count_lines("match log: ") == 1, "a file not asked for is spoken of: %ld", count_lines("match log: "));
+		fake_glassed = FALSE;
+		snprintf(fake_match_log, sizeof(fake_match_log), "%s.no-such-folder/match.log", argv[0]);
+		pool_watch_start();
+		CHECK(count_lines("match log: ") == 1, "said outside Glassed: %ld", count_lines("match log: "));
 		return 0;
 	}
 	fprintf(stderr, "no case '%s'\n", case_name);
