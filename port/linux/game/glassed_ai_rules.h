@@ -229,6 +229,14 @@ unit is worth, a hit a second: the boss's share for a unit of the boss, 1 for
 any other */
 real glassed_ai_fire_share(boolean boss);
 
+/* the boss's prize is marked on the map while it is placed, not taken, on
+this machine (here) and held by nobody; its line comes this many ticks after
+this machine first has its number, once, if it is marked then (the object may
+come later: the line waits for it) */
+#define GLASSED_AI_PRIZE_LINE_TICKS 30
+boolean glassed_ai_prize_marked(boolean placed, boolean taken, boolean here, boolean held);
+boolean glassed_ai_prize_line_due(long now, long first_seen, boolean marked, boolean told);
+
 /* the drops of the Covenant's units, the Marines' and the boss's (each a
 followed unit's), rationed as the loot is: a weapon's rounds (loaded, or in
 reserve) never more than it held nor than the loot places that weapon with;

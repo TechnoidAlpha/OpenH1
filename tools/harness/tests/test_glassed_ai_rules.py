@@ -28,7 +28,7 @@ from harness import CHECK_FAILED, build, function, mutated, read, run  # noqa: E
 CASES = ["names", "strict", "bounds", "none", "kill", "kill_bounds", "teams", "team_slots", "off", "squads_draw", "squads_wanted",
          "bot_fight", "squads_forced", "bot_marines", "marines_enemy", "marines_damage", "marines_near", "marines_drop_start",
          "marines_held", "marines_hit_held", "marines_retell", "marines_test", "sight_test", "sight_tell", "sight_in_front", "boxes_out",
-         "boss_test", "boss_prize", "boss_fire_took", "boss_feed", "boss_feed_taken", "boss_killer", "drops", "fire_share"]
+         "boss_test", "boss_prize", "prize_marked", "prize_line", "boss_fire_took", "boss_feed", "boss_feed_taken", "boss_killer", "drops", "fire_share"]
 
 # the interface the cases call, and the helpers it calls
 FUNCTIONS = ["glassed_ai_test_parse", "glassed_ai_kill_parse", "glassed_ai_player_team", "glassed_ai_squads_wanted", "glassed_ai_squads_draw",
@@ -36,7 +36,8 @@ FUNCTIONS = ["glassed_ai_test_parse", "glassed_ai_kill_parse", "glassed_ai_playe
              "glassed_ai_marines_near", "glassed_ai_marines_drop_start", "glassed_ai_marines_held",
              "glassed_ai_marines_hit_held", "glassed_ai_marines_retell", "glassed_ai_marines_test_parse",
              "glassed_ai_sight_test_parse", "glassed_ai_sight_tell", "glassed_ai_sight_in_front", "glassed_ai_boxes_out",
-             "glassed_ai_boss_test_parse", "glassed_ai_boss_prize_due", "glassed_ai_boss_fire_took",
+             "glassed_ai_boss_test_parse", "glassed_ai_boss_prize_due", "glassed_ai_prize_marked",
+             "glassed_ai_prize_line_due", "glassed_ai_boss_fire_took",
              "glassed_ai_boss_feed_due", "glassed_ai_boss_feed_taken",
              "glassed_ai_boss_killer", "glassed_ai_fire_share",
              "glassed_ai_drop_rounds", "glassed_ai_drop_age", "glassed_ai_drop_grenades"]
@@ -204,6 +205,16 @@ NEGATIVE_CONTROLS = {
     # a prize in the burnt ground, for a boss no player ended
     "prize-anyway": (("dead >= count && !placed && !fire;", "dead >= count && !placed;"), "boss_prize",
                      "a prize placed when the fire took the last Hunter"),
+    # the mark kept while a unit holds the prize, or after it was taken
+    "marked-held": (("return placed && !taken && here && !held;", "return placed && !taken && here;"), "prize_marked",
+                    "marked while held"),
+    "marked-taken": (("return placed && !taken && here && !held;", "return placed && here && !held;"), "prize_marked",
+                     "marked once taken"),
+    # the prize's line as it lands, told of one already taken, or told again
+    "prize-line-at-once": (("now - first_seen >= GLASSED_AI_PRIZE_LINE_TICKS", "now - first_seen >= 0"), "prize_line",
+                           "a line before its second"),
+    "prize-line-taken": (("return !told && marked && ", "return !told && "), "prize_line", "a line for a prize not marked"),
+    "prize-line-twice": (("return !told && marked && ", "return marked && "), "prize_line", "a line twice"),
     # (a client's) the prize not looked at: a fall off a cliff, which leaves one, told as the fire's
     "fire-prize-unasked": (("return down && killer == NONE && prize == NONE;", "return down && killer == NONE;"),
                            "boss_fire_took", "a fall that left a prize read as the fire's"),

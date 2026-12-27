@@ -559,6 +559,31 @@ int main(int argc, char **argv)
 		CHECK(!glassed_ai_boss_prize_due(0, 0, FALSE, FALSE), "a prize placed with no boss");
 		CHECK(!glassed_ai_boss_prize_due(2, 2, FALSE, TRUE), "a prize placed when the fire took the last Hunter");
 	}
+	else CASE("prize_marked")
+	{
+		int mix;
+
+		for (mix = 0; mix < 16; mix++)
+		{
+			boolean placed = (mix & 1) != 0, taken = (mix & 2) != 0, here = (mix & 4) != 0, held = (mix & 8) != 0;
+			boolean marked = glassed_ai_prize_marked(placed, taken, here, held);
+
+			CHECK(!(marked && held), "marked while held (%d)", mix);
+			CHECK(!(marked && taken), "marked once taken (%d)", mix);
+			CHECK(marked == (mix == 5), "placed %d taken %d here %d held %d: marked %d", placed, taken, here, held, marked);
+		}
+	}
+	else CASE("prize_line")
+	{
+		CHECK(!glassed_ai_prize_line_due(1029, 1000, TRUE, FALSE) && !glassed_ai_prize_line_due(1000, 1000, TRUE, FALSE),
+			"a line before its second");
+		CHECK(glassed_ai_prize_line_due(1030, 1000, TRUE, FALSE), "no line a second after");
+		CHECK(!glassed_ai_prize_line_due(1030, 1000, FALSE, FALSE), "a line for a prize not marked");
+		CHECK(!glassed_ai_prize_line_due(1031, 1000, TRUE, TRUE), "a line twice");
+		CHECK(!glassed_ai_prize_line_due(5000, NONE, TRUE, FALSE), "a line with no number had");
+		/* (the object late: as it arrives) */
+		CHECK(glassed_ai_prize_line_due(1300, 1000, TRUE, FALSE), "no line for an object that came late");
+	}
 	else CASE("boss_fire_took")
 	{
 		/* (a client's, from the host's state: a fall, the killer's slot, the

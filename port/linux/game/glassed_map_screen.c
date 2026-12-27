@@ -1020,6 +1020,11 @@ static void glassed_map_marker(
 		glassed_map_sprite_draw(&glassed_map_crown, x, y, height, 0.0f,
 			glassed_map_color(view, GLASSED_MAP_RED, 1.0f));
 		break;
+	case GLASSED_SCREEN_MARKER_PRIZE:
+		/* (the pods' colour: a thing to take) */
+		glassed_map_sprite_draw(&glassed_map_crown, x, y, height, 0.0f,
+			glassed_map_color(view, GLASSED_MAP_NEXT, 1.0f));
+		break;
 	}
 }
 
@@ -1044,7 +1049,7 @@ static void glassed_map_marker_label(
 	boolean right = glassed_map_words_right(view, x);
 
 	if (marker->kind == GLASSED_SCREEN_MARKER_POD || marker->kind == GLASSED_SCREEN_MARKER_HUNTERS ||
-		marker->kind == GLASSED_SCREEN_MARKER_SQUAD)
+		marker->kind == GLASSED_SCREEN_MARKER_PRIZE || marker->kind == GLASSED_SCREEN_MARKER_SQUAD)
 	{
 		words = 62.0f * scale;
 	}
@@ -1093,6 +1098,10 @@ static void glassed_map_marker_words(
 			return;
 		usnprintf(text, NUMBEROF(text) - 1, L"HUNTERS");
 		color = GLASSED_MAP_RED;
+		break;
+	case GLASSED_SCREEN_MARKER_PRIZE:
+		usnprintf(text, NUMBEROF(text) - 1, L"PRIZE");
+		color = GLASSED_MAP_NEXT;
 		break;
 	default:
 		return;
@@ -1168,6 +1177,8 @@ static real glassed_map_key(
 	for (index = 0; index < (short)NUMBEROF(rows); index++)
 	{
 		real middle = y + 0.5f * tall;
+		/* (while their prize lies there, the Hunters' row is the prize's) */
+		boolean prize = rows[index].kind == GLASSED_SCREEN_MARKER_HUNTERS && model->have_prize;
 
 		/* (the rows under one left out close up) */
 		if (!glassed_map_key_has(model, rows[index].kind))
@@ -1196,14 +1207,14 @@ static real glassed_map_key(
 				struct glassed_screen_marker marker;
 
 				memset(&marker, 0, sizeof(marker));
-				marker.kind = rows[index].kind;
+				marker.kind = prize ? GLASSED_SCREEN_MARKER_PRIZE : rows[index].kind;
 				marker.facing = 0.25f * GLASSED_MAP_PI;
 				glassed_map_marker(view, &marker, x + 9.0f * scale, middle);
 			}
 			break;
 		}
 		glassed_map_text(view, x + 25.0f * scale, middle - half_height, layout->column_x1 - x - 25.0f * scale, 0,
-			size, GLASSED_MAP_PALE, 1.0f, rows[index].name);
+			size, GLASSED_MAP_PALE, 1.0f, prize ? L"HUNTERS' PRIZE" : rows[index].name);
 		y += tall;
 	}
 	return y;

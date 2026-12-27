@@ -41,9 +41,14 @@ player whose hit came last, within half a second of it); when every one is
 dead it places, once, one item of Glassed's loot of the file's prize tier
 at the last one's body (royale_loot_place_prize), loot as any other from
 then on, and puts one line in the feed on each local player's screen, "<the
-killer> killed the Hunters" or "The Hunters died" (no player's hit: a fall,
+killer> KILLED THE HUNTERS" or "The Hunters died" (no player's hit: a fall,
 the AI). When the fire's hit ends the last of them, whoever hurt it before,
 there is no killer and no prize, and the line is "THE FIRE TOOK THE HUNTERS".
+The prize is marked on every machine's map while it lies there
+(glassed_ai_prize_place), and a second after it lands "THE HUNTERS' PRIZE IS
+ON THE GROUND" goes to each local player, if it still lies there. Once taken
+it is marked no more, dropped again or not: the host's taking is in its
+state.
 The host's state carries the units, their deaths, the killer and the prize
 (royale.c), so a client shows the same line (a fall with neither killer nor
 prize is the fire's: glassed_ai_boss_fire_took) and logs the same deaths.
@@ -359,6 +364,13 @@ static struct
 	boolean prize_taken;
 	/* (a client's) the host's word that the prize has been taken */
 	boolean host_prize_taken;
+	/* (every machine's) the tick this machine first had the prize's number,
+	for its line (NONE: no line to come), the line told, and the mark's on
+	and off told */
+	long prize_since;
+	boolean prize_line_told;
+	boolean mark_on_told;
+	boolean mark_off_told;
 	/* (a client's) the host's last state of it, and a state of it taken
 	before (none yet: the next is this machine's first) */
 	boolean state_boss_down;
@@ -396,6 +408,7 @@ static void glassed_ai_clear(
 		glassed_ai.player_unit[slot] = NONE;
 	glassed_ai.boss_killer = NONE;
 	glassed_ai.prize = NONE;
+	glassed_ai.prize_since = NONE;
 	for (slot = 0; slot < GLASSED_AI_BOSS_UNITS; slot++)
 	{
 		glassed_ai.boss_unit[slot] = NONE;
@@ -2196,7 +2209,7 @@ static void glassed_ai_boss_feed(
 	if (fire)
 		usnprintf(text, NUMBEROF(text) - 1, L"THE FIRE TOOK THE HUNTERS");
 	else if (name[0])
-		usnprintf(text, NUMBEROF(text) - 1, L"%s killed the Hunters", name);
+		usnprintf(text, NUMBEROF(text) - 1, L"%s KILLED THE HUNTERS", name);
 	else
 		usnprintf(text, NUMBEROF(text) - 1, L"The Hunters died");
 	text[NUMBEROF(text) - 1] = 0;
@@ -2308,6 +2321,8 @@ static void glassed_ai_boss_tick(
 	glassed_ai.prize_point = point;
 	glassed_ai.prize = royale_loot_place_prize(glassed_ai.boss_config->prize_tier,
 		royale_match_seed() ^ GLASSED_AI_BOSS_PRIZE_SEED, &point, &name);
+	if (glassed_ai.prize != NONE)
+		glassed_ai.prize_since = royale_match_time();
 	platform_log("glassed ai: t%ld the boss's prize placed: object %ld %s (%s loot) at (%.2f %.2f %.2f)%s, at the body of"
 		" unit %ld", royale_match_time(), glassed_ai_absolute(glassed_ai.prize), name,
 		glassed_ai_tier_names[PIN(glassed_ai.boss_config->prize_tier, 0, (short)NUMBEROF(glassed_ai_tier_names) - 1)],
@@ -2357,6 +2372,53 @@ static void glassed_ai_boss_second(
 	else
 		platform_log("glassed ai: t%ld the boss near: %d alive, the nearest player on the ground %ld, %.1f away",
 			royale_match_time(), (int)alive, nearest, nearest_distance);
+}
+
+boolean glassed_ai_prize_place(
+	real_point3d *place)
+{
+	struct object_datum *object = glassed_ai.prize != NONE ? object_try_and_get(glassed_ai.prize) : NULL;
+	boolean taken = network_game_distributed_client() ? glassed_ai.host_prize_taken : glassed_ai.prize_taken;
+
+	if (!glassed_ai_prize_marked(glassed_ai.prize != NONE, taken, object != NULL,
+		object && object->object.parent_object_index != NONE))
+	{
+		return FALSE;
+	}
+	object_get_origin(glassed_ai.prize, place);
+	return TRUE;
+}
+
+/* (every machine's, each tick) the prize's mark told on and off, once each,
+and its line to each local player when it is due
+(glassed_ai_prize_line_due) */
+static void glassed_ai_prize_mark(
+	void)
+{
+	real_point3d place;
+	boolean marked = glassed_ai_prize_place(&place);
+	short local_player_index;
+
+	if (marked && !glassed_ai.mark_on_told)
+	{
+		glassed_ai.mark_on_told = TRUE;
+		platform_log("glassed ai: t%ld the prize's mark on, at (%.2f %.2f %.2f)", royale_match_time(), place.x, place.y,
+			place.z);
+	}
+	if (!marked && glassed_ai.mark_on_told && !glassed_ai.mark_off_told)
+	{
+		glassed_ai.mark_off_told = TRUE;
+		platform_log("glassed ai: t%ld the prize's mark off", royale_match_time());
+	}
+	if (!glassed_ai_prize_line_due(royale_match_time(), glassed_ai.prize_since, marked, glassed_ai.prize_line_told))
+		return;
+	glassed_ai.prize_line_told = TRUE;
+	for (local_player_index = 0; local_player_index < MAXIMUM_NUMBER_OF_LOCAL_PLAYERS; local_player_index++)
+	{
+		if (local_player_get_player_index(local_player_index) != NONE)
+			hud_print_message(local_player_index, L"THE HUNTERS' PRIZE IS ON THE GROUND");
+	}
+	platform_log("glassed ai: t%ld the prize's line: the Hunters' prize is on the ground", royale_match_time());
 }
 
 /* (every machine's, each tick) the prize: seen (a client's first sight of
@@ -2452,6 +2514,9 @@ static void glassed_ai_boss_take(
 	{
 		glassed_ai.prize = glassed_ai.state_prize;
 		glassed_ai.prize_placed = TRUE;
+		/* (a number in this machine's first state is old news: no line) */
+		if (glassed_ai.state_boss_taken)
+			glassed_ai.prize_since = royale_match_time();
 	}
 	glassed_ai.host_prize_taken |= glassed_ai.state_prize_taken;
 	if (glassed_ai.state_boss_down && !glassed_ai.boss_down)
@@ -2663,6 +2728,7 @@ static void glassed_ai_covenant_tick(
 		glassed_ai.last_second = second;
 	}
 	glassed_ai_prize_watch();
+	glassed_ai_prize_mark();
 	if (!glassed_ai.counted && second >= GLASSED_AI_COUNT_SECOND)
 	{
 		glassed_ai.counted = TRUE;

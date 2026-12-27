@@ -452,6 +452,24 @@ boolean glassed_ai_boss_prize_due(
 	return count > 0 && dead >= count && !placed && !fire;
 }
 
+boolean glassed_ai_prize_marked(
+	boolean placed,
+	boolean taken,
+	boolean here,
+	boolean held)
+{
+	return placed && !taken && here && !held;
+}
+
+boolean glassed_ai_prize_line_due(
+	long now,
+	long first_seen,
+	boolean marked,
+	boolean told)
+{
+	return !told && marked && first_seen != NONE && now - first_seen >= GLASSED_AI_PRIZE_LINE_TICKS;
+}
+
 boolean glassed_ai_boss_fire_took(
 	boolean down,
 	long killer,

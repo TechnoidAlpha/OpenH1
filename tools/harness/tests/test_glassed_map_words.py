@@ -14,7 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from harness import CHECK_FAILED, build, enum_with, function, mutated, read, run, structure  # noqa: E402
 
 CASES = ["clock", "walk", "steady", "run", "hud-arrow", "watching", "key", "key-parts", "gulag-off", "beam",
-         "markers", "hunters", "no-island", "action", "downed",
+         "markers", "prize", "hunters", "no-island", "action", "downed",
          "action-words", "up", "log"]
 
 # (the nearest land asked for, and left as it is when there is none to give)
@@ -103,6 +103,14 @@ NEGATIVE_CONTROLS = {
     "pod-falling": (("if (marker->state == GLASSED_SCREEN_POD_FALLING)", "if (0)"), "markers", "the falling pod's words"),
     "pod-clock": (("marker->seconds / 60, marker->seconds % 60", "marker->seconds % 60, marker->seconds / 60"), "markers",
                   "the pod to come's words"),
+    # the prize's crown the Hunters' red, its key row left the Hunters', or a row of its own
+    "prize-red": (("/* (the pods' colour: a thing to take) */\n\t\tglassed_map_sprite_draw(&glassed_map_crown, x, y, height, "
+                   "0.0f,\n\t\t\tglassed_map_color(view, GLASSED_MAP_NEXT, 1.0f));",
+                   "glassed_map_sprite_draw(&glassed_map_crown, x, y, height, 0.0f,\n\t\t\tglassed_map_color(view, "
+                   "GLASSED_MAP_RED, 1.0f));"), "prize", "the prize's crown in"),
+    "prize-key-unswapped": (("rows[index].kind == GLASSED_SCREEN_MARKER_HUNTERS && model->have_prize;", "FALSE;"), "prize",
+                            "the key's row not the prize's"),
+    "prize-key-row": (("\t\ty += tall;\n\t}", "\t\ty += prize ? 2.0f * tall : tall;\n\t}"), "prize", "the key grew a row"),
     # the pair's word gone with the first
     "hunters-first": (("\t\tif (!first)\n", "\t\tif (marker->index != 0)\n"), "hunters", "said 0 times"),
     "hunters-both": (("\t\tif (!first)\n", "\t\tif (0)\n"), "hunters", "said 2 times"),

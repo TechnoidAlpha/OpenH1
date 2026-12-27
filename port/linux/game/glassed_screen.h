@@ -28,6 +28,7 @@ enum glassed_screen_marker_kind
 	GLASSED_SCREEN_MARKER_GULAG, /* the gulag's centre */
 	GLASSED_SCREEN_MARKER_POD, /* a supply pod's spot */
 	GLASSED_SCREEN_MARKER_HUNTERS, /* the boss's units while they live */
+	GLASSED_SCREEN_MARKER_PRIZE, /* their prize, while it lies there */
 	NUMBER_OF_GLASSED_SCREEN_MARKER_KINDS
 };
 
@@ -62,7 +63,7 @@ enum glassed_screen_fire
 #define GLASSED_SCREEN_MAXIMUM_PODS 3
 #define GLASSED_SCREEN_MAXIMUM_HUNTERS 2
 #define GLASSED_SCREEN_MAXIMUM_MARKERS (2 + GLASSED_SCREEN_MAXIMUM_SQUAD + GLASSED_SCREEN_MAXIMUM_BEACONS + \
-	GLASSED_SCREEN_MAXIMUM_PODS + GLASSED_SCREEN_MAXIMUM_HUNTERS)
+	GLASSED_SCREEN_MAXIMUM_PODS + GLASSED_SCREEN_MAXIMUM_HUNTERS + 1)
 
 struct glassed_screen_marker
 {
@@ -85,11 +86,12 @@ struct glassed_screen_model
 	real radius; /* world units: the fire's reach now, and at its target */
 	real target_radius;
 	/* what this match has for the viewer, for the key's rows and the map's
-	words: a gulag, a squad-mate for a beacon to bring back, and the
-	Covenant's Hunters (alive or not) */
+	words: a gulag, a squad-mate for a beacon to bring back, the Covenant's
+	Hunters (alive or not), and their prize lying there */
 	boolean have_gulag;
 	boolean have_squadmate;
 	boolean have_hunters;
+	boolean have_prize;
 	short count;
 	struct glassed_screen_marker markers[GLASSED_SCREEN_MAXIMUM_MARKERS];
 };
@@ -155,6 +157,10 @@ struct glassed_screen_input
 	real hunter_x[GLASSED_SCREEN_MAXIMUM_HUNTERS];
 	real hunter_y[GLASSED_SCREEN_MAXIMUM_HUNTERS];
 	boolean hunter_living[GLASSED_SCREEN_MAXIMUM_HUNTERS];
+	/* their prize, while it lies there (glassed_ai_prize_place) */
+	boolean have_prize;
+	real prize_x;
+	real prize_y;
 };
 
 /* a world point in map coordinates (glassed_screen.h's top); FALSE (and

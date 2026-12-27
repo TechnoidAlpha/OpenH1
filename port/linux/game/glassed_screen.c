@@ -216,6 +216,7 @@ void glassed_screen_model_make(
 	model->have_gulag = input->have_gulag;
 	model->have_squadmate = input->have_squadmate;
 	model->have_hunters = input->have_hunters;
+	model->have_prize = input->have_prize;
 	/* you and your facing */
 	if (input->viewer_living)
 	{
@@ -293,6 +294,9 @@ void glassed_screen_model_make(
 			glassed_screen_add(model, input, GLASSED_SCREEN_MARKER_HUNTERS, index, input->hunter_x[index],
 				input->hunter_y[index]);
 	}
+	/* their prize, while it lies there */
+	if (input->have_prize)
+		glassed_screen_add(model, input, GLASSED_SCREEN_MARKER_PRIZE, 0, input->prize_x, input->prize_y);
 }
 
 short glassed_screen_pod_line(
@@ -706,6 +710,16 @@ boolean glassed_screen_model_build(
 			input.hunter_living[index] = living[index];
 		}
 	}
+	{
+		real_point3d place;
+
+		input.have_prize = glassed_ai_prize_place(&place);
+		if (input.have_prize)
+		{
+			input.prize_x = place.x;
+			input.prize_y = place.y;
+		}
+	}
 	glassed_screen_model_make(&input, model);
 	return TRUE;
 }
@@ -977,7 +991,7 @@ static void glassed_screen_log_model(
 	{
 		struct glassed_screen_marker const *marker = &model.markers[index];
 		static char const *const kinds[NUMBER_OF_GLASSED_SCREEN_MARKER_KINDS] =
-			{ "you", "squad", "beacon", "gulag", "pod", "hunter" };
+			{ "you", "squad", "beacon", "gulag", "pod", "hunter", "prize" };
 
 		length += snprintf(text + length, sizeof(text) - (size_t)length, "; %s %d %.3f %.3f",
 			kinds[marker->kind], marker->index, marker->u, marker->v);

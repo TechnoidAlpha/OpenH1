@@ -1304,6 +1304,43 @@ int main(int argc, char **argv)
 		}
 		return 0;
 	}
+	CASE("prize")
+	{
+		/* their prize where it lies: one pale crown, PRIZE once on the map,
+		HUNTERS' PRIZE in the key, and as many rows as before */
+		struct glassed_map_layout const *layout = &fake_drawn.layout;
+		long index, crowns = 0;
+		real beam_row, x, y;
+		pixel32 color = 0;
+
+		fake_fire(0.0f, 100 * TICKS);
+		fake_input.hunter_count = 2;
+		fake_input.hunter_living[0] = fake_input.hunter_living[1] = FALSE;
+		fake_model_make();
+		fake_draw(853.0f, 480.0f);
+		beam_row = fake_text[fake_said("THE BEAM")].y;
+		CHECK(fake_times_said("PRIZE") == 0 && fake_times_said("HUNTERS' PRIZE") == 0 && fake_times_said("HUNTERS") == 1,
+			"a prize said with none lying");
+		fake_input.have_prize = TRUE;
+		fake_input.prize_x = 20.0f;
+		fake_input.prize_y = 0.0f;
+		fake_model_make();
+		fake_draw(853.0f, 480.0f);
+		for (index = 0; index < fake_sprite_count; index++)
+			crowns += fake_sprites[index].sprite == &glassed_map_crown && fake_sprites[index].x < layout->map_x1;
+		CHECK(crowns == 1, "%ld crowns on the map", crowns);
+		PLACE(20.0f, 0.0f);
+		CHECK(sprite_at(x, y, &color) == &glassed_map_crown && color == GLASSED_MAP_NEXT, "the prize's crown in %06X", color);
+		CHECK(fake_times_said("PRIZE") == 1, "PRIZE said %ld times", fake_times_said("PRIZE"));
+		CHECK(fake_times_said("HUNTERS' PRIZE") == 1 && fake_times_said("HUNTERS") == 0, "the key's row not the prize's");
+		for (index = 0; index < fake_sprite_count; index++)
+		{
+			if (fake_sprites[index].sprite == &glassed_map_crown && fake_sprites[index].x >= layout->map_x1)
+				CHECK(fake_sprites[index].color == GLASSED_MAP_NEXT, "the key's crown in %06X", fake_sprites[index].color);
+		}
+		CHECK(fabsf(fake_text[fake_said("THE BEAM")].y - beam_row) < 0.01f, "the key grew a row");
+		return 0;
+	}
 	CASE("hunters")
 	{
 		/* one word for the pair; the second's once the first is dead */

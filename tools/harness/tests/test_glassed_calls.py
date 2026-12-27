@@ -1,6 +1,7 @@
 """Glassed's calls in the game's own code, where the rules' tests (test_glassed_ai_rules.py and the screen's) cannot see:
 the Marines' fight asks the drop's clock and not the players, the host works out each tick whether a person is near and
-tells each side again, and a hit on the two groups is asked whether it is held before its share is taken."""
+tells each side again, and a hit on the two groups is asked whether it is held before its share is taken. The prize's
+line asks whether the prize is marked, not whether the Hunters fell, and the map's log names its marker."""
 
 import re
 import sys
@@ -12,7 +13,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from harness import function, mutated, read  # noqa: E402
 
 AI = "port/linux/game/glassed_ai.c"
-FILES = (AI,)
+SCREEN = "port/linux/game/glassed_screen.c"
+FILES = (AI, SCREEN)
 
 # what must be there, each once and in this order: the file, the function, the lines, and what is wrong without them
 ORDERS = [
@@ -30,6 +32,12 @@ ORDERS = [
                                "glassed_ai.marines_config->ai_damage, held);", "*damage *= share;",
                                "glassed_ai.side_hits[side]++;"),
      "a held hit is not asked for before its share"),
+    (AI, "glassed_ai_prize_mark", ("glassed_ai_prize_place(&place);",
+                                   "glassed_ai_prize_line_due(royale_match_time(), glassed_ai.prize_since, marked,",
+                                   "THE HUNTERS' PRIZE IS ON THE GROUND"),
+     "the prize's line does not ask the prize"),
+    (SCREEN, "glassed_screen_log_model", ('{ "you", "squad", "beacon", "gulag", "pod", "hunter", "prize" };',),
+     "a marker's kind has no name in the log"),
 ]
 
 
@@ -66,6 +74,10 @@ NEGATIVE_CONTROLS = {
                          "nothing looks who is near"),
     "held-not-passed": (AI, "glassed_ai.marines_config->ai_damage, held);",
                         "glassed_ai.marines_config->ai_damage, FALSE);", "held hit"),
+    "line-by-the-fall": (AI, "glassed_ai_prize_line_due(royale_match_time(), glassed_ai.prize_since, marked,",
+                         "glassed_ai_prize_line_due(royale_match_time(), glassed_ai.prize_since, glassed_ai.boss_down,",
+                         "does not ask the prize"),
+    "prize-unnamed": (SCREEN, '"hunter", "prize" };', '"hunter" };', "no name in the log"),
 }
 
 

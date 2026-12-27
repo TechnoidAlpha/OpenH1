@@ -17,7 +17,7 @@ from harness import CHECK_FAILED, build, constant, enum_with, function, mutated,
 
 CASES = ["map", "fire", "pod-state", "model", "squadmate-had", "callout-host", "callout-client", "callout-late", "callout-early",
          "pod-falls", "arrow",
-         "told", "words", "way", "tags", "squad-others", "squad-shown", "squadmate", "enemy", "pings-gate",
+         "prize", "told", "words", "way", "tags", "squad-others", "squad-shown", "squadmate", "enemy", "pings-gate",
          "pings-host", "pings-sees", "pings-late", "pings-sent"]
 
 # a fault, the case that must catch it, and the check's message it must fail at
@@ -33,6 +33,8 @@ NEGATIVE_CONTROLS = {
                          "if (!input->squad_living[index])"), "model", "the viewer drawn as their own squad member"),
     # a dead Hunter still drawn
     "dead-hunter": (("if (input->hunter_living[index])", "if (1)"), "model", "a dead Hunter drawn"),
+    # the prize lying, never marked
+    "prize-unmarked": (("\tif (input->have_prize)\n", "\tif (0)\n"), "prize", "0 prizes"),
     # the gulag never shown closed
     "gulag-open": (("if (model->count > before && input->gulag_closed)", "if (0)"), "model", "the gulag"),
     # a gulag drawn where there is none, and the map's key not told whether there is

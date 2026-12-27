@@ -779,6 +779,39 @@ int main(int argc, char **argv)
 		CHECK(glassed_screen_pod_arrow(500, 500, 1000, warning, 180, after), "no arrow at ENDGAME's drop");
 		return 0;
 	}
+	CASE("prize")
+	{
+		/* their prize lying: one marker of it where it lies, never with a
+		Hunter's; none when it does not */
+		static struct glassed_screen_input input;
+		static struct glassed_screen_model model;
+		short index, prizes = 0, hunters = 0;
+
+		memset(&input, 0, sizeof(input));
+		memcpy(input.land_minimum, land_minimum, sizeof(input.land_minimum));
+		memcpy(input.land_maximum, land_maximum, sizeof(input.land_maximum));
+		input.have_hunters = TRUE;
+		input.hunter_count = 2;
+		input.have_prize = TRUE;
+		input.prize_x = 11.0f;
+		input.prize_y = -1.75f;
+		glassed_screen_model_make(&input, &model);
+		CHECK(model.have_prize, "the model says there is no prize");
+		for (index = 0; index < model.count; index++)
+		{
+			hunters += model.markers[index].kind == GLASSED_SCREEN_MARKER_HUNTERS;
+			if (model.markers[index].kind != GLASSED_SCREEN_MARKER_PRIZE)
+				continue;
+			prizes++;
+			CHECK(near(model.markers[index].u, 0.5f) && near(model.markers[index].v, 0.5f), "the prize at %f %f",
+				model.markers[index].u, model.markers[index].v);
+		}
+		CHECK(prizes == 1 && !hunters, "%d prizes and %d Hunters", prizes, hunters);
+		input.have_prize = FALSE;
+		glassed_screen_model_make(&input, &model);
+		CHECK(!model.have_prize && !model.count, "a prize drawn with none lying");
+		return 0;
+	}
 	CASE("told")
 	{
 		CHECK(glassed_screen_pod_told(ROYALE_PLAYER_ALIVE), "an ALIVE player not told");

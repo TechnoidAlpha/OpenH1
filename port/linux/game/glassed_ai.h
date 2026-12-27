@@ -50,6 +50,10 @@ short glassed_ai_covenant_units(long const **units);
 it lives now (every machine's: a client's from the host's state), by the
 unit's own index (0 the first Hunter), at most maximum; how many */
 short glassed_ai_boss_places(real_point3d *places, boolean *living, short maximum);
+/* (glassed_screen.c's map) where the boss's prize lies, while it is marked
+(glassed_ai_prize_marked: on every machine, a client's by the host's word of
+its taking); FALSE (nothing set) when it is not */
+boolean glassed_ai_prize_place(real_point3d *place);
 /* the followed units' groups: a Covenant squad, the squad the Marines fight,
 the Marines, the boss */
 enum
