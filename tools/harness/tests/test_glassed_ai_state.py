@@ -1,6 +1,7 @@
 """The real wire state of Glassed's AI (port/linux/game/glassed_ai.c): the fight, the provoked slots and the boss read
 back as written, NONE as NONE; a killer in any player slot read; the Hunters' fall by the fire told from any other by what
-is sent already; a short buffer, a fall or fight other than 0 or 1, or a
+is sent already; the prize's taking read back; a short buffer, a fight
+other than 0 or 1, an unknown bit of the fall's byte, a taking with no prize or before the fall, or a
 killer past the players refused, nothing taken."""
 
 import re
@@ -25,6 +26,12 @@ NEGATIVE_CONTROLS = {
     # a unit past the boss's count sent as it stands
     "units-past-count": (("index < glassed_ai.boss_count ? glassed_ai.boss_unit[index] : NONE",
                           "glassed_ai.boss_unit[index]"), "round-trip"),
+    # the prize's taking never sent
+    "taken-lost": (("glassed_ai.prize_taken ? GLASSED_AI_BOSS_STATE_TAKEN : 0", "FALSE ? GLASSED_AI_BOSS_STATE_TAKEN : 0"),
+                   "round-trip"),
+    # a taking with no prize, or before the fall, read
+    "taken-no-prize": ((" || glassed_ai_read_four(boss + 2) == NONE))", "))"), "refused"),
+    "taken-no-fall": (("(!(boss[0] & GLASSED_AI_BOSS_STATE_FELL) || ", "("), "refused"),
     # a short state read
     "short-read": (("if (size < 1 + GLASSED_AI_PROVOKED_BYTES + GLASSED_AI_BOSS_STATE_BYTES || buffer[0] > 1",
                     "if (buffer[0] > 1"), "refused"),
@@ -45,6 +52,8 @@ def generated(fault=None):
         define(read("port/linux/game/royale.h"), "ROYALE_MAXIMUM_PLAYERS"),
         define(source, "GLASSED_AI_BOSS_UNITS"),
         define(source, "GLASSED_AI_BOSS_STATE_BYTES"),
+        define(source, "GLASSED_AI_BOSS_STATE_FELL"),
+        define(source, "GLASSED_AI_BOSS_STATE_TAKEN"),
     ])
     code = "\n".join(function(source, name) for name in ["glassed_ai_write_four", "glassed_ai_read_four",
                                                          "glassed_ai_write_network_state", "glassed_ai_read_network_state"])

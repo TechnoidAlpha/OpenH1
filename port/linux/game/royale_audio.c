@@ -8,6 +8,9 @@ Everything here is the map's own sounds (b30's, Silent Cartographer's):
   as the first squads land;
 - the final few squads (ENDGAME): the level's driving music
   (levels\b30\music\b30_05);
+- a call for a Pelican held at a beacon (Glassed): the level's control-panel
+  tone (sound\sfx\impulse\panel\activate_panel) at the beacon, its reach
+  raised for the game and given back after;
 - the win (RESULTS): the level's extraction music
   (sound\sinomatixx_music\b30_extraction_music);
 - the announcer (sound\dialog\multiplayer1\...): a squad wiped, the final
@@ -25,6 +28,7 @@ player hears the same thing. Nothing here changes a rule. */
 
 #include "cseries.h"
 #include "cache/cache_files.h"
+#include "scenario/scenario.h"
 #include "sound/game_sound.h"
 #include "sound/sound_definitions.h"
 #include "tag_files/tag_groups.h"
@@ -49,6 +53,7 @@ enum
 	_audio_announcer_wipe,
 	_audio_announcer_final_two,
 	_audio_announcer_game_over,
+	_audio_beacon_tone,
 	NUMBER_OF_ROYALE_AUDIO_SOUNDS
 };
 
@@ -69,6 +74,8 @@ static char const *const royale_audio_sound_names[NUMBER_OF_ROYALE_AUDIO_SOUNDS]
 	/* (two squads left: the last minute's call) */
 	"sound\\dialog\\multiplayer1\\one_minute_to_win",
 	"sound\\dialog\\multiplayer1\\game_over",
+	/* (a panel's: loud, low, swelling and falling; 1.1 s) */
+	"sound\\sfx\\impulse\\panel\\activate_panel",
 };
 
 static char const *const royale_audio_music_names[NUMBER_OF_ROYALE_AUDIO_MUSIC] =
@@ -89,6 +96,10 @@ this long after the first ends */
 /* the announcer, the radio and the music's loudness */
 #define ROYALE_AUDIO_VOICE_SCALE 1.0f
 #define ROYALE_AUDIO_MUSIC_GAIN 1.0f
+/* the beacon tone's reach (world units): full loudness within the first,
+heard out to the second (the sound's class gives it 5) */
+#define ROYALE_AUDIO_CALL_NEAR 8.0f
+#define ROYALE_AUDIO_CALL_REACH 60.0f
 
 /* ---------- the module's state */
 
@@ -107,6 +118,9 @@ static struct
 	/* (INSERTION) the phase time the second radio line plays at */
 	long radio_second_time;
 	boolean final_two_announced;
+	/* the beacon tone's own reach, while a game has it raised (NULL: not) */
+	struct sound_definition *call_definition;
+	real call_distances[2];
 } royale_audio;
 
 enum
@@ -525,7 +539,55 @@ static void royale_audio_announcer_borrow(
 	}
 }
 
+/* the beacon tone's reach raised, for the game */
+static void royale_audio_call_take(
+	void)
+{
+	struct sound_definition *definition;
+
+	royale_audio.call_definition = NULL;
+	if (royale_audio.sounds[_audio_beacon_tone] == NONE)
+		return;
+	definition = sound_definition_get(royale_audio.sounds[_audio_beacon_tone]);
+	royale_audio.call_definition = definition;
+	royale_audio.call_distances[0] = definition->minimum_distance;
+	royale_audio.call_distances[1] = definition->maximum_distance;
+	definition->minimum_distance = ROYALE_AUDIO_CALL_NEAR;
+	definition->maximum_distance = ROYALE_AUDIO_CALL_REACH;
+}
+
+static void royale_audio_call_give_back(
+	void)
+{
+	struct sound_definition *definition = royale_audio.call_definition;
+
+	royale_audio.call_definition = NULL;
+	/* (only into the same map's tags still loaded) */
+	if (!definition || tag_loaded(SOUND_DEFINITION_TAG, royale_audio_sound_names[_audio_beacon_tone]) !=
+		royale_audio.sounds[_audio_beacon_tone] ||
+		sound_definition_get(royale_audio.sounds[_audio_beacon_tone]) != definition)
+	{
+		return;
+	}
+	definition->minimum_distance = royale_audio.call_distances[0];
+	definition->maximum_distance = royale_audio.call_distances[1];
+}
+
 /* ---------- public code */
+
+void royale_audio_beacon_tone(
+	real_point3d const *position)
+{
+	struct sound_location location;
+
+	if (!royale_audio.started || royale_audio.sounds[_audio_beacon_tone] == NONE)
+		return;
+	location.position = *position;
+	location.forward = *global_up3d;
+	location.translational_velocity = *global_zero_vector3d;
+	scenario_location_from_point(&location.game_location, position);
+	unattached_impulse_sound_new(royale_audio.sounds[_audio_beacon_tone], &location, 1.0f);
+}
 
 void royale_audio_start(
 	struct royale_map_config const *config)
@@ -536,6 +598,7 @@ void royale_audio_start(
 	(void)config;
 	royale_audio_stop_all();
 	royale_audio_announcer_give_back();
+	royale_audio_call_give_back();
 	csmemset(&royale_audio, 0, sizeof(royale_audio));
 	for (index = 0; index < NUMBER_OF_ROYALE_AUDIO_SOUNDS; index++)
 	{
@@ -548,6 +611,8 @@ void royale_audio_start(
 		missing += royale_audio.music[index] == NONE;
 	}
 	royale_audio_announcer_borrow();
+	if (royale_glassed())
+		royale_audio_call_take();
 	royale_audio.phase = ROYALE_PHASE_NONE;
 	royale_audio.squads_alive = NONE;
 	royale_audio.started = TRUE;
@@ -557,12 +622,19 @@ void royale_audio_start(
 		royale_audio.music[_audio_music_endgame] != NONE ? "yes" : "no",
 		royale_audio.music[_audio_music_win] != NONE ? "yes" : "no",
 		royale_audio.sounds[_audio_announcer_game_over] != NONE ? "yes" : "no", missing);
+	if (royale_glassed())
+	{
+		platform_log("royale audio: the beacon tone %s, heard to %.0f, full within %.0f",
+			royale_audio.sounds[_audio_beacon_tone] != NONE ? "found" : "not found: no tone at a called beacon",
+			ROYALE_AUDIO_CALL_REACH, ROYALE_AUDIO_CALL_NEAR);
+	}
 }
 
 void royale_audio_reset(
 	void)
 {
 	royale_audio_announcer_give_back();
+	royale_audio_call_give_back();
 	/* (the map's sounds are let go with its tags; only forget them) */
 	csmemset(&royale_audio, 0, sizeof(royale_audio));
 	royale_audio.phase = ROYALE_PHASE_NONE;

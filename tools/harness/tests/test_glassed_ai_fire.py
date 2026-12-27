@@ -16,7 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from harness import CHECK_FAILED, build, enum_with, function, mutated, read, run, structure  # noqa: E402
 
 CASES = ["burns", "once-a-second", "spread", "players-safe", "host-only", "flag", "last-hunter",
-         "unit-group"]
+         "unit-group", "prize"]
 
 # the code taken apart, and the case that must catch each fault
 NEGATIVE_CONTROLS = {
@@ -60,6 +60,17 @@ NEGATIVE_CONTROLS = {
     "client-line": (("glassed_ai.boss_fire = glassed_ai_boss_fire_took(glassed_ai.state_boss_down, "
                      "glassed_ai.state_boss_killer,\n\t\t\tglassed_ai.state_prize);", "glassed_ai.boss_fire = FALSE;"),
                     "last-hunter"),
+    # the prize marked after it was taken, or marked by the fall with no prize
+    "prize-after-taken": (("boolean taken = network_game_distributed_client() ? glassed_ai.host_prize_taken : "
+                           "glassed_ai.prize_taken;", "boolean taken = FALSE;"), "prize"),
+    "prize-from-fall": (("if (!glassed_ai_prize_marked(glassed_ai.prize != NONE, taken, object != NULL,",
+                         "if (!glassed_ai_prize_marked(TRUE, taken, TRUE,"), "prize"),
+    # (a client's) the host's word of the taking not heeded, or a first state's number taken for news
+    "host-taking-lost": (("glassed_ai.host_prize_taken |= glassed_ai.state_prize_taken;", ";"), "prize"),
+    "line-late-joiner": (("if (glassed_ai.state_boss_taken)\n\t\t\tglassed_ai.prize_since",
+                          "glassed_ai.prize_since"), "prize"),
+    # no line for a prize just placed
+    "line-never-started": (("if (glassed_ai.prize != NONE)\n\t\tglassed_ai.prize_since = royale_match_time();", ";"), "prize"),
     # any unit hit by the fire taken for one it ended
     "hit-is-death": (("return !unit || TEST_FLAG(unit->object.damage_flags, _object_dead_bit);", "return TRUE;"), "flag"),
 }
@@ -86,20 +97,22 @@ def generated(fault=None):
         define(ai, "GLASSED_AI_MAXIMUM_TRACKED"),
         define(ai, "GLASSED_AI_BOSS_UNITS"),
         define(ai, "GLASSED_AI_BOSS_STATE_BYTES"),
+        define(ai, "GLASSED_AI_BOSS_STATE_FELL"),
+        define(ai, "GLASSED_AI_BOSS_STATE_TAKEN"),
         define(ai, "GLASSED_AI_BOSS_PRIZE_SEED"),
         enum_with(read("port/linux/game/glassed_ai.h"), "_glassed_ai_group_squad"),
         re.search(r"^static struct\n\{\n.*?\n\} glassed_ai;\n", ai, re.M | re.S).group(0),
     ]) + "\n"
     code = "\n".join([function(rules, name) for name in [
         "glassed_ai_boss_prize_due", "glassed_ai_boss_fire_took", "glassed_ai_boss_feed_due", "glassed_ai_boss_feed_taken",
-        "glassed_ai_boss_killer", "glassed_ai_fire_share"]] +
+        "glassed_ai_boss_killer", "glassed_ai_fire_share", "glassed_ai_prize_marked", "glassed_ai_prize_line_due"]] +
                      [function(beam, name) for name in ["royale_beam_hit", "royale_beam_burn_unit"]] +
                      [function(ai, name) for name in [
                          "glassed_ai_absolute", "glassed_ai_tracked_unit", "glassed_ai_boss_index", "glassed_ai_fire",
                          "glassed_ai_boss_dead", "glassed_ai_boss_last", "glassed_ai_boss_feed", "glassed_ai_boss_death",
                          "glassed_ai_deaths", "glassed_ai_boss_tick", "glassed_ai_boss_take", "glassed_ai_write_four",
                          "glassed_ai_read_four", "glassed_ai_write_network_state", "glassed_ai_read_network_state",
-                         "glassed_ai_unit_group"]])
+                         "glassed_ai_unit_group", "glassed_ai_prize_place", "glassed_ai_prize_mark"]])
     if fault:
         code = mutated(code, *fault)
     return (("under_test_header.inc", header), ("under_test.inc", code))

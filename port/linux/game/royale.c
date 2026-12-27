@@ -1346,6 +1346,22 @@ boolean royale_beacon_called(
 	return FALSE;
 }
 
+/* (glassed_screen.c's) the call held at an index of the calls: its caller's
+slot, beacon and the match tick it began; FALSE (nothing set) for none */
+boolean royale_beacon_call_get(
+	short index,
+	long *slot,
+	short *beacon,
+	long *start)
+{
+	if (!royale_glassed() || !VALID_INDEX(index, ROYALE_BEACON_MAXIMUM_CALLS) || royale.calls[index].slot == NONE)
+		return FALSE;
+	*slot = royale.calls[index].slot;
+	*beacon = royale.calls[index].beacon;
+	*start = royale.calls[index].start;
+	return TRUE;
+}
+
 /* the call a slot holds, NONE if none */
 static short royale_beacon_call_of(
 	long slot)

@@ -1,0 +1,107 @@
+"""Glassed's calls in the game's own code, where the rules' tests (test_glassed_ai_rules.py and the screen's) cannot see:
+the Marines' fight asks the drop's clock and not the players, the host works out each tick whether a person is near and
+tells each side again, and a hit on the two groups is asked whether it is held before its share is taken. The prize's
+line asks whether the prize is marked, not whether the Hunters fell, and the map's log names its marker. The beacon
+tone's reach is raised only in a Glassed game, and put back in the start and the reset."""
+
+import re
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from harness import function, mutated, read  # noqa: E402
+
+AI = "port/linux/game/glassed_ai.c"
+SCREEN = "port/linux/game/glassed_screen.c"
+AUDIO = "port/linux/game/royale_audio.c"
+FILES = (AI, SCREEN, AUDIO)
+
+# what must be there, each once and in this order: the file, the function, the lines, and what is wrong without them
+ORDERS = [
+    (AI, "glassed_ai_fight_start", ("glassed_ai_marines_drop_start(royale_phase() == ROYALE_PHASE_INSERTION, "
+                                    "royale_phase_time(),", "glassed_ai.fight = TRUE;", "glassed_ai_fight_tell();"),
+     "the fight does not start by the drop's clock"),
+    (AI, "glassed_ai_fight_near", ("any_people |= !player->quit_out_of_game && !bots_player_is_bot(",
+                                   "person = !bots_player_is_bot(", "glassed_ai.near_time = royale_match_time();"),
+     "who is near the fight is not asked of the people"),
+    (AI, "glassed_ai_covenant_tick", ("glassed_ai_fight_start(second);", "glassed_ai_fight_near(second);",
+                                      "glassed_ai_fight_end(second);", "glassed_ai_marines_retell(",
+                                      "glassed_ai_fight_tell();"),
+     "nothing looks who is near, or tells a quiet side again"),
+    (AI, "glassed_ai_damage", ("object_index = object->object.parent_object_index;",
+                               "group = glassed_ai_unit_group(object_index);", "held = glassed_ai_marines_hit_held(",
+                               "glassed_ai.marines_config->ai_damage, held);", "*damage *= share;",
+                               "glassed_ai.side_hits[side]++;"),
+     "a held hit is not asked for before its share"),
+    (AI, "glassed_ai_prize_mark", ("glassed_ai_prize_place(&place);",
+                                   "glassed_ai_prize_line_due(royale_match_time(), glassed_ai.prize_since, marked,",
+                                   "THE HUNTERS' PRIZE IS ON THE GROUND"),
+     "the prize's line does not ask the prize"),
+    (SCREEN, "glassed_screen_log_model", ('{ "you", "squad", "beacon", "gulag", "pod", "hunter", "prize" };',),
+     "a marker's kind has no name in the log"),
+    (SCREEN, "glassed_screen_calls_tick", ("glassed_screen_call_step(", "royale_audio_beacon_tone(&position);",
+                                           "glassed_screen_call_told(", "A SQUAD IS CALLING A PELICAN"),
+     "a call's tone or line is not asked of the rules"),
+    (AUDIO, "royale_audio_start", ("royale_audio_call_give_back();", "csmemset(&royale_audio, 0",
+                                   "if (royale_glassed())\n\t\troyale_audio_call_take();"),
+     "the tone's reach is not raised in a Glassed game alone, or not put back first"),
+    (AUDIO, "royale_audio_reset", ("royale_audio_call_give_back();", "csmemset(&royale_audio, 0"),
+     "the tone's reach is not put back at the reset"),
+]
+
+
+def bare(source):
+    """the code without its comments (a call left in one is no call)"""
+    return re.sub(r"/\*.*?\*/", "", source, flags=re.S)
+
+
+def problems(files):
+    """what a slip has undone: [] if nothing"""
+    found = []
+    for path, inside, lines, wrong in ORDERS:
+        text = bare(function(files[path], inside))
+        places = [text.find(line) for line in lines]
+        once = all(text.count(line) == 1 for line in lines)
+        if not once or places != sorted(places):
+            found.append(f"{path}, {inside}: {wrong}")
+    return found
+
+
+def sources():
+    return {path: read(path) for path in FILES}
+
+
+def test_every_line_is_in_its_place():
+    assert problems(sources()) == []
+
+
+# a fault, the file it is in, and the words of the one problem it must be seen as
+NEGATIVE_CONTROLS = {
+    "start-by-players": (AI, "if (!glassed_ai_marines_drop_start(", "if (!glassed_ai_marines_near(", "drop's clock"),
+    "bots-as-people": (AI, "person = !bots_player_is_bot(iterator.datum_index);", "person = TRUE;", "asked of the people"),
+    "near-never-asked": (AI, "\t\t\tif (glassed_ai.fight)\n\t\t\t\tglassed_ai_fight_near(second);\n", "",
+                         "nothing looks who is near"),
+    "held-not-passed": (AI, "glassed_ai.marines_config->ai_damage, held);",
+                        "glassed_ai.marines_config->ai_damage, FALSE);", "held hit"),
+    "hit-on-what-is-held": (AI, "object_index = object->object.parent_object_index;", "break;", "held hit"),
+    "line-by-the-fall": (AI, "glassed_ai_prize_line_due(royale_match_time(), glassed_ai.prize_since, marked,",
+                         "glassed_ai_prize_line_due(royale_match_time(), glassed_ai.prize_since, glassed_ai.boss_down,",
+                         "does not ask the prize"),
+    "tone-unasked": (SCREEN, "royale_audio_beacon_tone(&position);", ";", "tone or line"),
+    "reach-in-royale": (AUDIO, "if (royale_glassed())\n\t\troyale_audio_call_take();", "royale_audio_call_take();",
+                        "Glassed game alone"),
+    "reach-kept-at-start": (AUDIO, "royale_audio_call_give_back();\n\tcsmemset(&royale_audio, 0, sizeof(royale_audio));"
+                            "\n\tfor", "csmemset(&royale_audio, 0, sizeof(royale_audio));\n\tfor", "Glassed game alone"),
+    "prize-unnamed": (SCREEN, '"hunter", "prize" };', '"hunter" };', "no name in the log"),
+}
+
+
+@pytest.mark.parametrize("control", NEGATIVE_CONTROLS)
+def test_negative_control(control):
+    path, before, after, message = NEGATIVE_CONTROLS[control]
+    files = sources()
+    files[path] = mutated(files[path], before, after)
+    found = problems(files)
+    assert len(found) == 1 and message in found[0], f"a fault ({control}) went unseen, or was seen as another: {found}"

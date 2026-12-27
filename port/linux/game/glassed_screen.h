@@ -28,6 +28,7 @@ enum glassed_screen_marker_kind
 	GLASSED_SCREEN_MARKER_GULAG, /* the gulag's centre */
 	GLASSED_SCREEN_MARKER_POD, /* a supply pod's spot */
 	GLASSED_SCREEN_MARKER_HUNTERS, /* the boss's units while they live */
+	GLASSED_SCREEN_MARKER_PRIZE, /* their prize, while it lies there */
 	NUMBER_OF_GLASSED_SCREEN_MARKER_KINDS
 };
 
@@ -62,7 +63,7 @@ enum glassed_screen_fire
 #define GLASSED_SCREEN_MAXIMUM_PODS 3
 #define GLASSED_SCREEN_MAXIMUM_HUNTERS 2
 #define GLASSED_SCREEN_MAXIMUM_MARKERS (2 + GLASSED_SCREEN_MAXIMUM_SQUAD + GLASSED_SCREEN_MAXIMUM_BEACONS + \
-	GLASSED_SCREEN_MAXIMUM_PODS + GLASSED_SCREEN_MAXIMUM_HUNTERS)
+	GLASSED_SCREEN_MAXIMUM_PODS + GLASSED_SCREEN_MAXIMUM_HUNTERS + 1)
 
 struct glassed_screen_marker
 {
@@ -85,11 +86,12 @@ struct glassed_screen_model
 	real radius; /* world units: the fire's reach now, and at its target */
 	real target_radius;
 	/* what this match has for the viewer, for the key's rows and the map's
-	words: a gulag, a squad-mate for a beacon to bring back, and the
-	Covenant's Hunters (alive or not) */
+	words: a gulag, a squad-mate for a beacon to bring back, the Covenant's
+	Hunters (alive or not), and their prize lying there */
 	boolean have_gulag;
 	boolean have_squadmate;
 	boolean have_hunters;
+	boolean have_prize;
 	short count;
 	struct glassed_screen_marker markers[GLASSED_SCREEN_MAXIMUM_MARKERS];
 };
@@ -126,7 +128,7 @@ struct glassed_screen_input
 	real ring_margin;
 	real ring_target_margin;
 	/* the beacons, drawn for a viewer with a squad-mate
-	(glassed_screen_has_squadmate) */
+	(glassed_screen_has_squadmate), and for any other where a call is held */
 	boolean have_squadmate;
 	short beacon_count;
 	real beacon_x[GLASSED_SCREEN_MAXIMUM_BEACONS];
@@ -155,6 +157,10 @@ struct glassed_screen_input
 	real hunter_x[GLASSED_SCREEN_MAXIMUM_HUNTERS];
 	real hunter_y[GLASSED_SCREEN_MAXIMUM_HUNTERS];
 	boolean hunter_living[GLASSED_SCREEN_MAXIMUM_HUNTERS];
+	/* their prize, while it lies there (glassed_ai_prize_place) */
+	boolean have_prize;
+	real prize_x;
+	real prize_y;
 };
 
 /* a world point in map coordinates (glassed_screen.h's top); FALSE (and
@@ -252,6 +258,67 @@ short glassed_screen_way(real dx, real dy);
 /* the pod's arrow for a local player's view: whether shown now, and where
 (its spot, a little over the ground) */
 boolean glassed_screen_pod_arrow_shown(short local_player_index, short pod, real_point3d *position);
+
+/* ---------- the beacon calls */
+
+/* a tone at a beacon at most this often while a call is held there; a call's
+line once, after it has been held this long, and only if its squad's last
+line was this long ago; a call held this far past its whole hold is stale (a
+client whose host has gone quiet) and sounds no tone */
+#define GLASSED_SCREEN_CALL_PULSE_TICKS 36
+#define GLASSED_SCREEN_CALL_LINE_TICKS 15
+#define GLASSED_SCREEN_CALL_AGAIN_TICKS 600
+#define GLASSED_SCREEN_CALL_SLACK_TICKS 30
+/* the calls held at once (royale.c's) and the squads (royale_rules.h's) */
+#define GLASSED_SCREEN_MAXIMUM_CALLS 8
+#define GLASSED_SCREEN_MAXIMUM_SQUADS 64
+
+/* a call held, as every machine has it */
+struct glassed_screen_call
+{
+	long slot; /* the caller's */
+	short beacon;
+	short squad; /* the caller's, NONE if not known */
+	long start; /* the match tick it began */
+};
+
+/* what this machine has told of the calls: whether it has had a tick in PLAY
+or ENDGAME, the calls held at the last tick (known by their caller and start,
+never by their place; quiet: held already at that first tick, so never told
+or sounded), each squad's last line and each beacon's last tone (NONE none) */
+struct glassed_screen_calls
+{
+	boolean seen;
+	short count;
+	struct
+	{
+		long slot;
+		long start;
+		boolean quiet;
+		boolean line_done;
+	} held[GLASSED_SCREEN_MAXIMUM_CALLS];
+	long squad_line[GLASSED_SCREEN_MAXIMUM_SQUADS];
+	long beacon_tone[GLASSED_SCREEN_MAXIMUM_BEACONS];
+};
+
+/* the lines and tones due this tick */
+struct glassed_screen_call_due
+{
+	short line_count;
+	struct glassed_screen_call line[GLASSED_SCREEN_MAXIMUM_CALLS];
+	short tone_count;
+	short tone_beacon[GLASSED_SCREEN_MAXIMUM_CALLS];
+};
+
+/* nothing told yet */
+void glassed_screen_calls_reset(struct glassed_screen_calls *calls);
+/* one tick of the calls (pure): from the calls held now (playing: in PLAY or
+ENDGAME), the lines and tones due */
+void glassed_screen_call_step(struct glassed_screen_calls *calls, long now, boolean playing, long hold_ticks,
+	struct glassed_screen_call const *held, short count, struct glassed_screen_call_due *due);
+/* a player in this state (enum royale_player_state) of a squad is given a
+call's line: one told of the pods, of another squad than the caller's */
+boolean glassed_screen_call_told(short viewer_state, short viewer_squad, short caller_squad);
 
 /* ---------- the squad's tags */
 

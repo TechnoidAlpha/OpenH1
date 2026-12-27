@@ -50,6 +50,10 @@ short glassed_ai_covenant_units(long const **units);
 it lives now (every machine's: a client's from the host's state), by the
 unit's own index (0 the first Hunter), at most maximum; how many */
 short glassed_ai_boss_places(real_point3d *places, boolean *living, short maximum);
+/* (glassed_screen.c's map) where the boss's prize lies, while it is marked
+(glassed_ai_prize_marked: on every machine, a client's by the host's word of
+its taking); FALSE (nothing set) when it is not */
+boolean glassed_ai_prize_place(real_point3d *place);
 /* the followed units' groups: a Covenant squad, the squad the Marines fight,
 the Marines, the boss */
 enum
@@ -68,12 +72,13 @@ on, and the player has hurt one) */
 boolean glassed_ai_marines_turned_on(long player_index);
 /* game_allegiance.c's game_team_is_enemy: the Marines' say, NONE for none
 (none outside a Glassed game whose Marines are on): the Marines and the
-Covenant not enemies until their fight starts, nor the Marines and a player
+Covenant not enemies until their fight starts (two seconds into the drop), nor the Marines and a player
 until that player hurts one */
 short glassed_ai_team_is_enemy(short our_team_index, short other_team_index);
 /* damage.c's (the host's, which deals all damage): a hit by either side's
 AI on the other's scaled to the island file's share, and counted; a
-Marine's stray hit on what is not its enemy none */
+Marine's stray hit on what is not its enemy none; and, while the fight is
+held (no person near), any AI's hit on either group none (counted still) */
 void glassed_ai_damage(short attacker_team_index, long object_index, real *damage);
 /* royale.c's network state, a Glassed game's: the Marines' fight and the
 players they have turned on, the host's written (the bytes, 0 if size is

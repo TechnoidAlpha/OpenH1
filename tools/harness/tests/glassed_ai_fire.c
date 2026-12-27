@@ -73,8 +73,24 @@ static void platform_log(char const *format, ...) { (void)format; }
 static real royale_beam_depth(real_point3d const *point) { return royale_beam.status.front - point->x; }
 
 static struct unit_datum *unit_try_and_get(long index) { return index == NONE || units[index].gone ? NULL : &units[index]; }
+/* the prize's object, while it is on this machine */
+#define PRIZE_OBJECT 0x00A3002BL
+struct object_datum { struct { long parent_object_index; } object; };
+static struct object_datum prize_object;
+static boolean prize_here;
+static struct object_datum *object_try_and_get(long index)
+{
+	return index == PRIZE_OBJECT && prize_here ? &prize_object : NULL;
+}
 static real_point3d *object_get_origin(long index, real_point3d *origin)
 {
+	if (index == PRIZE_OBJECT)
+	{
+		origin->x = 7.0f;
+		origin->y = 8.0f;
+		origin->z = 9.0f;
+		return origin;
+	}
 	*origin = units[index].object.position;
 	return origin;
 }
@@ -156,7 +172,7 @@ static long royale_loot_place_prize(short tier, unsigned long seed, real_point3d
 {
 	prizes++;
 	*name = "a rocket launcher";
-	return 0x00A3002BL;
+	return PRIZE_OBJECT;
 }
 
 #include "under_test.inc"
@@ -308,6 +324,66 @@ static void hunters_fall(char const *what, int first, int last, long killer, boo
 	CHECK(feeds == 1 && !wcscmp(feed, line), "%s: %d lines, a client's \"%ls\"", what, feeds, feed);
 	glassed_ai_boss_take();
 	CHECK(feeds == 1, "%s: the line twice on a client", what);
+}
+
+/* the two Hunters ended by the player in slot 0 (or the last by the fire), the
+prize lying where it was placed */
+static void boss_fallen(int last)
+{
+	short index;
+
+	set_up(0.03f);
+	glassed_ai.boss_config = &boss;
+	glassed_ai.boss_killer = glassed_ai.prize = glassed_ai.prize_since = NONE;
+	for (index = 0; index < 2; index++)
+	{
+		glassed_ai.boss_unit[index] = follow(10.0f, 200.0f, 400.0f, _glassed_ai_group_boss);
+		glassed_ai.boss_death[index] = NONE;
+		glassed_ai.boss_count++;
+	}
+	prize_here = FALSE;
+	prize_object.object.parent_object_index = NONE;
+	feeds = prizes = 0;
+	end_hunter(0, BY_A_PLAYER);
+	end_hunter(1, last);
+	host_tick();
+	feeds = 0;
+	feed[0] = 0;
+}
+
+/* this many ticks on, the mark and the line each tick */
+static void marks(long ticks)
+{
+	long tick;
+
+	for (tick = 0; tick < ticks; tick++)
+	{
+		match_time++;
+		glassed_ai_prize_mark();
+	}
+}
+
+/* (a client's) the host's state of a fallen boss taken, with or without a
+state taken before it, and the prize's taking as the host has it */
+static void client_takes(boolean before, boolean taken)
+{
+	byte buffer[1 + GLASSED_AI_PROVOKED_BYTES + GLASSED_AI_BOSS_STATE_BYTES];
+	long sent;
+
+	boss_fallen(BY_A_PLAYER);
+	glassed_ai.prize_taken = taken;
+	sent = glassed_ai_write_network_state(buffer, sizeof(buffer));
+	memset(&glassed_ai, 0, sizeof(glassed_ai));
+	glassed_ai.boss_killer = glassed_ai.prize = glassed_ai.prize_since = NONE;
+	glassed_ai.boss_unit[0] = glassed_ai.boss_unit[1] = NONE;
+	glassed_ai.boss_death[0] = glassed_ai.boss_death[1] = NONE;
+	glassed_ai.state_boss_taken = before;
+	client = TRUE;
+	prize_here = TRUE;
+	CHECK(glassed_ai_read_network_state(buffer, sent) == sent, "the state refused");
+	glassed_ai_boss_take();
+	feeds = 0;
+	feed[0] = 0;
 }
 
 int main(int argc, char **argv)
@@ -502,7 +578,7 @@ int main(int argc, char **argv)
 	}
 	CASE("last-hunter")
 	{
-		wchar_t const *anna = L"ANNA killed the Hunters";
+		wchar_t const *anna = L"ANNA KILLED THE HUNTERS";
 		wchar_t const *fire = L"THE FIRE TOOK THE HUNTERS";
 		wchar_t const *none = L"The Hunters died";
 
@@ -514,6 +590,78 @@ int main(int argc, char **argv)
 		hunters_fall("a player, the fire after a shot", BY_A_PLAYER, BY_THE_FIRE_JUST_AFTER_A_PLAYER, NONE, FALSE, fire);
 		hunters_fall("a player, nobody", BY_A_PLAYER, BY_NOBODY, NONE, TRUE, none);
 		hunters_fall("the fire, nobody", BY_THE_FIRE, BY_NOBODY, NONE, TRUE, none);
+		return 0;
+	}
+	CASE("prize")
+	{
+		wchar_t const *line = L"THE HUNTERS' PRIZE IS ON THE GROUND";
+		real_point3d place;
+		short index;
+
+		/* (no prize while a Hunter lives) */
+		set_up(0.03f);
+		glassed_ai.boss_config = &boss;
+		glassed_ai.boss_killer = glassed_ai.prize = glassed_ai.prize_since = NONE;
+		for (index = 0; index < 2; index++)
+		{
+			glassed_ai.boss_unit[index] = follow(10.0f, 200.0f, 400.0f, _glassed_ai_group_boss);
+			glassed_ai.boss_death[index] = NONE;
+			glassed_ai.boss_count++;
+		}
+		prize_here = FALSE;
+		end_hunter(0, BY_A_PLAYER);
+		host_tick();
+		CHECK(!glassed_ai_prize_place(&place), "a prize marked with a Hunter alive");
+		/* (lying: marked where it lies, its line a second later, once) */
+		boss_fallen(BY_A_PLAYER);
+		prize_here = TRUE;
+		CHECK(glassed_ai_prize_place(&place) && place.x == 7.0f && place.y == 8.0f, "a prize lying not marked");
+		marks(glassed_ai.prize_since + 29 - match_time);
+		CHECK(feeds == 0, "the line before its second");
+		marks(1);
+		CHECK(feeds == 1 && !wcscmp(feed, line), "%d lines, \"%ls\"", feeds, feed);
+		marks(100);
+		CHECK(feeds == 1, "the line twice");
+		CHECK(glassed_ai.mark_on_told && !glassed_ai.mark_off_told, "the mark's on not told, or its off");
+		/* (held, then taken for good, dropped again or not) */
+		prize_object.object.parent_object_index = 3;
+		marks(1);
+		CHECK(!glassed_ai_prize_place(&place), "a prize marked while held");
+		CHECK(glassed_ai.mark_off_told, "the mark's off not told");
+		glassed_ai.prize_taken = TRUE;
+		prize_object.object.parent_object_index = NONE;
+		CHECK(!glassed_ai_prize_place(&place), "a prize marked after it was taken");
+		/* (taken within the second: no line) */
+		boss_fallen(BY_A_PLAYER);
+		prize_here = TRUE;
+		marks(10);
+		glassed_ai.prize_taken = TRUE;
+		marks(100);
+		CHECK(feeds == 0, "a line for a prize taken within a second");
+		/* (the object late: its line as it arrives) */
+		boss_fallen(BY_A_PLAYER);
+		marks(60);
+		CHECK(feeds == 0 && !glassed_ai_prize_place(&place), "a line or a mark for a prize not here");
+		prize_here = TRUE;
+		marks(1);
+		CHECK(feeds == 1, "no line as the prize arrives");
+		/* (the fire took the last: no prize, whatever lies where) */
+		boss_fallen(BY_THE_FIRE);
+		prize_here = TRUE;
+		marks(100);
+		CHECK(prizes == 0 && feeds == 0 && !glassed_ai_prize_place(&place), "a prize marked for a fall by the fire");
+		/* (a client: the host's taking is what counts; no line from a first
+		state) */
+		client_takes(TRUE, FALSE);
+		marks(40);
+		CHECK(feeds == 1 && !wcscmp(feed, line) && glassed_ai_prize_place(&place), "a client not told of the prize");
+		client_takes(FALSE, FALSE);
+		marks(40);
+		CHECK(feeds == 0, "a late joiner told of the prize as news");
+		CHECK(glassed_ai_prize_place(&place), "a late joiner with no mark on a prize lying");
+		client_takes(FALSE, TRUE);
+		marks(40);
+		CHECK(feeds == 0 && !glassed_ai_prize_place(&place), "a late joiner's mark on a prize taken and dropped");
 		return 0;
 	}
 	fprintf(stderr, "no case %s\n", case_name);

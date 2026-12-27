@@ -1,0 +1,4 @@
+the first of the boss's 22 bytes in a Glassed game's Royale network state
+gains a bit, 2, for its prize once taken (glassed_ai.c's
+glassed_ai_write_network_state), so a machine that joins after the prize was
+picked up and dropped marks none on its map; an older machine refuses the byte

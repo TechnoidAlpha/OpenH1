@@ -180,7 +180,7 @@ def generated(fault=None):
             *(function(screen, name) for name in (
                 "glassed_map_shown", "glassed_map_fire_metres", "glassed_map_layout_make", "glassed_map_world_point", "glassed_map_model_point",
                 "glassed_map_keep", "glassed_map_gap_add", "glassed_map_label_add", "glassed_map_name_room",
-                "glassed_map_name_place", "glassed_map_turn", "glassed_map_marker", "glassed_map_line_open",
+                "glassed_map_name_place", "glassed_map_turn", "glassed_map_beat", "glassed_map_marker", "glassed_map_line_open",
                 "glassed_map_ring", "glassed_map_press_update", "glassed_map_control", "glassed_map_draw", "glassed_map_let_go")),
             function(engine, "game_engine_post_rasterize_in_game")]))]
     # (the harness reads the sources with CRLF as LF)

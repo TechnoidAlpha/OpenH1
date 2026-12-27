@@ -7,7 +7,8 @@ game's struct stood in for below): the fight, the provoked slots and the
 boss (its fall, the killer, the prize, its units and their deaths) read back
 as written, NONE as NONE; a killer in any player slot, 0 to 127, read; the
 fire's fall (no killer, no prize) told from every other by those alone; a
-short buffer, a fall or a fight other than 0 or 1, or a killer past the
+short buffer, a fight other than 0 or 1, an unknown bit of the fall's
+byte, a prize taken with no prize or before the fall, or a killer past the
 players refused, with nothing taken. test_glassed_ai_state.py takes the code
 (under_test.inc).
 */
@@ -25,6 +26,7 @@ static struct
 	boolean boss_down;
 	long boss_killer;
 	long prize;
+	boolean prize_taken;
 	short boss_count;
 	long boss_unit[GLASSED_AI_BOSS_UNITS];
 	long boss_death[GLASSED_AI_BOSS_UNITS];
@@ -34,6 +36,7 @@ static struct
 	boolean state_boss_down;
 	long state_boss_killer;
 	long state_prize;
+	boolean state_prize_taken;
 	long state_boss_unit[GLASSED_AI_BOSS_UNITS];
 	long state_boss_death[GLASSED_AI_BOSS_UNITS];
 } glassed_ai;
@@ -96,6 +99,11 @@ int main(int argc, char **argv)
 			CHECK(glassed_ai.state_boss_unit[index] == glassed_ai.boss_unit[index] &&
 				glassed_ai.state_boss_death[index] == glassed_ai.boss_death[index], "the boss's unit %d differs", index);
 		}
+		CHECK(!glassed_ai.state_prize_taken, "a prize not taken read as taken");
+		host_state(7);
+		glassed_ai.prize_taken = TRUE;
+		CHECK(round_trip() && glassed_ai.state_prize_taken && glassed_ai.state_boss_down &&
+			glassed_ai.state_prize == glassed_ai.prize, "the prize taken lost on the way");
 		/* (no killer, no prize, one unit: NONE as NONE) */
 		host_state(NONE);
 		glassed_ai.boss_down = FALSE;
@@ -155,6 +163,17 @@ int main(int argc, char **argv)
 		buffer[0] = 1;
 		buffer[1 + GLASSED_AI_PROVOKED_BYTES] = 2;
 		CHECK(glassed_ai_read_network_state(buffer, written) == NONE && !glassed_ai.state_read, "a fall of 2 read");
+		buffer[1 + GLASSED_AI_PROVOKED_BYTES] = 4;
+		CHECK(glassed_ai_read_network_state(buffer, written) == NONE && !glassed_ai.state_read, "an unknown bit read");
+		buffer[1 + GLASSED_AI_PROVOKED_BYTES] = 3;
+		buffer[3 + GLASSED_AI_PROVOKED_BYTES] = buffer[4 + GLASSED_AI_PROVOKED_BYTES] =
+			buffer[5 + GLASSED_AI_PROVOKED_BYTES] = buffer[6 + GLASSED_AI_PROVOKED_BYTES] = 0xFF;
+		CHECK(glassed_ai_read_network_state(buffer, written) == NONE && !glassed_ai.state_read,
+			"a prize taken that there is none of read");
+		written = glassed_ai_write_network_state(buffer, sizeof(buffer));
+		buffer[1 + GLASSED_AI_PROVOKED_BYTES] = 2;
+		CHECK(glassed_ai_read_network_state(buffer, written) == NONE && !glassed_ai.state_read,
+			"a prize taken before the fall read");
 		buffer[1 + GLASSED_AI_PROVOKED_BYTES] = 1;
 		buffer[2 + GLASSED_AI_PROVOKED_BYTES] = (byte)(ROYALE_MAXIMUM_PLAYERS + 1);
 		CHECK(glassed_ai_read_network_state(buffer, written) == NONE && !glassed_ai.state_read,

@@ -35,6 +35,13 @@ a client takes an object's owner team in 0 to 127 alone) */
 #define GLASSED_AI_TEAM_MARINES 2
 /* the Marines' turned bits, one a slot of the players' teams (10 + slot) */
 #define GLASSED_AI_PROVOKED_BYTES ((GLASSED_AI_TEAM_SLOTS + 7) / 8)
+/* the Marines' fight with the squad they fight: it starts this many seconds
+after the drop begins; it is real for this long after the last person leaves
+(held until then: no AI hurts the two groups); and after this long with no hit
+either way each side is told of the other again */
+#define GLASSED_AI_FIGHT_START_SECONDS 2
+#define GLASSED_AI_FIGHT_LINGER_SECONDS 10
+#define GLASSED_AI_FIGHT_QUIET_SECONDS 5
 /* the Marines' test's seconds (match seconds) */
 #define GLASSED_AI_MARINES_TEST_MAXIMUM_SECOND 900
 /* the Covenant's squads: the most the island file lists (royale.h's
@@ -123,13 +130,28 @@ Covenant only once their fight has started; the Marines and a player's team
 they have no say in */
 short glassed_ai_marines_enemy(short our_team, short other_team, boolean fight, unsigned char const *provoked);
 /* the share of a hit's damage the Marines' rule leaves, given the Marines'
-say on the pair (glassed_ai_marines_enemy's): none for a Marine's stray hit
-on what is not its enemy (a player it has not turned on, the Covenant before
-the fight), ai_damage for a hit by either side's AI on the other's, the
+say on the pair (glassed_ai_marines_enemy's) and whether the hit is held
+(glassed_ai_marines_hit_held's): none for a Marine's stray hit on what is
+not its enemy (a player it has not turned on, the Covenant before the fight)
+or for a held hit, ai_damage for a hit by either side's AI on the other's, the
 whole for any other */
-real glassed_ai_marines_damage(short attacker_team, short victim_team, short enemy, real ai_damage);
-/* whether a player starts the fight: on the ground, within the radius */
-boolean glassed_ai_marines_start(boolean on_ground, real distance, real radius);
+real glassed_ai_marines_damage(short attacker_team, short victim_team, short enemy, real ai_damage, boolean held);
+/* whether a player is near the fight: on the ground, within the radius, and a
+person (in a match with no people at all, a bot counts too) */
+boolean glassed_ai_marines_near(boolean on_ground, boolean person, boolean any_people, real distance, real radius);
+/* whether the fight starts now: linger of start_ticks into the drop, at once
+once the drop is over */
+boolean glassed_ai_marines_drop_start(boolean inserting, long phase_ticks, long start_ticks);
+/* whether the fight is held: nobody yet near (near_time NONE), or nobody for
+more than linger_ticks */
+boolean glassed_ai_marines_held(long now, long near_time, long linger_ticks);
+/* whether a held fight holds this hit: any AI's on a unit of the two groups
+(victim_grouped), and a Marine's on any AI; never a player's, never one on a
+player, and no team's (the fire, a fall) */
+boolean glassed_ai_marines_hit_held(boolean held, short attacker_team, short victim_team, boolean victim_grouped);
+/* whether each side is told of the other again: quiet for limit_ticks, with
+someone alive on both sides */
+boolean glassed_ai_marines_retell(long quiet_ticks, long limit_ticks, boolean both_alive);
 /* HALO_GLASSED_MARINES_TEST's value: TRUE, out filled, only for off or
 <slot>:<watch>:<step>[:<provoke>] (whole numbers, the slot 0 to 117, the
 seconds up to 900, watch before step, provoke not before step); FALSE, out
@@ -206,6 +228,14 @@ point is. Work it out again if the stages or those places move */
 unit is worth, a hit a second: the boss's share for a unit of the boss, 1 for
 any other */
 real glassed_ai_fire_share(boolean boss);
+
+/* the boss's prize is marked on the map while it is placed, not taken, on
+this machine (here) and held by nobody; its line comes this many ticks after
+this machine first has its number, once, if it is marked then (the object may
+come later: the line waits for it) */
+#define GLASSED_AI_PRIZE_LINE_TICKS 30
+boolean glassed_ai_prize_marked(boolean placed, boolean taken, boolean here, boolean held);
+boolean glassed_ai_prize_line_due(long now, long first_seen, boolean marked, boolean told);
 
 /* the drops of the Covenant's units, the Marines' and the boss's (each a
 followed unit's), rationed as the loot is: a weapon's rounds (loaded, or in
