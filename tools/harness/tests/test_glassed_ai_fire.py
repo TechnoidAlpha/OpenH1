@@ -86,6 +86,8 @@ def generated(fault=None):
         define(ai, "GLASSED_AI_MAXIMUM_TRACKED"),
         define(ai, "GLASSED_AI_BOSS_UNITS"),
         define(ai, "GLASSED_AI_BOSS_STATE_BYTES"),
+        define(ai, "GLASSED_AI_BOSS_STATE_FELL"),
+        define(ai, "GLASSED_AI_BOSS_STATE_TAKEN"),
         define(ai, "GLASSED_AI_BOSS_PRIZE_SEED"),
         enum_with(read("port/linux/game/glassed_ai.h"), "_glassed_ai_group_squad"),
         re.search(r"^static struct\n\{\n.*?\n\} glassed_ai;\n", ai, re.M | re.S).group(0),

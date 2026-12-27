@@ -212,9 +212,14 @@ void network_damage_deal_as_report(struct damage_data *damage, long object_index
 #define GLASSED_AI_COUNT_SECOND 60
 /* the boss's units the host follows and sends (b30's Hunters: two) */
 #define GLASSED_AI_BOSS_UNITS 2
-/* the boss's part of the host's state: its fall, the killer's slot + 1,
-the prize, and each unit and its death's match tick (4 bytes each) */
+/* the boss's part of the host's state: its fall (and its prize once
+taken), the killer's slot + 1, the prize, and each unit and its death's match
+tick (4 bytes each) */
 #define GLASSED_AI_BOSS_STATE_BYTES (2 + 4 + GLASSED_AI_BOSS_UNITS * 8)
+/* the bits of the first of those bytes: the boss has fallen; its prize has
+been taken (only of a fall that left one) */
+#define GLASSED_AI_BOSS_STATE_FELL 1
+#define GLASSED_AI_BOSS_STATE_TAKEN 2
 /* the seed the prize is drawn from, with the match's ('boss') */
 #define GLASSED_AI_BOSS_PRIZE_SEED 0x626f7373UL
 /* (the boss test) how far from the boss the player is stood, and how much
@@ -352,12 +357,15 @@ static struct
 	real_point3d prize_point;
 	boolean prize_seen;
 	boolean prize_taken;
+	/* (a client's) the host's word that the prize has been taken */
+	boolean host_prize_taken;
 	/* (a client's) the host's last state of it, and a state of it taken
 	before (none yet: the next is this machine's first) */
 	boolean state_boss_down;
 	boolean state_boss_taken;
 	long state_boss_killer;
 	long state_prize;
+	boolean state_prize_taken;
 	long state_boss_unit[GLASSED_AI_BOSS_UNITS];
 	long state_boss_death[GLASSED_AI_BOSS_UNITS];
 	/* the boss test (HALO_GLASSED_BOSS_TEST) */
@@ -2445,6 +2453,7 @@ static void glassed_ai_boss_take(
 		glassed_ai.prize = glassed_ai.state_prize;
 		glassed_ai.prize_placed = TRUE;
 	}
+	glassed_ai.host_prize_taken |= glassed_ai.state_prize_taken;
 	if (glassed_ai.state_boss_down && !glassed_ai.boss_down)
 	{
 		short last = glassed_ai_boss_last();
@@ -2858,7 +2867,8 @@ long glassed_ai_write_network_state(
 	buffer[0] = glassed_ai.fight ? 1 : 0;
 	csmemcpy(buffer + 1, glassed_ai.provoked, GLASSED_AI_PROVOKED_BYTES);
 	/* (the boss's: its fall, the killer, the prize, its units and deaths) */
-	boss[0] = glassed_ai.boss_down ? 1 : 0;
+	boss[0] = (byte)((glassed_ai.boss_down ? GLASSED_AI_BOSS_STATE_FELL : 0) |
+		(glassed_ai.boss_down && glassed_ai.prize != NONE && glassed_ai.prize_taken ? GLASSED_AI_BOSS_STATE_TAKEN : 0));
 	boss[1] = (byte)(glassed_ai.boss_killer == NONE ? 0 : glassed_ai.boss_killer + 1);
 	glassed_ai_write_four(boss + 2, glassed_ai.prize);
 	for (index = 0; index < GLASSED_AI_BOSS_UNITS; index++)
@@ -2876,15 +2886,22 @@ long glassed_ai_read_network_state(
 	byte const *boss = buffer + 1 + GLASSED_AI_PROVOKED_BYTES;
 	short index;
 
-	if (size < 1 + GLASSED_AI_PROVOKED_BYTES + GLASSED_AI_BOSS_STATE_BYTES || buffer[0] > 1 || boss[0] > 1 ||
-		boss[1] > ROYALE_MAXIMUM_PLAYERS)
+	if (size < 1 + GLASSED_AI_PROVOKED_BYTES + GLASSED_AI_BOSS_STATE_BYTES || buffer[0] > 1 ||
+		boss[0] > (GLASSED_AI_BOSS_STATE_FELL | GLASSED_AI_BOSS_STATE_TAKEN) || boss[1] > ROYALE_MAXIMUM_PLAYERS)
+	{
+		return NONE;
+	}
+	/* (a prize is taken only of a fall that left one) */
+	if ((boss[0] & GLASSED_AI_BOSS_STATE_TAKEN) &&
+		(!(boss[0] & GLASSED_AI_BOSS_STATE_FELL) || glassed_ai_read_four(boss + 2) == NONE))
 	{
 		return NONE;
 	}
 	glassed_ai.state_read = TRUE;
 	glassed_ai.state_fight = buffer[0] != 0;
 	csmemcpy(glassed_ai.state_provoked, buffer + 1, GLASSED_AI_PROVOKED_BYTES);
-	glassed_ai.state_boss_down = boss[0] != 0;
+	glassed_ai.state_boss_down = (boss[0] & GLASSED_AI_BOSS_STATE_FELL) != 0;
+	glassed_ai.state_prize_taken = (boss[0] & GLASSED_AI_BOSS_STATE_TAKEN) != 0;
 	glassed_ai.state_boss_killer = boss[1] == 0 ? NONE : (long)boss[1] - 1;
 	glassed_ai.state_prize = glassed_ai_read_four(boss + 2);
 	for (index = 0; index < GLASSED_AI_BOSS_UNITS; index++)
