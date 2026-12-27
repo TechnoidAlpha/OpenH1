@@ -14,6 +14,18 @@ test_royale_beacon.py takes the code (under_test.inc).
 #include "harness.h"
 
 #define csmemset memset
+#ifndef VALID_INDEX
+#define VALID_INDEX(index, count) ((index) >= 0 && (index) < (count))
+#endif
+
+#include "under_test_header.inc"
+
+static struct
+{
+	struct royale_beacon_call calls[ROYALE_BEACON_MAXIMUM_CALLS];
+} royale;
+static boolean fake_glassed;
+static boolean royale_glassed(void) { return fake_glassed; }
 
 #include "under_test.inc"
 
@@ -136,6 +148,27 @@ int main(int argc, char **argv)
 		written = royale_beacon_write(spent, 0, calls, buffer, sizeof(buffer));
 		CHECK(written == 2 && royale_beacon_read(buffer, written, 0, got, read_calls) == 2, "the empty part: %ld bytes",
 			written);
+		return 0;
+	}
+	CASE("call-get")
+	{
+		long slot = 99, start = 99;
+		short beacon = 99;
+		short index;
+
+		for (index = 0; index < ROYALE_BEACON_MAXIMUM_CALLS; index++)
+			royale.calls[index].slot = NONE;
+		royale.calls[2].slot = 7;
+		royale.calls[2].beacon = 1;
+		royale.calls[2].start = 4321;
+		fake_glassed = TRUE;
+		CHECK(royale_beacon_call_get(2, &slot, &beacon, &start) && slot == 7 && beacon == 1 && start == 4321,
+			"a held call read as %ld %d %ld", slot, beacon, start);
+		CHECK(!royale_beacon_call_get(0, &slot, &beacon, &start), "an empty call read");
+		CHECK(!royale_beacon_call_get(-1, &slot, &beacon, &start) &&
+			!royale_beacon_call_get(ROYALE_BEACON_MAXIMUM_CALLS, &slot, &beacon, &start), "a call past the calls read");
+		fake_glassed = FALSE;
+		CHECK(!royale_beacon_call_get(2, &slot, &beacon, &start), "a call read outside a Glassed game");
 		return 0;
 	}
 	fprintf(stderr, "no case %s\n", case_name);

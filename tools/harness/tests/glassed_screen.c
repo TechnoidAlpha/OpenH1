@@ -150,6 +150,17 @@ static void distributed_send_to_machine_reliably(long machine_index, void *messa
 
 #include "generated.inc"
 
+static void calls_start(struct glassed_screen_calls *calls)
+{
+	glassed_screen_calls_reset(calls);
+	/* (a tick in PLAY with nothing held) */
+	{
+		struct glassed_screen_call_due due;
+
+		glassed_screen_call_step(calls, 0, TRUE, 120, NULL, 0, &due);
+	}
+}
+
 static void distributed_send_to_machine_reliably(long machine_index, void *message, byte type, short count, word size)
 {
 	CHECK(type == _distributed_message_marker_down && count == 1 && size == sizeof(struct marker_wire),
@@ -810,6 +821,200 @@ int main(int argc, char **argv)
 		input.have_prize = FALSE;
 		glassed_screen_model_make(&input, &model);
 		CHECK(!model.have_prize && !model.count, "a prize drawn with none lying");
+		return 0;
+	}
+	CASE("call-once")
+	{
+		/* a four-second call: one line at tick 15, tones at 0, 36, 72 and 108 */
+		static struct glassed_screen_calls calls;
+		struct glassed_screen_call call = { 3, 1, 2, 1000 };
+		struct glassed_screen_call_due due;
+		long t, lines = 0, tones = 0, line_tick = -1;
+
+		calls_start(&calls);
+		for (t = 0; t < 120; t++)
+		{
+			glassed_screen_call_step(&calls, 1000 + t, TRUE, 120, &call, 1, &due);
+			if (due.line_count)
+				line_tick = t;
+			lines += due.line_count;
+			if (due.tone_count)
+				CHECK(t % 36 == 0 && due.tone_beacon[0] == 1, "a tone at tick %ld", t);
+			tones += due.tone_count;
+		}
+		CHECK(lines == 1 && line_tick == 15, "%ld lines, the last at tick %ld", lines, line_tick);
+		CHECK(tones == 4, "%ld tones", tones);
+		/* (held when the squad's last line was too near: passed over for
+		good, though the gap runs out while it is held) */
+		calls_start(&calls);
+		calls.squad_line[2] = 1000 - 570;
+		for (t = 0, lines = 0; t < 120; t++)
+		{
+			glassed_screen_call_step(&calls, 1000 + t, TRUE, 120, &call, 1, &due);
+			lines += due.line_count;
+		}
+		CHECK(lines == 0, "a line for a call already passed over");
+		return 0;
+	}
+	CASE("call-broken")
+	{
+		static struct glassed_screen_calls calls;
+		struct glassed_screen_call call = { 3, 1, 2, 1000 };
+		struct glassed_screen_call_due due;
+		long t, tones = 0;
+
+		calls_start(&calls);
+		for (t = 0; t < 200; t++)
+		{
+			glassed_screen_call_step(&calls, 1000 + t, TRUE, 120, &call, t < 50 ? 1 : 0, &due);
+			if (t >= 50)
+				tones += due.tone_count;
+		}
+		CHECK(tones == 0, "%ld tones after the call broke", tones);
+		return 0;
+	}
+	CASE("call-tapped")
+	{
+		static struct glassed_screen_calls calls;
+		struct glassed_screen_call call = { 3, 1, 2, 0 };
+		struct glassed_screen_call_due due;
+		long t, lines = 0;
+
+		/* (ten taps of ten ticks in ten seconds: no line) */
+		calls_start(&calls);
+		for (t = 0; t < 300; t++)
+		{
+			call.start = 1000 + t - t % 30;
+			glassed_screen_call_step(&calls, 1000 + t, TRUE, 120, &call, t % 30 < 10 ? 1 : 0, &due);
+			lines += due.line_count;
+		}
+		CHECK(lines == 0, "%ld lines for taps", lines);
+		/* (two calls ten seconds apart: one line) */
+		calls_start(&calls);
+		for (t = 0; t < 420; t++)
+		{
+			boolean on = t < 60 || (t >= 300 && t < 360);
+
+			call.start = t < 300 ? 1000 : 1300;
+			glassed_screen_call_step(&calls, 1000 + t, TRUE, 120, &call, on, &due);
+			lines += due.line_count;
+		}
+		CHECK(lines == 1, "%ld lines for two calls ten seconds apart", lines);
+		/* (21 seconds apart: two) */
+		calls_start(&calls);
+		lines = 0;
+		for (t = 0; t < 720; t++)
+		{
+			boolean on = t < 60 || (t >= 630 && t < 690);
+
+			call.start = t < 630 ? 1000 : 1630;
+			glassed_screen_call_step(&calls, 1000 + t, TRUE, 120, &call, on, &due);
+			lines += due.line_count;
+		}
+		CHECK(lines == 2, "%ld lines for two calls 21 seconds apart", lines);
+		return 0;
+	}
+	CASE("call-moved")
+	{
+		/* two calls, the first ends, the second moves up the list: no second
+		line */
+		static struct glassed_screen_calls calls;
+		struct glassed_screen_call both[2] = { { 3, 1, 2, 1000 }, { 5, 2, 4, 1000 } };
+		struct glassed_screen_call_due due;
+		long t, lines = 0;
+
+		calls_start(&calls);
+		both[0].start = 1030;
+		for (t = 0; t < 80; t++)
+		{
+			/* (the second alone, then the first listed before it for five
+			ticks, then the second alone, moved up) */
+			boolean first = t >= 30 && t < 35;
+
+			if (t == 29)
+				calls.squad_line[4] = NONE;
+			glassed_screen_call_step(&calls, 1000 + t, TRUE, 120, first ? both : &both[1], first ? 2 : 1, &due);
+			lines += due.line_count;
+		}
+		CHECK(lines == 1, "%ld lines after the second moved up", lines);
+		return 0;
+	}
+	CASE("call-late")
+	{
+		static struct glassed_screen_calls calls;
+		struct glassed_screen_call call = { 3, 1, 2, 980 };
+		struct glassed_screen_call_due due;
+		long t, lines = 0, tones = 0;
+
+		glassed_screen_calls_reset(&calls);
+		/* (not yet in PLAY, then held at the first tick there) */
+		glassed_screen_call_step(&calls, 990, FALSE, 120, &call, 1, &due);
+		for (t = 0; t < 60; t++)
+		{
+			glassed_screen_call_step(&calls, 1000 + t, TRUE, 120, &call, 1, &due);
+			lines += due.line_count;
+			tones += due.tone_count;
+		}
+		CHECK(lines == 0 && tones == 0, "a late joiner told: %ld lines, %ld tones", lines, tones);
+		/* (the next call has both) */
+		call.start = 1100;
+		for (t = 0; t < 40; t++)
+		{
+			glassed_screen_call_step(&calls, 1100 + t, TRUE, 120, &call, 1, &due);
+			lines += due.line_count;
+			tones += due.tone_count;
+		}
+		CHECK(lines == 1 && tones == 2, "the next call: %ld lines, %ld tones", lines, tones);
+		return 0;
+	}
+	CASE("call-stale")
+	{
+		/* the state stops coming: no tone past the slack */
+		static struct glassed_screen_calls calls;
+		struct glassed_screen_call call = { 3, 1, 2, 1000 };
+		struct glassed_screen_call_due due;
+		long t, last = -1;
+
+		calls_start(&calls);
+		for (t = 0; t < 600; t++)
+		{
+			glassed_screen_call_step(&calls, 1000 + t, TRUE, 120, &call, 1, &due);
+			if (due.tone_count)
+				last = t;
+		}
+		CHECK(last == 144, "the last tone at tick %ld", last);
+		return 0;
+	}
+	CASE("call-two")
+	{
+		/* two squads at one beacon: one run of tones, two lines */
+		static struct glassed_screen_calls calls;
+		struct glassed_screen_call both[2] = { { 3, 1, 2, 1000 }, { 5, 1, 4, 1000 } };
+		struct glassed_screen_call_due due;
+		long t, lines = 0, tones = 0;
+
+		calls_start(&calls);
+		for (t = 0; t < 72; t++)
+		{
+			glassed_screen_call_step(&calls, 1000 + t, TRUE, 120, both, 2, &due);
+			lines += due.line_count;
+			tones += due.tone_count;
+		}
+		CHECK(lines == 2 && tones == 2, "%ld lines and %ld tones", lines, tones);
+		return 0;
+	}
+	CASE("call-told")
+	{
+		short state;
+
+		for (state = ROYALE_PLAYER_NONE; state <= ROYALE_PLAYER_ELIMINATED; state++)
+		{
+			boolean told = state == ROYALE_PLAYER_ALIVE || state == ROYALE_PLAYER_DOWNED ||
+				state == ROYALE_PLAYER_IN_PELICAN || state == ROYALE_PLAYER_FALLING;
+
+			CHECK(glassed_screen_call_told(state, 1, 2) == told, "state %d told %d", state, !told);
+			CHECK(!glassed_screen_call_told(state, 2, 2), "the caller's own squad told in state %d", state);
+		}
 		return 0;
 	}
 	CASE("told")

@@ -17,7 +17,8 @@ from harness import CHECK_FAILED, build, constant, enum_with, function, mutated,
 
 CASES = ["map", "fire", "pod-state", "model", "squadmate-had", "callout-host", "callout-client", "callout-late", "callout-early",
          "pod-falls", "arrow",
-         "prize", "told", "words", "way", "tags", "squad-others", "squad-shown", "squadmate", "enemy", "pings-gate",
+         "prize", "call-once", "call-broken", "call-tapped", "call-moved", "call-late", "call-stale", "call-two",
+         "call-told", "told", "words", "way", "tags", "squad-others", "squad-shown", "squadmate", "enemy", "pings-gate",
          "pings-host", "pings-sees", "pings-late", "pings-sent"]
 
 # a fault, the case that must catch it, and the check's message it must fail at
@@ -33,6 +34,28 @@ NEGATIVE_CONTROLS = {
                          "if (!input->squad_living[index])"), "model", "the viewer drawn as their own squad member"),
     # a dead Hunter still drawn
     "dead-hunter": (("if (input->hunter_living[index])", "if (1)"), "model", "a dead Hunter drawn"),
+    # a call's line never latched, or told as it starts, or with no gap; a tone every tick, or by the call
+    "call-never-latched": (("line_done = before.held[other].line_done;", "line_done = FALSE;"), "call-once",
+                           "a line for a call already passed over"),
+    "tone-every-tick": (("now - calls->beacon_tone[beacon] >= GLASSED_SCREEN_CALL_PULSE_TICKS", "TRUE"), "call-once",
+                        "a tone at tick"),
+    "tone-by-call": (("calls->beacon_tone[beacon] == NONE || ", "TRUE || "), "call-two", "lines and"),
+    "line-at-once": (("now - call->start >= GLASSED_SCREEN_CALL_LINE_TICKS", "now >= call->start"), "call-tapped",
+                     "lines for taps"),
+    "line-no-gap": (("now - calls->squad_line[call->squad] >= GLASSED_SCREEN_CALL_AGAIN_TICKS", "TRUE"), "call-tapped",
+                    "lines for two calls ten seconds apart"),
+    # tones going on after a call broke
+    "tone-after-break": (("\tcalls->count = 0;\n\tfor", "\tif (!count && calls->count)\n\t{\n\t\tdue->tone_beacon["
+                          "due->tone_count++] = 1;\n\t}\n\tcalls->count = 0;\n\tfor"), "call-broken",
+                         "after the call broke"),
+    # a call known by its place in the list
+    "call-by-place": (("if (before.held[other].slot == call->slot && before.held[other].start == call->start)",
+                       "if (other == index)"), "call-moved", "after the second moved up"),
+    "late-joiner-told": (("first = !calls->seen;", "first = FALSE;"), "call-late", "a late joiner told"),
+    "stale-tone": (("!quiet && !stale && ", "!quiet && "), "call-stale", "the last tone"),
+    "told-own-squad": ((" && viewer_squad != caller_squad;", ";"), "call-told", "the caller's own squad told"),
+    "told-gulag": (("return glassed_screen_pod_told(viewer_state) && viewer_squad != caller_squad;",
+                    "return viewer_squad != caller_squad;"), "call-told", "told 1"),
     # the prize lying, never marked
     "prize-unmarked": (("\tif (input->have_prize)\n", "\tif (0)\n"), "prize", "0 prizes"),
     # the gulag never shown closed
@@ -221,6 +244,9 @@ def generated(fault=None):
         function(screen, "glassed_screen_pods_unwarned"),
         function(screen, "glassed_screen_pod_arrow"), function(screen, "glassed_screen_pod_told"),
         function(screen, "glassed_screen_pod_word"), function(screen, "glassed_screen_way"),
+        structure(header, "glassed_screen_call"), structure(header, "glassed_screen_calls"),
+        structure(header, "glassed_screen_call_due"), function(screen, "glassed_screen_calls_reset"),
+        function(screen, "glassed_screen_call_step"), function(screen, "glassed_screen_call_told"),
         function(screen, "glassed_screen_tag_slots"),
         function(screen, "glassed_screen_in_fight"), function(screen, "glassed_screen_squad_shown"),
         function(screen, "glassed_screen_ping_seen"), function(screen, "glassed_screen_ping_kept"),

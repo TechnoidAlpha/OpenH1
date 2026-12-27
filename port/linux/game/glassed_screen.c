@@ -31,6 +31,13 @@ player alive or down, on the island or riding to it; never to a gulag
 fighter, a spectator or one out (they see the crate fall in the view they
 watch, and no line). The words are glassed_screen_pod_words' alone.
 
+The beacon calls: while a call is held, a tone at its beacon (one run of
+tones a beacon, however many call there), and after half a second a line to
+each local player alive or down, in the Pelican or falling, whose squad is not
+the caller's. Every machine works these out from the calls it has (the
+caller, the beacon and the start tick, sent already); nothing more is sent. A
+call held when this machine first reaches PLAY gives neither.
+
 The squad's tags (royale_hud.c, Glassed's): every member but the viewer.
 With squads of two that is the one squadmate Royale tags. For a viewer in
 the fight or watching (a dead mate keeps them); none for one out or not in
@@ -70,6 +77,8 @@ plain values: tools/harness/tests/test_glassed_screen.py. */
 #include <string.h>
 
 void platform_log(char const *format, ...);
+/* royale.c's: a call held at a beacon, by its index */
+boolean royale_beacon_call_get(short index, long *slot, short *beacon, long *start);
 
 /* (every pod of the loot's plan and every beacon of the island's has its
 place in the model) */
@@ -105,6 +114,7 @@ static char const *const glassed_screen_way_names[8] =
 static struct
 {
 	struct glassed_screen_callout callout;
+	struct glassed_screen_calls calls;
 	long logged_at;
 } glassed_screen;
 
@@ -412,6 +422,89 @@ boolean glassed_screen_pod_told(
 {
 	return state == ROYALE_PLAYER_ALIVE || state == ROYALE_PLAYER_DOWNED || state == ROYALE_PLAYER_IN_PELICAN ||
 		state == ROYALE_PLAYER_FALLING;
+}
+
+void glassed_screen_calls_reset(
+	struct glassed_screen_calls *calls)
+{
+	short index;
+
+	memset(calls, 0, sizeof(*calls));
+	for (index = 0; index < GLASSED_SCREEN_MAXIMUM_SQUADS; index++)
+		calls->squad_line[index] = NONE;
+	for (index = 0; index < GLASSED_SCREEN_MAXIMUM_BEACONS; index++)
+		calls->beacon_tone[index] = NONE;
+}
+
+void glassed_screen_call_step(
+	struct glassed_screen_calls *calls,
+	long now,
+	boolean playing,
+	long hold_ticks,
+	struct glassed_screen_call const *held,
+	short count,
+	struct glassed_screen_call_due *due)
+{
+	struct glassed_screen_calls before;
+	boolean first;
+	short index;
+	short other;
+
+	memset(due, 0, sizeof(*due));
+	if (!playing)
+		return;
+	first = !calls->seen;
+	calls->seen = TRUE;
+	before = *calls;
+	calls->count = 0;
+	for (index = 0; index < count && index < GLASSED_SCREEN_MAXIMUM_CALLS; index++)
+	{
+		struct glassed_screen_call const *call = &held[index];
+		boolean stale = now - call->start > hold_ticks + GLASSED_SCREEN_CALL_SLACK_TICKS;
+		boolean quiet = first;
+		boolean line_done = first;
+		short beacon = call->beacon;
+
+		for (other = 0; other < before.count; other++)
+		{
+			if (before.held[other].slot == call->slot && before.held[other].start == call->start)
+			{
+				quiet = before.held[other].quiet;
+				line_done = before.held[other].line_done;
+				break;
+			}
+		}
+		if (!line_done && now - call->start >= GLASSED_SCREEN_CALL_LINE_TICKS)
+		{
+			line_done = TRUE;
+			if (!stale && call->squad >= 0 && call->squad < GLASSED_SCREEN_MAXIMUM_SQUADS &&
+				(calls->squad_line[call->squad] == NONE ||
+					now - calls->squad_line[call->squad] >= GLASSED_SCREEN_CALL_AGAIN_TICKS))
+			{
+				calls->squad_line[call->squad] = now;
+				due->line[due->line_count++] = *call;
+			}
+		}
+		if (!quiet && !stale && beacon >= 0 && beacon < GLASSED_SCREEN_MAXIMUM_BEACONS &&
+			(calls->beacon_tone[beacon] == NONE || now - calls->beacon_tone[beacon] >= GLASSED_SCREEN_CALL_PULSE_TICKS))
+		{
+			calls->beacon_tone[beacon] = now;
+			due->tone_beacon[due->tone_count++] = beacon;
+		}
+		calls->held[calls->count].slot = call->slot;
+		calls->held[calls->count].start = call->start;
+		calls->held[calls->count].quiet = quiet;
+		calls->held[calls->count].line_done = line_done;
+		calls->count++;
+	}
+}
+
+boolean glassed_screen_call_told(
+	short viewer_state,
+	short viewer_squad,
+	short caller_squad)
+{
+	return glassed_screen_pod_told(viewer_state) && viewer_squad != caller_squad;
 }
 
 short glassed_screen_pod_word(
@@ -957,6 +1050,58 @@ static void glassed_screen_pods_tick(
 	}
 }
 
+/* the calls held, this tick: each new one's line to the local players it is
+for, and the tones at their beacons */
+static void glassed_screen_calls_tick(
+	void)
+{
+	struct glassed_screen_call held[GLASSED_SCREEN_MAXIMUM_CALLS];
+	struct glassed_screen_call_due due;
+	long now = royale_match_time();
+	short phase = (short)royale_phase();
+	short count = 0;
+	short local_player_index;
+	short index;
+
+	for (index = 0; index < GLASSED_SCREEN_MAXIMUM_CALLS; index++)
+	{
+		struct data_iterator iterator;
+
+		if (!royale_beacon_call_get(index, &held[count].slot, &held[count].beacon, &held[count].start))
+			continue;
+		held[count].squad = NONE;
+		data_iterator_new(&iterator, player_data);
+		while (data_iterator_next(&iterator))
+		{
+			if (glassed_screen_slot(iterator.datum_index) == held[count].slot)
+				held[count].squad = royale_squad_of(iterator.datum_index);
+		}
+		count++;
+	}
+	glassed_screen_call_step(&glassed_screen.calls, now, phase == ROYALE_PHASE_PLAY || phase == ROYALE_PHASE_ENDGAME,
+		royale_seconds_to_ticks(ROYALE_BEACON_CALL_SECONDS), held, count, &due);
+	for (index = 0; index < due.line_count; index++)
+	{
+		struct glassed_screen_call const *call = &due.line[index];
+
+		platform_log("glassed screen: t%ld call line: slot %ld at beacon %d (squad %d), since tick %ld", now, call->slot,
+			call->beacon, call->squad, call->start);
+		for (local_player_index = 0; local_player_index < MAXIMUM_NUMBER_OF_LOCAL_PLAYERS; local_player_index++)
+		{
+			long player_index = local_player_get_player_index(local_player_index);
+
+			if (player_index == NONE || !glassed_screen_call_told((short)royale_player_state(player_index),
+				royale_squad_of(player_index), call->squad))
+			{
+				continue;
+			}
+			hud_print_message(local_player_index, L"A SQUAD IS CALLING A PELICAN");
+			platform_log("glassed screen: t%ld call line told to local player %d (player %d)", now, local_player_index,
+				(int)glassed_screen_slot(player_index));
+		}
+	}
+}
+
 /* the model's line: the first local player's, every GLASSED_SCREEN_LOG_SECONDS */
 static void glassed_screen_log_model(
 	void)
@@ -1020,6 +1165,7 @@ void glassed_screen_reset(
 	void)
 {
 	memset(&glassed_screen, 0, sizeof(glassed_screen));
+	glassed_screen_calls_reset(&glassed_screen.calls);
 	glassed_screen.logged_at = NONE;
 }
 
@@ -1029,5 +1175,6 @@ void glassed_screen_tick(
 	if (!glassed_screen_on())
 		return;
 	glassed_screen_pods_tick();
+	glassed_screen_calls_tick();
 	glassed_screen_log_model();
 }
