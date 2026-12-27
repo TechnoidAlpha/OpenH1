@@ -223,7 +223,7 @@ LIMITS = ["ROYALE_MAXIMUM_FLIGHT_PATHS", "ROYALE_MAXIMUM_BEAM_STAGES", "ROYALE_M
           "ROYALE_MAXIMUM_POD_SPOTS", "ROYALE_MAXIMUM_BLOCKED_ENTRANCES", "ROYALE_GLASSED_MAXIMUM_BEACONS",
           "ROYALE_GLASSED_MAXIMUM_VEHICLES", "ROYALE_GLASSED_MAXIMUM_COVENANT", "ROYALE_GLASSED_ENCOUNTER_NAME_LENGTH",
           "ROYALE_GLASSED_MAXIMUM_MARINES", "ROYALE_GLASSED_MAXIMUM_BOSSES", "ROYALE_GLASSED_MAXIMUM_DOORS",
-          "ROYALE_GLASSED_DOOR_LINE_LENGTH"]
+          "ROYALE_GLASSED_DOOR_LINE_LENGTH", "ROYALE_GLASSED_MAXIMUM_GULAG_WAITS"]
 STRUCTURES = ["royale_bounds", "royale_flight_path", "royale_beam_stage", "royale_loot_spot", "royale_glassed_vehicle",
               "royale_glassed_covenant", "royale_glassed_marines", "royale_glassed_boss", "royale_glassed_fire",
               "royale_glassed_door",

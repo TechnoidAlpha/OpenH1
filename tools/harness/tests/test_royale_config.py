@@ -14,7 +14,8 @@ blocked box: the sides glowing by name and the line, each once, the line 1 to 23
 glow) read, Royale's reader skipping them, the shipped b30 glowing on the three sides a player reaches, and left out of
 the hash (each machine's own); its fire (one table of eight numbers, each once and within its limits) read, Royale's
 reader skipping it, the file before it hashing as it shipped with its boss, and the shipped stages' order kept: the most
-the fire rises to is no more than the last surge's damage."""
+the fire rises to is no more than the last surge's damage; its gulag's waits (two lists and a number) read, and left out
+of the hash (the host's alone)."""
 
 import re
 import sys
@@ -27,7 +28,8 @@ from harness import CHECK_FAILED, build, enum_with, mutated, read, run, structur
 
 CASES = ["good", "not-finite", "bounds", "structure-bsp", "speed-duration", "stage-order", "glassed-file", "glassed-keys",
          "royale-hash", "beacons", "glassed-hash", "covenant", "covenant-hash", "marines", "marines-hash",
-         "boss", "boss-hash", "doors", "doors-hash", "fire", "fire-hash", "fire-shipped-order"]
+         "boss", "boss-hash", "doors", "doors-hash", "fire", "fire-hash", "fire-shipped-order",
+         "gulag-waits"]
 
 # a check taken out, the case that must catch it, and (where given) the check's message it must fail at
 NEGATIVE_CONTROLS = {
@@ -227,6 +229,18 @@ NEGATIVE_CONTROLS = {
     # the fire's bytes hashed with no table: every file with none moves
     "fire-count-hashed-without-table": (("glassed->fire_count > 0 ?", "TRUE ?"), "fire-hash",
                                         "Glassed's b30 before its fire hashes to"),
+    # a wait that grows as the match goes on let through
+    "rising-list-read": (("\t\tif (index > 0 && value->numbers[index] > value->numbers[index - 1])\n\t\t\treturn FALSE;\n", ""),
+                         "gulag-waits", "a rising list read"),
+    # a wait of nothing let through
+    "zero-wait-read": (("if (!(value->numbers[index] > 0.0f))", "if (value->numbers[index] < 0.0f)"), "gulag-waits",
+                       "a wait of 0 read"),
+    # the waits hashed: the shipped file's number moves with them
+    "waits-hashed": (("\t/* (FNV-1a, on from the map config's) */\n",
+                      "\tfor (index = (unsigned long)offsetof(struct royale_glassed_config, gulag_wait_count);\n"
+                      "\t\tindex < (unsigned long)sizeof(*glassed); index++)\n"
+                      "\t\thash = ((hash ^ bytes[index]) * 16777619UL) & 0xFFFFFFFFUL;\n"), "gulag-waits",
+                     "the gulag's waits hashed"),
     # (the shipped file) the most the fire rises to past the last surge's damage
     "top-share-huge": (('"top_share = 2.0 ', '"top_share = 4.0 '), "fire-shipped-order", "the fire rises to"),
 }
@@ -235,7 +249,7 @@ LIMITS = ["ROYALE_MAXIMUM_FLIGHT_PATHS", "ROYALE_MAXIMUM_BEAM_STAGES", "ROYALE_M
           "ROYALE_MAXIMUM_POD_SPOTS", "ROYALE_MAXIMUM_BLOCKED_ENTRANCES", "ROYALE_GLASSED_MAXIMUM_BEACONS",
           "ROYALE_GLASSED_MAXIMUM_VEHICLES", "ROYALE_GLASSED_MAXIMUM_COVENANT", "ROYALE_GLASSED_ENCOUNTER_NAME_LENGTH",
           "ROYALE_GLASSED_MAXIMUM_MARINES", "ROYALE_GLASSED_MAXIMUM_BOSSES", "ROYALE_GLASSED_MAXIMUM_DOORS",
-          "ROYALE_GLASSED_DOOR_LINE_LENGTH"]
+          "ROYALE_GLASSED_DOOR_LINE_LENGTH", "ROYALE_GLASSED_MAXIMUM_GULAG_WAITS"]
 STRUCTURES = ["royale_bounds", "royale_flight_path", "royale_beam_stage", "royale_loot_spot", "royale_glassed_vehicle",
               "royale_glassed_covenant", "royale_glassed_marines", "royale_glassed_boss", "royale_glassed_fire",
               "royale_glassed_door",

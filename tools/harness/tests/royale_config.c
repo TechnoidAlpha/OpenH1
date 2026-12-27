@@ -1021,6 +1021,46 @@ int main(int argc, char **argv)
 			last[-1].damage_per_second * beacon_keys.fire.top_share, last->damage_per_second);
 		return 0;
 	}
+	/* the gulag's waits: two lists of 1 to 8 numbers over 0, none larger than
+	the one before, and a number over 0; a file with none reads still; no hash
+	moves with them */
+	CASE("gulag-waits")
+	{
+		static char const *const refused[][2] = {
+			{ "gulag_wait_seconds = [45, 46]", "a rising list read" },
+			{ "gulag_alone_seconds = [10, 10, 11]", "a rising list read" },
+			{ "gulag_wait_seconds = [45, 0]", "a wait of 0 read" },
+			{ "gulag_alone_seconds = [-1]", "a wait below 0 read" },
+			{ "gulag_closed_wait_seconds = 0", "a closed wait of 0 read" },
+			{ "gulag_wait_seconds = [9, 8, 7, 6, 5, 4, 3, 2, 1]", "nine numbers read" },
+			{ "gulag_wait_seconds = []", "a list of nothing read" },
+			{ "gulag_wait_seconds = \"long\"", "a word read" },
+			{ "gulag_closed_wait_seconds = [5, 5]", "a closed wait of two numbers read" } };
+		static char line[256];
+		short index;
+
+		CHECK(royale_map_config_parse_glassed(b30_text(TRUE), &beacon_config, &beacon_keys),
+			"%s", "the shipped b30 refused");
+		CHECK(beacon_keys.gulag_wait_count == 3 && beacon_keys.gulag_wait_seconds[0] == 45.0f &&
+			beacon_keys.gulag_wait_seconds[1] == 35.0f && beacon_keys.gulag_wait_seconds[2] == 25.0f,
+			"%s", "the shipped longest waits read otherwise");
+		CHECK(beacon_keys.gulag_alone_count == 3 && beacon_keys.gulag_alone_seconds[0] == 20.0f &&
+			beacon_keys.gulag_alone_seconds[1] == 15.0f && beacon_keys.gulag_alone_seconds[2] == 10.0f &&
+			beacon_keys.gulag_closed_wait_seconds == 5.0f, "%s", "the shipped empty room's waits read otherwise");
+		CHECK(royale_glassed_config_hash(royale_map_config_hash(&beacon_config), &beacon_keys) == GLASSED_B30_FIRE_HASH,
+			"%s", "the gulag's waits hashed");
+		CHECK(royale_map_config_parse_glassed(good, &beacon_config, &beacon_keys) && beacon_keys.gulag_wait_count == 0 &&
+			beacon_keys.gulag_alone_count == 0 && beacon_keys.gulag_closed_wait_seconds == 0.0f,
+			"%s", "a file with no waits refused or read otherwise");
+		CHECK(glassed_reads_with(good, "map = \"b30\"", "gulag_wait_seconds = [8, 8, 7, 6, 5, 4, 3, 2]\nmap = \"b30\""),
+			"%s", "eight numbers refused");
+		for (index = 0; index < (short)NUMBEROF(refused); index++)
+		{
+			snprintf(line, sizeof(line), "%s\nmap = \"b30\"", refused[index][0]);
+			CHECK(!glassed_reads_with(good, "map = \"b30\"", line), "%s", refused[index][1]);
+		}
+		return 0;
+	}
 	CASE("doors-hash")
 	{
 		unsigned long shipped;

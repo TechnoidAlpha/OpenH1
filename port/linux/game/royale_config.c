@@ -67,6 +67,11 @@ are):
 	land_corners = [127.5, 113.5, 135.0, 116.0]  # its corners cut: the most x + y,
 	                              #   -x + y, -x - y and x - y on the land
 	surge_warning_seconds = 45    # the MOVE warning this long before a surge
+	gulag_wait_seconds = [45, 35, 25]   # the gulag's longest wait for one with
+	gulag_alone_seconds = [20, 15, 10]  #   nobody to fight, and in an empty one,
+	gulag_closed_wait_seconds = 5       #   by surges started, and once closed:
+	                              #   1 to 8 numbers over 0, none larger than
+	                              #   the one before (not in the hash)
 
 	[[beacon]]                    # up to eight, each inside the play bounds
 	position = [x, y, z]          #   (Royale's reader skips them too)
@@ -515,7 +520,8 @@ static boolean royale_config_glassed_key(
 {
 	return !strcmp(key, "beam_shape") || !strcmp(key, "beam_ring_distance") || !strcmp(key, "surge_stages") ||
 		!strcmp(key, "gulag_closes_at_surge") || !strcmp(key, "land_min") || !strcmp(key, "land_max") ||
-		!strcmp(key, "land_corners") || !strcmp(key, "surge_warning_seconds");
+		!strcmp(key, "land_corners") || !strcmp(key, "surge_warning_seconds") || !strcmp(key, "gulag_wait_seconds") ||
+		!strcmp(key, "gulag_alone_seconds") || !strcmp(key, "gulag_closed_wait_seconds");
 }
 
 /* count numbers into values: FALSE if it is not that many */
@@ -530,6 +536,29 @@ static boolean royale_config_numbers(
 		return FALSE;
 	for (index = 0; index < count; index++)
 		values[index] = value->numbers[index];
+	return TRUE;
+}
+
+/* (Glassed's) a list of the gulag's waits: at least one number, each over 0
+and no larger than the one before */
+static boolean royale_config_waits(
+	struct royale_config_value const *value,
+	real *seconds,
+	short *count)
+{
+	short index;
+
+	if (value->is_string || value->count < 1 || value->count > ROYALE_GLASSED_MAXIMUM_GULAG_WAITS)
+		return FALSE;
+	for (index = 0; index < value->count; index++)
+	{
+		if (!(value->numbers[index] > 0.0f))
+			return FALSE;
+		if (index > 0 && value->numbers[index] > value->numbers[index - 1])
+			return FALSE;
+		seconds[index] = value->numbers[index];
+	}
+	*count = value->count;
 	return TRUE;
 }
 
@@ -590,6 +619,12 @@ static boolean royale_config_set_glassed(
 		return royale_config_numbers(value, 4, glassed->land_corners);
 	if (!strcmp(key, "surge_warning_seconds"))
 		return royale_config_number(value, &glassed->surge_warning_seconds) && glassed->surge_warning_seconds > 0.0f;
+	if (!strcmp(key, "gulag_wait_seconds"))
+		return royale_config_waits(value, glassed->gulag_wait_seconds, &glassed->gulag_wait_count);
+	if (!strcmp(key, "gulag_alone_seconds"))
+		return royale_config_waits(value, glassed->gulag_alone_seconds, &glassed->gulag_alone_count);
+	if (!strcmp(key, "gulag_closed_wait_seconds"))
+		return royale_config_number(value, &glassed->gulag_closed_wait_seconds) && glassed->gulag_closed_wait_seconds > 0.0f;
 	return TRUE;
 }
 

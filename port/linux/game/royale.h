@@ -185,6 +185,8 @@ the Marines' team (2) and a group that turns on a player turns as a team
 most letters of a door's line (the HUD's banner row) */
 #define ROYALE_GLASSED_MAXIMUM_DOORS 4
 #define ROYALE_GLASSED_DOOR_LINE_LENGTH 23
+/* (Glassed's) a list of the gulag's waits: one per count of surges started */
+#define ROYALE_GLASSED_MAXIMUM_GULAG_WAITS 8
 
 enum royale_side
 {
@@ -422,6 +424,15 @@ struct royale_glassed_config
 	file's hash moved with them) */
 	long door_count;
 	struct royale_glassed_door doors[ROYALE_GLASSED_MAXIMUM_DOORS];
+	/* (the gulag's waits, seconds, for a player with nobody there to fight, by
+	the surges already started: none, one, two, the last holding for any
+	later; a count of 0 or 0 seconds: the file gives none. The host alone
+	reads them, and no file's hash moved with them: left out of it, last) */
+	short gulag_wait_count;
+	real gulag_wait_seconds[ROYALE_GLASSED_MAXIMUM_GULAG_WAITS]; /* from coming in */
+	short gulag_alone_count;
+	real gulag_alone_seconds[ROYALE_GLASSED_MAXIMUM_GULAG_WAITS]; /* while nobody fights */
+	real gulag_closed_wait_seconds; /* once the gulag is closed */
 };
 
 /* the config of the map being played (NULL when not a Royale game) */
