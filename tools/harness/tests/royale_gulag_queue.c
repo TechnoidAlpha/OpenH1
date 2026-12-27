@@ -14,6 +14,16 @@ takes the code (under_test.inc).
 
 #define VALID_INDEX(index, count) ((index) >= 0 && (index) < (count))
 
+/* the map's config and the gametype's options (royale.h's, game.h's) */
+struct royale_bounds { real_point3d minimum, maximum; };
+struct royale_map_config { struct { struct royale_bounds bounds; } gulag; };
+struct game_variant_options { boolean royale_gulag; };
+static struct royale_map_config fake_config = { { { { -4.0f, 12.0f, 60.0f }, { 20.0f, 28.0f, 66.0f } } } };
+static struct royale_map_config const *fake_config_got = &fake_config;
+static struct game_variant_options fake_options = { TRUE };
+static struct royale_map_config const *royale_map_config_get(void) { return fake_config_got; }
+static struct game_variant_options const *game_variant_options_get(void) { return &fake_options; }
+
 #include "under_test.inc"
 
 #define ALONE 100
@@ -147,6 +157,20 @@ int main(int argc, char **argv)
 		event = step();
 		CHECK(event.type == ROYALE_GULAG_EVENT_FIGHT && event.player[0] == P(3) && event.player[1] == P(5),
 			"the fight after a leave is not the next two");
+		return 0;
+	}
+	/* the match has a gulag, as the screen says it: the gametype's GULAG on,
+	and an arena in the map's file */
+	CASE("played")
+	{
+		CHECK(royale_gulag_played(), "GULAG on and an arena, and no gulag");
+		fake_options.royale_gulag = FALSE;
+		CHECK(!royale_gulag_played(), "a gulag with GULAG off");
+		fake_options.royale_gulag = TRUE;
+		fake_config.gulag.bounds.maximum.z = fake_config.gulag.bounds.minimum.z;
+		CHECK(!royale_gulag_played(), "a gulag in an empty arena");
+		fake_config_got = NULL;
+		CHECK(!royale_gulag_played(), "a gulag on a map with no file");
 		return 0;
 	}
 	/* every player the port allows goes in (absolute indices to 127) */

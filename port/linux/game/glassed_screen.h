@@ -84,6 +84,12 @@ struct glassed_screen_model
 	real ring_v;
 	real radius; /* world units: the fire's reach now, and at its target */
 	real target_radius;
+	/* what this match has for the viewer, for the key's rows and the map's
+	words: a gulag, a squad-mate for a beacon to bring back, and the
+	Covenant's Hunters (alive or not) */
+	boolean have_gulag;
+	boolean have_squadmate;
+	boolean have_hunters;
 	short count;
 	struct glassed_screen_marker markers[GLASSED_SCREEN_MAXIMUM_MARKERS];
 };
@@ -119,12 +125,16 @@ struct glassed_screen_input
 	real ring_y;
 	real ring_margin;
 	real ring_target_margin;
+	/* the beacons, drawn for a viewer with a squad-mate
+	(glassed_screen_has_squadmate) */
+	boolean have_squadmate;
 	short beacon_count;
 	real beacon_x[GLASSED_SCREEN_MAXIMUM_BEACONS];
 	real beacon_y[GLASSED_SCREEN_MAXIMUM_BEACONS];
 	boolean beacon_taken[GLASSED_SCREEN_MAXIMUM_BEACONS];
 	boolean beacon_called[GLASSED_SCREEN_MAXIMUM_BEACONS];
 	boolean squad_call_spent;
+	/* the gulag, if the match has one: its centre, closed or not */
 	boolean have_gulag;
 	real gulag_x;
 	real gulag_y;
@@ -138,7 +148,9 @@ struct glassed_screen_input
 	long now;
 	long fall_ticks;
 	long ticks_per_second;
-	/* the boss's units: each one's place, and whether it lives */
+	/* the boss's units: whether this match has them (the gametype's COVENANT
+	on), each one's place, and whether it lives */
+	boolean have_hunters;
 	short hunter_count;
 	real hunter_x[GLASSED_SCREEN_MAXIMUM_HUNTERS];
 	real hunter_y[GLASSED_SCREEN_MAXIMUM_HUNTERS];
@@ -156,6 +168,11 @@ short glassed_screen_fire(boolean running, boolean ring, boolean done, real marg
 /* a pod's state at the tick now, and the whole seconds to its fall while it
 waits (NONE before its fall is known) */
 short glassed_screen_pod_state(long now, long fall_start, long fall_ticks, long ticks_per_second, short *seconds);
+/* the viewer has a squad-mate for a beacon to bring back (pure): until the
+squads are drawn, everyone, unless each squad is one player's (solos); after,
+one with a mate who is not out
+for good (down, watching and in the gulag still count) */
+boolean glassed_screen_has_squadmate(boolean drawn, boolean solos, boolean mate);
 /* the model from the input (pure) */
 void glassed_screen_model_make(struct glassed_screen_input const *input, struct glassed_screen_model *model);
 /* the model of a local player's view now (FALSE, the model empty, outside
@@ -265,6 +282,14 @@ boolean glassed_screen_ping_seen(boolean same_player, short pinger_squad, short 
 	short viewer_state);
 /* the game's: the viewer sees the pinger's pings (player indices) */
 boolean glassed_screen_ping_sees(long pinger_player_index, long viewer_player_index);
+/* whose machine is to have a pinger's pings (pure): another of the same
+squad's, in the fight or out of it with a way back (watching: a call at a
+beacon; in the gulag: a win), who may be in it again while a ping is up. Not
+who sees it: glassed_screen_ping_seen says that, each frame */
+boolean glassed_screen_ping_kept(short pinger_squad, short viewer_squad, short viewer_state);
+/* the game's: the viewer's machine is to have the pinger's pings (player
+indices) */
+boolean glassed_screen_ping_sent(long pinger_player_index, long viewer_player_index);
 /* (a ping's object) the unit is a player of the viewer's squad, so not an
 enemy to them */
 boolean glassed_screen_ping_squadmate(long viewer_player_index, long unit_index);

@@ -3145,7 +3145,10 @@ static void first_person_weapon_update(
 		restart posing on press; allow walking, strafing, and looking around while
 		inspecting; immediately cancel on zoom, fire, overheat, vehicle, or death. */
 		{
-			boolean in_first_person= first_person_weapon_port_first_person(local_player_index) &&
+			/* (a feed's slot is past the local players, and the director knows
+			only them: ask for the slot first) */
+			boolean in_first_person= !FIRST_PERSON_WEAPON_FEED_SLOT(local_player_index) &&
+				first_person_weapon_port_first_person(local_player_index) &&
 				dead_spectate_eyes_unit(local_player_index)==NONE;
 			boolean zoomed= FIRST_PERSON_WEAPON_FEED_SLOT(local_player_index) ?
 				unit->unit.current_zoom_level!=NONE :

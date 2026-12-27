@@ -8,9 +8,11 @@ unit (any squad's size, by royale_squad_member; for a viewer in the fight
 or watching, never one in the gulag, out or not in the game:
 glassed_screen_squad_shown); the fire's ring point and
 its reach now and at its target (a ring's alone; its sweep done, all of
-the land); each beacon, whether the fire took it, whether a call is held
+the land); each beacon (for a viewer with a squad-mate to bring back:
+glassed_screen_has_squadmate), whether the fire took it, whether a call is held
 at it, and whether the viewer's squad's call is spent; the gulag's centre
-and whether it is closed; the pods with their state and seconds to their
+and whether it is closed (none with the gametype's GULAG off:
+royale_gulag_played); the pods with their state and seconds to their
 fall; the boss's units while they live. The map screen
 (glassed_map_screen.c) draws it, and its log line (every
 GLASSED_SCREEN_LOG_SECONDS, the first local player's) tells it.
@@ -39,12 +41,17 @@ Glassed game's are played, each seen by the pinger's squad alone, while
 both are in the fight (in the Pelican, falling, alive or down):
 glassed_screen_ping_seen; never one in the gulag, watching, out or not in
 the game, nor a late joiner in a leaver's slot (that squad's, out). One
-not in the fight may not ping: glassed_screen_ping_refused.
+not in the fight may not ping: glassed_screen_ping_refused. The host sends a
+ping once, as it is made, so to the machines of the squad's players watching
+or in the gulag too, who may be back in the fight while it is up:
+glassed_screen_ping_kept.
 
 Presentation only: everything read here is state every machine has, never
 changed here. Off in every other game. The rules are plain functions of
 plain values: tools/harness/tests/test_glassed_screen.py. */
 #include "cseries.h"
+#include "game/game.h"
+#include "game/game_engine.h"
 #include "game/players.h"
 #include "interface/hud_messaging.h"
 #include "math/real_math.h"
@@ -191,6 +198,14 @@ static void glassed_screen_add(
 	model->count++;
 }
 
+boolean glassed_screen_has_squadmate(
+	boolean drawn,
+	boolean solos,
+	boolean mate)
+{
+	return drawn ? mate : !solos;
+}
+
 void glassed_screen_model_make(
 	struct glassed_screen_input const *input,
 	struct glassed_screen_model *model)
@@ -198,6 +213,9 @@ void glassed_screen_model_make(
 	short index;
 
 	memset(model, 0, sizeof(*model));
+	model->have_gulag = input->have_gulag;
+	model->have_squadmate = input->have_squadmate;
+	model->have_hunters = input->have_hunters;
 	/* you and your facing */
 	if (input->viewer_living)
 	{
@@ -229,8 +247,8 @@ void glassed_screen_model_make(
 		model->target_radius = 0.0f;
 	}
 	/* the beacons: taken by the fire, a call held at one, the squad's call
-	spent */
-	for (index = 0; index < input->beacon_count && index < GLASSED_SCREEN_MAXIMUM_BEACONS; index++)
+	spent; none for a viewer with no squad-mate, who can do nothing at one */
+	for (index = 0; input->have_squadmate && index < input->beacon_count && index < GLASSED_SCREEN_MAXIMUM_BEACONS; index++)
 	{
 		short before = model->count;
 
@@ -459,10 +477,20 @@ boolean glassed_screen_ping_seen(
 	if (pinger_squad == NONE || viewer_squad == NONE || pinger_squad != viewer_squad)
 		return FALSE;
 	/* (both in the fight: a player out, a spectator, a gulag fighter or one
-	who joined late in a leaver's slot is neither sent nor shown them) */
+	who joined late in a leaver's slot is not shown them) */
 	if (!glassed_screen_in_fight(pinger_state))
 		return FALSE;
 	return glassed_screen_in_fight(viewer_state);
+}
+
+boolean glassed_screen_ping_kept(
+	short pinger_squad,
+	short viewer_squad,
+	short viewer_state)
+{
+	/* (one out for good, or late in a leaver's slot, never comes back) */
+	return pinger_squad != NONE && pinger_squad == viewer_squad &&
+		(glassed_screen_squad_shown(viewer_state) || viewer_state == ROYALE_PLAYER_GULAG);
 }
 
 /* ---------- the game's */
@@ -573,6 +601,7 @@ boolean glassed_screen_model_build(
 	long planned[GLASSED_SCREEN_MAXIMUM_PODS];
 	long members[GLASSED_SCREEN_MAXIMUM_SQUAD];
 	long unit_index;
+	long mate;
 	short member_count;
 	short squad;
 	short index;
@@ -630,6 +659,10 @@ boolean glassed_screen_model_build(
 		input.fire_running = input.ring_margin < BOTS_ROYALE_NO_BEAM;
 		input.fire_done = royale_beam_depth(&point) >= BOTS_ROYALE_NO_BEAM;
 	}
+	/* (a mate who left, or one late in a leaver's slot, is out for good: no beacon brings them back) */
+	mate = royale_squadmate_of(viewer);
+	input.have_squadmate = glassed_screen_has_squadmate(royale_phase() > ROYALE_PHASE_LOBBY, royale_solos(),
+		mate != NONE && royale_player_state(mate) != ROYALE_PLAYER_ELIMINATED);
 	for (index = 0; index < royale_glassed_beacon_count() && index < GLASSED_SCREEN_MAXIMUM_BEACONS; index++)
 	{
 		if (!royale_glassed_beacon(index, &point))
@@ -641,7 +674,7 @@ boolean glassed_screen_model_build(
 		input.beacon_count++;
 	}
 	input.squad_call_spent = royale_beacon_call_spent(squad);
-	input.have_gulag = TRUE;
+	input.have_gulag = royale_gulag_played();
 	input.gulag_x = 0.5f * (config->gulag.bounds.minimum.x + config->gulag.bounds.maximum.x);
 	input.gulag_y = 0.5f * (config->gulag.bounds.minimum.y + config->gulag.bounds.maximum.y);
 	input.gulag_closed = royale_beam_gulag_closed();
@@ -660,6 +693,7 @@ boolean glassed_screen_model_build(
 	input.now = royale_match_time();
 	input.fall_ticks = MAX(royale_seconds_to_ticks(ROYALE_LOOT_POD_FALL_SECONDS), 1);
 	input.ticks_per_second = TICKS_PER_SECOND;
+	input.have_hunters = !TEST_FLAG(game_variant_options_get()->glassed_left_out, _glassed_left_out_covenant_bit);
 	{
 		real_point3d places[GLASSED_SCREEN_MAXIMUM_HUNTERS];
 		boolean living[GLASSED_SCREEN_MAXIMUM_HUNTERS];
@@ -740,6 +774,16 @@ boolean glassed_screen_ping_sees(
 	return glassed_screen_ping_seen(glassed_screen_slot(pinger_player_index) == glassed_screen_slot(viewer_player_index),
 		royale_squad_of(pinger_player_index), (short)royale_player_state(pinger_player_index),
 		royale_squad_of(viewer_player_index), (short)royale_player_state(viewer_player_index));
+}
+
+boolean glassed_screen_ping_sent(
+	long pinger_player_index,
+	long viewer_player_index)
+{
+	if (!glassed_screen_on() || pinger_player_index == NONE || viewer_player_index == NONE)
+		return FALSE;
+	return glassed_screen_ping_kept(royale_squad_of(pinger_player_index), royale_squad_of(viewer_player_index),
+		(short)royale_player_state(viewer_player_index));
 }
 
 boolean glassed_screen_ping_squadmate(

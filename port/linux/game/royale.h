@@ -482,6 +482,10 @@ void royale_insertion_draw(void);
 void royale_gulag_start(struct royale_map_config const *config);
 void royale_gulag_tick(void);
 void royale_gulag_draw(void);
+/* (gulag) the match has one: the gametype's GULAG on, and an arena in the
+map's file. For what the screen says of it; closed by its surge or not
+(royale_beam_gulag_closed) */
+boolean royale_gulag_played(void);
 /* (gulag) a player died for good (bled out or finished while downed, or
 killed in the gulag): TRUE takes them to the gulag (core sets GULAG and
 neither eliminates them nor has them spectate their squad); FALSE and core

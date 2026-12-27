@@ -15,6 +15,7 @@ screen.inc).
 #include "harness.h"
 #include <math.h>
 #include <stddef.h>
+#include <wchar.h>
 
 #define MIN(a, b) ((a) < (b) ? (a) : (b))
 #define MAX(a, b) ((a) > (b) ? (a) : (b))
@@ -57,6 +58,11 @@ static struct royale_map_config const *royale_map_config_get(void) { return &fak
 static struct royale_glassed_config const *royale_glassed_config_get(void) { return &fake_glassed_config; }
 static boolean fake_glassed = TRUE;
 static boolean royale_glassed(void) { return fake_glassed; }
+/* (the gametype's GULAG on, and an arena to fight in: royale_gulag.c's) */
+static boolean fake_gulag = TRUE;
+static boolean royale_gulag_played(void) { return fake_gulag; }
+/* (a viewer with no squad-mate; the gametype's COVENANT off) */
+static boolean fake_alone, fake_covenant_off;
 static short royale_phase(void) { return fake_phase; }
 static long fake_now = 1234;
 static long royale_match_time(void) { return fake_now; }
@@ -219,7 +225,7 @@ struct hud_color_definition { pixel32 color; };
 static struct { long warning_since[MAXIMUM_LOCAL_PLAYERS]; short nav_index; } royale_hud = { { NONE, NONE, NONE, NONE } };
 static struct hud_color_definition const fake_colors;
 static real_point3d fake_arrow;
-static long fake_arrows, fake_metres, fake_metres_drawn, fake_warnings, fake_moves;
+static long fake_arrows, fake_metres, fake_metres_drawn, fake_warnings, fake_moves, fake_closings;
 static long royale_hud_living_unit(long player_index) { return 5; }
 static boolean royale_hud_font(long *font_index, short *line) { *font_index = 0; *line = 16; return TRUE; }
 static void offset_rectangle2d(rectangle2d *rectangle, short x, short y) { }
@@ -245,6 +251,7 @@ static void royale_hud_text(rectangle2d const *bounds, short justification, wcha
 
 	while (text[length])
 		length++;
+	fake_closings += !wcscmp(text, L"THE GULAG IS CLOSED");
 	fake_warnings += text[0] == 'W' && text[1] == 'A';
 	fake_moves += length > 4 && text[length - 4] == 'M' && text[length - 1] == 'E';
 }
@@ -366,6 +373,9 @@ static void fake_model_make(void)
 	fake_input.ring_y = royale_beam.geometry.point.y;
 	fake_input.ring_margin = -royale_beam_ring_reach(&royale_beam.geometry, royale_beam.status.front);
 	fake_input.ring_target_margin = -royale_beam_ring_reach(&royale_beam.geometry, royale_beam.status.target);
+	fake_input.have_gulag = fake_gulag;
+	fake_input.have_squadmate = !fake_alone;
+	fake_input.have_hunters = !fake_covenant_off;
 	glassed_screen_model_make(&fake_input, &fake_model);
 }
 
@@ -1088,6 +1098,101 @@ int main(int argc, char **argv)
 				CHECK(pieces == index - 5, "%s in %ld pieces", rows[index].words, pieces);
 			}
 		}
+		return 0;
+	}
+	CASE("key-parts")
+	{
+		/* a row for what this match has for this player, and none for what it
+		has not: no squad-mate, the gulag off, the Covenant off, each alone and
+		together; the rest one under the other, each beside its own picture */
+		enum { ALWAYS = 0, MATE = 1, GULAG = 2, COVENANT = 4 };
+		static struct { char const *words; struct glassed_map_sprite const *sprite; short of; } const rows[] =
+		{
+			{ "YOU", &glassed_map_arrow, ALWAYS }, { "SQUAD-MATE", NULL, MATE }, { "PELICAN BEACON", &glassed_map_beacon, MATE },
+			{ "GULAG", &glassed_map_skull, GULAG }, { "SUPPLY POD", &glassed_map_pod, ALWAYS },
+			{ "HUNTERS", &glassed_map_crown, COVENANT }, { "EDGE OF THE FIRE", NULL, ALWAYS }, { "NEXT SURGE", NULL, ALWAYS },
+			{ "BURNING GROUND", NULL, ALWAYS }, { "THE BEAM", &glassed_map_arrow, ALWAYS }
+		};
+		short off, index;
+
+		for (off = 0; off < 8; off++)
+		{
+			real top = 0.0f;
+			short row = 0;
+
+			fake_alone = TEST_FLAG(off, 0);
+			fake_gulag = !TEST_FLAG(off, 1);
+			fake_covenant_off = TEST_FLAG(off, 2);
+			fake_fire(0.0f, 100 * TICKS);
+			fake_model_make();
+			fake_draw(853.0f, 480.0f);
+			for (index = 0; index < NUMBEROF(rows); index++)
+			{
+				boolean gone = (rows[index].of & off) != 0;
+				pixel32 color = 0;
+				long text;
+
+				CHECK(fake_times_said(rows[index].words) == !gone, "%s in the key %ld times, with %s%s%s%s", rows[index].words,
+					fake_times_said(rows[index].words), off & MATE ? "no squad-mate " : "", off & GULAG ? "no gulag " : "",
+					off & COVENANT ? "no Covenant" : "", off ? "" : "all of it");
+				if (gone)
+					continue;
+				text = fake_said(rows[index].words);
+				if (!row)
+					top = fake_text[text].y;
+				CHECK(fabsf(fake_text[text].y - top - (real)row * GLASSED_MAP_KEY_ROW * fake_drawn.layout.scale) < 0.01f,
+					"%s not in row %d of the key", rows[index].words, row);
+				CHECK(!rows[index].sprite || sprite_at(fake_text[text].x - 16.0f, fake_text[text].y +
+					0.5f * glassed_map_text_height(fake_drawn.layout.text), &color) == rows[index].sprite,
+					"another picture beside %s in row %d", rows[index].words, row);
+				row++;
+			}
+		}
+		return 0;
+	}
+	CASE("gulag-off")
+	{
+		/* a match with the gametype's GULAG off: no marker, no row of the
+		key, no line of the map's and none of the HUD's speaks of one, before
+		its surge or after; the key's other rows close up, each still beside
+		its own picture */
+		static long const at[] = { 100, B30_GULAG_SECONDS + 1 };
+		real pod_y[2];
+		short off, index;
+
+		for (off = 0; off < 2; off++)
+		{
+			long skulls, sprite, text;
+			pixel32 color = 0;
+
+			fake_gulag = !off;
+			for (index = 0; index < NUMBEROF(at); index++)
+			{
+				fake_fire(0.0f, at[index] * TICKS);
+				fake_input.gulag_closed = at[index] >= B30_GULAG_SECONDS;
+				fake_model_make();
+				fake_draw(853.0f, 480.0f);
+				CHECK(fake_times_said("GULAG") == !off, "GULAG %s in the key %ld times", off ? "off" : "on",
+					fake_times_said("GULAG"));
+				CHECK(fake_times_said("The gulag is closed.") == (!off && index == 1) &&
+					fake_times_said("Surge 3 closes the gulag.") == (!off && index == 0),
+					"the map's words of a gulag %s, %lds in", off ? "off" : "on", at[index]);
+				for (skulls = 0, sprite = 0; sprite < fake_sprite_count; sprite++)
+					skulls += fake_sprites[sprite].sprite == &glassed_map_skull;
+				CHECK(skulls == (off ? 0 : 2), "%ld skulls for a gulag %s", skulls, off ? "off" : "on");
+			}
+			pod_y[off] = fake_text[fake_said("SUPPLY POD")].y;
+			text = fake_said("THE BEAM");
+			CHECK(sprite_at(fake_text[text].x - 16.0f, fake_text[text].y + 0.5f * glassed_map_text_height(fake_drawn.layout.text),
+				&color) == &glassed_map_arrow, "another picture beside THE BEAM, the gulag %s", off ? "off" : "on");
+			/* (the HUD's, as its surge starts) */
+			fake_fire(0.0f, B30_GULAG_SECONDS * TICKS);
+			fake_closings = 0;
+			royale_hud_draw_beam(0, 0);
+			CHECK(fake_closings == !off, "the HUD says %ld times that a gulag %s is closed", fake_closings, off ? "off" : "on");
+		}
+		CHECK(fabsf(pod_y[0] - pod_y[1] - GLASSED_MAP_KEY_ROW * fake_drawn.layout.scale) < 0.01f,
+			"SUPPLY POD %.1f higher with no GULAG over it", pod_y[0] - pod_y[1]);
 		return 0;
 	}
 	CASE("beam")

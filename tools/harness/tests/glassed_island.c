@@ -931,6 +931,13 @@ int main(int argc, char **argv)
 		glassed_on = FALSE;
 		CHECK_REFUSED("b30:glassed", "game.glassed");
 		CHECK_REFUSED("bloodgulch:glassed", "game.glassed");
+		/* (a dedicated server reads the setting once, as it starts: told to
+		start again; a player's own game is not) */
+		CHECK(!strstr(entry_refused("b30:glassed"), "restart"), "a player told to restart a server: %s",
+			entry_refused("b30:glassed"));
+		server_mode = TRUE;
+		CHECK_REFUSED("b30:glassed", "then restart the server");
+		server_mode = FALSE;
 		glassed_on = TRUE;
 		standard = FALSE;
 		server_mode = TRUE;

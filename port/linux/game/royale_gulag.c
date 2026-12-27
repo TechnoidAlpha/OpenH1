@@ -417,6 +417,24 @@ static boolean royale_gulag_inside(
 		point->z >= bounds->minimum.z - slack && point->z <= bounds->maximum.z + slack;
 }
 
+/* an arena's box, not an empty one */
+static boolean royale_gulag_has_arena(
+	struct royale_bounds const *bounds)
+{
+	return bounds->maximum.x > bounds->minimum.x && bounds->maximum.y > bounds->minimum.y &&
+		bounds->maximum.z > bounds->minimum.z;
+}
+
+/* (from the map's file: royale_gulag_start keeps its own of it from the game's
+first update alone) */
+boolean royale_gulag_played(
+	void)
+{
+	struct royale_map_config const *config = royale_map_config_get();
+
+	return config && royale_gulag_has_arena(&config->gulag.bounds) && game_variant_options_get()->royale_gulag;
+}
+
 void royale_gulag_start(
 	struct royale_map_config const *config)
 {
@@ -438,8 +456,7 @@ void royale_gulag_start(
 	}
 	csmemset(&royale_gulag.arena, 0, sizeof(royale_gulag.arena));
 	/* (no arena in the config, or an empty box: no gulag, deaths eliminate) */
-	royale_gulag.have_arena = bounds && bounds->maximum.x > bounds->minimum.x &&
-		bounds->maximum.y > bounds->minimum.y && bounds->maximum.z > bounds->minimum.z;
+	royale_gulag.have_arena = bounds && royale_gulag_has_arena(bounds);
 	if (royale_gulag.have_arena)
 		royale_gulag.arena = config->gulag;
 }

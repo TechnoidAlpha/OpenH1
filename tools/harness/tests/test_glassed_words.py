@@ -46,6 +46,11 @@ NEGATIVE_CONTROLS = {
                              "gulag", "SHIELDS WINS\" said 0 times"),
     "report-reclaimer": (("royale_glassed() ? L\"GULAG\" : L\"RECLAIMER\"", "L\"RECLAIMER\""), "report",
                          "\"GULAG\" said 0 times"),
+    # the report's column of a gulag that is off, and Royale's lost with it
+    "report-gulag-off": (("gulag_played = !royale_glassed() || royale_gulag_played();", "gulag_played = TRUE;"), "report",
+                         "\"GULAG\" said 1 times, not 0"),
+    "report-royale-column": (("gulag_played = !royale_glassed() || royale_gulag_played();",
+                              "gulag_played = royale_gulag_played();"), "report", "\"RECLAIMER\" said 0 times, not 2"),
     # the jump not said, or said too soon, or faded with the title
     "jump-unsaid": (("else if (royale_glassed() && royale_insertion_may_jump(player_index))", "else if (0)"), "banner",
                     "\"PRESS JUMP TO DROP\" said 0 times"),

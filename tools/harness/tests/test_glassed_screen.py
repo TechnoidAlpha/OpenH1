@@ -3,7 +3,8 @@
 live), the supply pods' call-out (the fall's line on the tick the loot's crate starts to fall, royale_loot.c's
 royale_loot_pod_fall_start, on a host's clock and a client's, ENDGAME's drop with one warning for all its pods), who is told, the eight
 ways, the squad's tags (squads of two: Royale's one squadmate, royale_rules.c's royale_rules_squadmate), and pings in a
-game without teams (network_markers.c's markers_available and markers_sees: a Glassed game's squads, never Royale's)."""
+game without teams (network_markers.c's markers_available and markers_sees: a Glassed game's squads, never Royale's; and
+markers_host_send: which machines have a ping, a mate's who may yet come back too)."""
 
 import re
 import sys
@@ -14,9 +15,10 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from harness import CHECK_FAILED, build, constant, enum_with, function, mutated, read, run, structure  # noqa: E402
 
-CASES = ["map", "fire", "pod-state", "model", "callout-host", "callout-client", "callout-late", "callout-early", "pod-falls", "arrow",
+CASES = ["map", "fire", "pod-state", "model", "squadmate-had", "callout-host", "callout-client", "callout-late", "callout-early",
+         "pod-falls", "arrow",
          "told", "words", "way", "tags", "squad-others", "squad-shown", "squadmate", "enemy", "pings-gate",
-         "pings-host", "pings-sees", "pings-late"]
+         "pings-host", "pings-sees", "pings-late", "pings-sent"]
 
 # a fault, the case that must catch it, and the check's message it must fail at
 NEGATIVE_CONTROLS = {
@@ -33,6 +35,17 @@ NEGATIVE_CONTROLS = {
     "dead-hunter": (("if (input->hunter_living[index])", "if (1)"), "model", "a dead Hunter drawn"),
     # the gulag never shown closed
     "gulag-open": (("if (model->count > before && input->gulag_closed)", "if (0)"), "model", "the gulag"),
+    # a gulag drawn where there is none, and the map's key not told whether there is
+    "gulag-always": (("\tif (input->have_gulag)\n", "\tif (1)\n"), "model", "a gulag drawn in a match with none"),
+    "gulag-untold": (("model->have_gulag = input->have_gulag;", ";"), "model", "says it has none"),
+    # the beacons drawn for a player with no one to call back
+    "beacons-alone": (("input->have_squadmate && index < input->beacon_count", "index < input->beacon_count"), "model",
+                      "2 beacons drawn for a viewer with no squad-mate"),
+    # ... hidden from everyone before the squads are drawn, or shown to solos then
+    "lobby-no-beacons": (("return drawn ? mate : !solos;", "return mate;"), "squadmate-had",
+                         "no beacons before the squads of two are drawn"),
+    "lobby-solos": (("return drawn ? mate : !solos;", "return !drawn || mate;"), "squadmate-had",
+                    "beacons for solos before the drop"),
     # the seconds to a fall rounded down (0.1 s to go is 0)
     "seconds-down": (("*seconds = (short)MIN((fall_start - now + ticks_per_second - 1) / MAX(ticks_per_second, 1), 32767);",
                       "*seconds = (short)MIN((fall_start - now) / MAX(ticks_per_second, 1), 32767);"),
@@ -126,6 +139,22 @@ NEGATIVE_CONTROLS = {
     "ping-late-joiner": (("return glassed_screen_in_fight(viewer_state);",
                           "return viewer_state != ROYALE_PLAYER_GULAG;"), "pings-late",
                          "a late joiner in a leaver's slot (out) sees"),
+    # a ping sent to those who see it as it comes, and never again (a mate called back has none of it)
+    "sent-once": (("markers_sent_to(pinger, player);", "markers_sees(pinger, player);"), "pings-sent",
+                  "a ping not sent to a mate watching"),
+    # ... to every squad, to one out for good, to none in the gulag
+    "sent-any-squad": (("return pinger_squad != NONE && pinger_squad == viewer_squad &&\n", "return pinger_squad != NONE &&\n"),
+                       "pings-sent", "a ping sent to 5 machines"),
+    "sent-out": (("(glassed_screen_squad_shown(viewer_state) || viewer_state == ROYALE_PLAYER_GULAG);", "TRUE;"), "pings-sent",
+                 "a ping sent to a mate out (a late joiner in a leaver's slot)"),
+    "sent-no-gulag": (("(glassed_screen_squad_shown(viewer_state) || viewer_state == ROYALE_PLAYER_GULAG);",
+                       "glassed_screen_squad_shown(viewer_state);"), "pings-sent", "a ping not sent to a mate in the gulag"),
+    # ... in Royale, and across the teams of a game that has them
+    "sent-in-royale": (("\tif (!glassed_screen_on() || pinger_player_index == NONE || viewer_player_index == NONE)\n"
+                        "\t\treturn FALSE;\n\treturn glassed_screen_ping_kept(",
+                        "\treturn glassed_screen_ping_kept("), "pings-sent", "a ping sent to a Royale squad-mate"),
+    "sent-in-teams": (("(!game_engine_has_teams() &&\n\t\tglassed_screen_ping_sent(", "(TRUE &&\n\t\tglassed_screen_ping_sent("),
+                      "pings-sent", "a team game's ping sent by Glassed's squads"),
     # an out pinger's ping still shown to the squad
     "ping-pinger-out": (("\tif (!glassed_screen_in_fight(pinger_state))\n\t\treturn FALSE;\n", ""), "pings-late",
                         "an out pinger's ping seen"),
@@ -185,16 +214,18 @@ def generated(fault=None):
         function(rules, "royale_rules_valid_slot"), function(rules, "royale_rules_squadmate"),
         function(screen, "glassed_screen_map_point"), function(screen, "glassed_screen_fire"),
         function(screen, "glassed_screen_pod_state"), function(screen, "glassed_screen_add"),
+        function(screen, "glassed_screen_has_squadmate"),
         function(screen, "glassed_screen_model_make"), function(screen, "glassed_screen_pod_line"),
         function(screen, "glassed_screen_pods_unwarned"),
         function(screen, "glassed_screen_pod_arrow"), function(screen, "glassed_screen_pod_told"),
         function(screen, "glassed_screen_pod_word"), function(screen, "glassed_screen_way"),
         function(screen, "glassed_screen_tag_slots"),
         function(screen, "glassed_screen_in_fight"), function(screen, "glassed_screen_squad_shown"),
-        function(screen, "glassed_screen_ping_seen"),
+        function(screen, "glassed_screen_ping_seen"), function(screen, "glassed_screen_ping_kept"),
         function(screen, "glassed_screen_on"),
         function(screen, "glassed_screen_slot"), function(screen, "glassed_screen_pings"),
-        function(screen, "glassed_screen_ping_sees"), function(screen, "glassed_screen_ping_refused"),
+        function(screen, "glassed_screen_ping_sees"), function(screen, "glassed_screen_ping_sent"),
+        function(screen, "glassed_screen_ping_refused"),
         function(screen, "glassed_screen_pod_fall"), function(screen, "glassed_screen_callout_step"),
         function(screen, "glassed_screen_pod_falls"), function(screen, "glassed_screen_squad_members"),
         function(screen, "glassed_screen_squad_others"),
@@ -205,7 +236,8 @@ def generated(fault=None):
         function(markers, "network_markers_point_valid"), function(markers, "markers_network_game"),
         function(markers, "markers_host_refusal"),
         function(markers, "markers_player_index"),
-        function(markers, "markers_sees"), function(markers, "markers_unit_team"),
+        function(markers, "markers_sees"), structure(markers, "marker_message"), structure(markers, "marker_wire"),
+        function(markers, "markers_sent_to"), function(markers, "markers_host_send"), function(markers, "markers_unit_team"),
         function(markers, "markers_object_enemy")])
     # (the harness reads the sources with CRLF as LF)
     if fault:

@@ -1111,6 +1111,8 @@ static void cinema_draw_report(
 	boolean none_left = royale_round_none_left();
 	boolean solos = royale_solos();
 	wchar_t const *gulag = royale_glassed() ? L"GULAG" : L"RECLAIMER";
+	/* (Glassed's GULAG off: no column for it) */
+	boolean gulag_played = !royale_glassed() || royale_gulag_played();
 	/* (Glassed's lone squad taken by the fire: no place shown) */
 	short my_place = my_squad != NONE && !none_left ? royale_squad_placement(my_squad) : 0;
 	short rows = (short)MIN(squad_count, CARNAGE_ROWS);
@@ -1263,10 +1265,12 @@ static void cinema_draw_report(
 	report_text(&report, column_place, top, column_a, top + 18, L"#", small, 0, 8.0f, CARNAGE_HEADING);
 	report_text(&report, column_a, top, column_a_kills, top + 18, L"PLAYER", small, 0, 8.0f, CARNAGE_HEADING);
 	report_text(&report, column_a, top, column_a_kills, top + 18, L"KILLS", small, 1, 8.0f, CARNAGE_HEADING);
-	report_text(&report, column_a, top, column_a_kills - 44, top + 18, gulag, small, 1, 8.0f, CARNAGE_HEADING);
+	if (gulag_played)
+		report_text(&report, column_a, top, column_a_kills - 44, top + 18, gulag, small, 1, 8.0f, CARNAGE_HEADING);
 	if (!solos)
 	{
-		report_text(&report, column_b, top, column_b_kills - 44, top + 18, gulag, small, 1, 8.0f, CARNAGE_HEADING);
+		if (gulag_played)
+			report_text(&report, column_b, top, column_b_kills - 44, top + 18, gulag, small, 1, 8.0f, CARNAGE_HEADING);
 		report_text(&report, column_b, top, column_b_kills, top + 18, L"PLAYER", small, 0, 8.0f, CARNAGE_HEADING);
 		report_text(&report, column_b, top, column_b_kills, top + 18, L"KILLS", small, 1, 8.0f, CARNAGE_HEADING);
 		report_text(&report, column_b_kills, top, column_total, top + 18, L"SQUAD KILLS", small, 1, 8.0f,

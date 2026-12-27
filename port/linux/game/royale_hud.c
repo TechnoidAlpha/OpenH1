@@ -1014,8 +1014,9 @@ static void royale_hud_draw_beam(
 		beam.ticks_to_move < (long)((beam.warning_seconds > 0.0f ? beam.warning_seconds :
 			ROYALE_HUD_BEAM_WARNING_SECONDS) * beam.ticks_per_second))));
 	/* (a ring's) the gulag shut by its surge: said for a few seconds from the
-	surge's start, in place of the countdown's digits */
-	closed = beam.gulag_closed_ticks != NONE &&
+	surge's start, in place of the countdown's digits; never with the
+	gametype's GULAG off */
+	closed = royale_gulag_played() && beam.gulag_closed_ticks != NONE &&
 		beam.gulag_closed_ticks < (long)(ROYALE_HUD_GULAG_CLOSED_SECONDS * beam.ticks_per_second);
 	if (warning && royale_hud.warning_since[local_player_index] == NONE)
 		royale_hud.warning_since[local_player_index] = game_time_get();

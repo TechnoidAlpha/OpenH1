@@ -328,7 +328,11 @@ void glassed_island_check_entry(
 	switch (glassed_island_entry_refusal(glassed, royale_glassed_enabled(), legacy, entry->island != 0))
 	{
 	case _glassed_island_entry_off:
-		snprintf(entry->rejected, sizeof(entry->rejected), "Glassed is off (game.glassed = true turns it on)");
+		/* (a dedicated server reads game.glassed once, as it starts:
+		sv_reload reads the server.* settings alone) */
+		snprintf(entry->rejected, sizeof(entry->rejected), "%s", halo_server_mode() ?
+			"Glassed is off (game.glassed = true in config.toml, then restart the server)" :
+			"Glassed is off (game.glassed = true turns it on)");
 		break;
 	case _glassed_island_entry_legacy:
 		snprintf(entry->rejected, sizeof(entry->rejected),
