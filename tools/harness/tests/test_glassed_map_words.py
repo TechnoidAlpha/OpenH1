@@ -195,7 +195,7 @@ def generated(fault=None):
         *(function(beam, "royale_beam_" + name) for name in (
             "status_at", "stage_move_start", "ring_status_at", "depth_at", "ring_reach", "ring_place", "margin_at",
             "refuge_at", "safe_way_at", "hud_away", "sweeping", "front", "target", "shape_depth", "depth", "ring_point",
-            "gulag_closed_ticks", "question_fraction", "refuge", "safe_way", "hud_state"))])
+            "surge_start", "gulag_closed_ticks", "question_fraction", "refuge", "safe_way", "hud_state"))])
     drawn = without_includes(read("port/linux/game/glassed_map_screen.c"))
     # (what puts a letter, a sprite or a quad on the screen is the test's)
     for name in ("glassed_map_quad", "glassed_map_text_height", "glassed_map_text_width", "glassed_map_text",
@@ -209,7 +209,8 @@ def generated(fault=None):
             "map_point", "fire", "pod_state", "add", "model_make", "way")),
         function(hud, "royale_hud_action_words"),
         function(read("port/linux/game/glassed_map.c"), "glassed_map_place"), drawn,
-        "".join(re.findall(r"^#define ROYALE_HUD_(?:WAYPOINT|BEAM|COUNT|TIMER|GULAG)\w* .*\n", hud, re.M)),
+        "".join(re.findall(r"^#define ROYALE_HUD_(?:WAYPOINT|BEAM|COUNT|TIMER|GULAG)\w* .*\n",
+                           read("port/linux/game/royale_hud.h") + hud, re.M)),
         enum_with(hud, "ROYALE_HUD_NUMBER_LEADING_ZEROS = 1 << 0"),
         re.search(r"^#define ROYALE_HUD_ROW_COUNTDOWN .*$", header, re.M).group(0), function(hud, "royale_hud_draw_beam")])
     return ("fire.inc", fire), ("b30.inc", b30()), ("screen.inc", mutated(screen, *fault) if fault else screen)
