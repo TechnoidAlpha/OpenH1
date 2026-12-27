@@ -69,14 +69,18 @@ the fire it models when a beacon goes dark.
 #include "units/units.h"
 #include "units/unit_control_data.h"
 #include "bots.h"
+#include "bots_royale_rules.h"
 #include "game_modes.h"
+#include "network_coop.h"
 #include "glassed_ai.h"
+#include "glassed_events.h"
 #include "glassed_map.h"
 #include "glassed_screen.h"
 #include "network_distributed.h"
 #include "network_standard.h"
 #include "pool_watch.h"
 #include "royale.h"
+#include "royale_beam.h"
 #include "royale_rules.h"
 #include "royale_audio.h"
 #include "royale_cinema.h"
@@ -465,6 +469,7 @@ void royale_set_player_state(
 		return;
 	}
 	royale_rules_set_state(&royale.rules, &royale.settings, slot, (byte)state);
+	glassed_events_scan(&royale.rules, royale.slot_player, _glassed_events_by_lane);
 }
 
 long royale_downed_ticks_left(
@@ -877,6 +882,50 @@ static boolean royale_initialize_for_new_map(
 	return royale.slayer.initialize_for_new_map ? royale.slayer.initialize_for_new_map() : TRUE;
 }
 
+/* (Glassed's) the match's facts for its log's first line: the fire's ring,
+its reach measured over the land as the beam measures it */
+static void royale_events_start(
+	void)
+{
+	struct game_variant_options const *options = game_variant_options_get();
+	struct royale_glassed_config const *glassed = &royale.glassed;
+	struct glassed_events_match match;
+	real_point2d ring;
+
+	if (!royale_glassed())
+		return;
+	csmemset(&match, 0, sizeof(match));
+	match.seed = royale_match_seed();
+	match.map = royale_map_short_name();
+	match.config_hash = royale.config_hash;
+	match.network_version = HALO_PORT_STANDARD_NETWORK_VERSION;
+	match.solos = royale.settings.squad_size == 1;
+	match.gulag = options->royale_gulag != 0;
+	match.vehicles = !TEST_FLAG(options->glassed_left_out, _glassed_left_out_vehicles_bit);
+	match.covenant = !TEST_FLAG(options->glassed_left_out, _glassed_left_out_covenant_bit);
+	match.marines = match.covenant && !TEST_FLAG(options->glassed_left_out, _glassed_left_out_marines_bit);
+	match.dedicated = network_coop_host_dedicated();
+	match.ring_x = match.ring_y = match.reach_near = match.reach_far = -1.0f;
+	if (royale_beam_ring_point(&ring))
+	{
+		struct bots_royale_box box;
+		struct bots_royale_land land;
+		boolean corners = glassed->land_corners[0] != 0.0f || glassed->land_corners[1] != 0.0f ||
+			glassed->land_corners[2] != 0.0f || glassed->land_corners[3] != 0.0f;
+		boolean own = glassed->land_maximum[0] > glassed->land_minimum[0];
+
+		box.minimum_x = own ? glassed->land_minimum[0] : royale.config.bounds.minimum.x;
+		box.minimum_y = own ? glassed->land_minimum[1] : royale.config.bounds.minimum.y;
+		box.maximum_x = own ? glassed->land_maximum[0] : royale.config.bounds.maximum.x;
+		box.maximum_y = own ? glassed->land_maximum[1] : royale.config.bounds.maximum.y;
+		bots_royale_land_from_box(&box, corners ? glassed->land_corners : NULL, &land);
+		match.ring_x = ring.x;
+		match.ring_y = ring.y;
+		bots_royale_land_reach(&land, ring.x, ring.y, &match.reach_near, &match.reach_far);
+	}
+	glassed_events_start(&match);
+}
+
 /* the lanes' starts, once the map's objects are placed (the first update) */
 static void royale_start_lanes(
 	void)
@@ -899,6 +948,7 @@ static void royale_start_lanes(
 	glassed_screen_start(config);
 	glassed_map_start();
 	pool_watch_start();
+	royale_events_start();
 }
 
 void royale_reset(
@@ -958,6 +1008,7 @@ void royale_reset(
 	glassed_screen_reset();
 	glassed_map_reset();
 	pool_watch_reset();
+	glassed_events_reset();
 }
 
 /* ---- the host's rules each tick */
@@ -1489,6 +1540,7 @@ static void royale_beacon_call_start(
 	platform_log("royale: beacon: slot %ld starts a call at beacon %d for slot %ld%s, match tick %ld (second %.1f)", slot,
 		beacon, royale_rules_squadmate(&royale.rules, slot), forced ? " (a test's HALO_ROYALE_BEACON_CALL)" : "",
 		royale.rules.match_time, (real)royale.rules.match_time / TICKS_PER_SECOND);
+	glassed_events_beacon_call(&royale.rules, slot, beacon);
 }
 
 /* (the host's) a call done: the squad's call spent, the mate brought back,
@@ -1502,6 +1554,7 @@ static void royale_beacon_call_finish(
 	platform_log("royale: beacon: slot %ld's call at beacon %d done after %.1f s: squad %d's call spent, match tick %ld "
 		"(second %.1f)", call->slot, call->beacon, (real)(royale.rules.match_time - call->start) / TICKS_PER_SECOND,
 		royale.rules.slots[call->slot].squad, royale.rules.match_time, (real)royale.rules.match_time / TICKS_PER_SECOND);
+	glassed_events_beacon_done(&royale.rules, call->slot);
 	if (mate_player == NONE || !royale_rules_bring_back(&royale.rules, &royale.settings, mate))
 	{
 		platform_log("royale: beacon: slot %ld not brought back by the rules (state %d, phase %d), match tick %ld", mate,
@@ -1815,6 +1868,8 @@ static void royale_host_tick(
 		slot = royale_slot(iterator.datum_index);
 		if (slot == NONE)
 			continue;
+		/* (the log's: a leaver's lines while the slot is still theirs) */
+		glassed_events_holder(&royale.rules, royale.slot_player, slot, iterator.datum_index);
 		if (player->quit_out_of_game)
 			royale_rules_leave(&royale.rules, &royale.settings, slot, royale_gulag_proc);
 		else
@@ -1839,8 +1894,18 @@ static void royale_host_tick(
 		}
 		platform_log("royale: test end");
 	}
+	glassed_events_scan(&royale.rules, royale.slot_player, _glassed_events_by_leaver);
 	royale_test_bring_back();
 	royale_beacon_host_tick();
+	{
+		long held[ROYALE_BEACON_MAXIMUM_CALLS];
+		short index;
+
+		for (index = 0; index < ROYALE_BEACON_MAXIMUM_CALLS; index++)
+			held[index] = royale.calls[index].slot;
+		glassed_events_beacons_held(&royale.rules, held, ROYALE_BEACON_MAXIMUM_CALLS);
+		glassed_events_scan(&royale.rules, royale.slot_player, _glassed_events_by_lane);
+	}
 	/* (a player in the fight with no unit for ROYALE_UNITLESS_SECONDS, once
 	the drop is over, is out: a unit lost without a death, or a seat never
 	taken, would keep their squad alive for ever. Not the gulag's, whose
@@ -1876,6 +1941,7 @@ static void royale_host_tick(
 			royale.spawn_waited_ticks[slot] = 0;
 			royale.unitless_ticks[slot] = 0;
 			royale_rules_died(&royale.rules, &royale.settings, slot, NONE, royale_gulag_proc);
+			glassed_events_scan(&royale.rules, royale.slot_player, _glassed_events_by_no_unit);
 			continue;
 		}
 		if (++royale.unitless_ticks[slot] >= ROYALE_UNITLESS_SECONDS * TICKS_PER_SECOND)
@@ -1884,11 +1950,13 @@ static void royale_host_tick(
 				state);
 			royale.unitless_ticks[slot] = 0;
 			royale_rules_died(&royale.rules, &royale.settings, slot, NONE, royale_gulag_proc);
+			glassed_events_scan(&royale.rules, royale.slot_player, _glassed_events_by_no_unit);
 		}
 	}
 	royale_find_revivers();
 	royale_rules_tick(&royale.rules, &royale.settings, royale.reviver, royale.events, royale_match_seed(),
 		royale_gulag_proc);
+	glassed_events_scan(&royale.rules, royale.slot_player, _glassed_events_by_rules_tick);
 	for (slot = 0; slot < ROYALE_RULES_MAXIMUM_SLOTS; slot++)
 	{
 		long player_index;
@@ -1918,6 +1986,7 @@ static void royale_host_tick(
 	}
 	if (phase != royale.rules.phase)
 		platform_log("royale: phase %d (%d squads alive)", royale.rules.phase, royale.rules.squads_alive);
+	glassed_events_tick(&royale.rules, royale.slot_player);
 }
 
 /* every machine: the downed have no shields */
@@ -2067,8 +2136,10 @@ static void royale_player_killed_player(
 	{
 		platform_log("royale: slot %ld died (state %d) to slot %ld at tick %ld", slot,
 			royale.rules.slots[slot].state, royale_slot(killing_player_index), royale.rules.match_time);
+		glassed_events_death(&royale.rules, slot, royale_slot(killing_player_index));
 		royale_rules_died(&royale.rules, &royale.settings, slot, royale_slot(killing_player_index),
 			royale_gulag_proc);
+		glassed_events_scan(&royale.rules, royale.slot_player, _glassed_events_by_death);
 	}
 }
 

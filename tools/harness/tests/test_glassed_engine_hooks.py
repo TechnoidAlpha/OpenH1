@@ -27,6 +27,7 @@ FILES = (UNITS, DAMAGE, ALLEGIANCE, ENGINE, AI, WEAPONS)
 
 DROPS = "\tglassed_ai_unit_drops(unit_index);\n"
 SHARE = "\tglassed_ai_damage(damage->owner_team_index, object_index, &total_damage);\n"
+KILLED = "glassed_events_killing_blow(current_object_index, damage,"
 ENEMY = "short glassed = glassed_ai_team_is_enemy(our_team_index, other_team_index);"
 TEAM = "long team_index = glassed_ai_free_for_all_team(DATUM_INDEX_TO_ABSOLUTE_INDEX(player_index));"
 FEED = "!FIRST_PERSON_WEAPON_FEED_SLOT(local_player_index) &&\n\t\t\t\t"
@@ -40,6 +41,9 @@ ORDERS = [
     (DAMAGE, "object_cause_damage", ("total_damage *= game_difficulty_get_value(_game_difficulty_value_enemy_damage);", SHARE,
                                      "\tdamaged_object_count = 0;\n\tmaterial_effect_recorded = FALSE;\n"),
      "the Marines' and the Covenant's share of a hit is not taken between its scaling and its dealing"),
+    (DAMAGE, "object_cause_damage", ("campaign_score_unit_killed(current_object_index,", KILLED,
+                                     "\t\t\tobject_damage_aftermath(\n"),
+     "the killing blow is not noted before the death is told"),
     (ALLEGIANCE, "game_team_is_enemy", (ENEMY, "if (glassed != NONE)", "result = (boolean)glassed;", "result = !BIT_VECTOR_TEST_FLAG("),
      "the Marines' friends and enemies are not asked before the game's table"),
     (ENGINE, "game_engine_player_added", (TEAM, "player->network_player_data.team_index =\n\t\t\t\t(char)team_index;",
@@ -89,6 +93,7 @@ NEGATIVE_CONTROLS = {
                    "\tunit_drop_inventory_weapons(unit_index);\n" + DROPS, "not rationed"),
     "share-lost": (DAMAGE, SHARE, "", "share of a hit"),
     "share-of-the-attacker": (DAMAGE, SHARE, SHARE.replace("object_index, &", "damage->owner_object_index, &"), "share of a hit"),
+    "blow-unnoted": (DAMAGE, KILLED, "(void)(current_object_index, damage,", "not noted before"),
     "enemy-unasked": (ALLEGIANCE, ENEMY, "short glassed = NONE;", "not asked before"),
     "enemy-unheard": (ALLEGIANCE, "result = (boolean)glassed;", "result = TRUE;", "not asked before"),
     "team-its-slot": (ENGINE, TEAM, "long team_index = DATUM_INDEX_TO_ABSOLUTE_INDEX(player_index);", "Covenant's team"),

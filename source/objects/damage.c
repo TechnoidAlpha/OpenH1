@@ -142,6 +142,7 @@ symbols in this file:
 #include "mcc_damage.h" /* port: port/linux/game/mcc_damage.c */
 #include "mcc_ui_teams.h" /* port: port/linux/game/mcc_ui_teams.c */
 #include "glassed_ai.h" /* port: port/linux/game/glassed_ai.c */
+#include "glassed_events.h" /* port: port/linux/game/glassed_events.c */
 #include "server_team_switch.h" /* port: port/linux/game/server_team_switch.c */
 #include "royale.h" /* port: port/linux/game/royale.c */
 #include "vehicle_hijack.h" /* port: port/linux/game/vehicle_hijack.c */
@@ -2001,6 +2002,10 @@ void object_cause_damage(
 				{
 					campaign_score_unit_killed(current_object_index, damage, damage_definition->category, head_hit,
 						unsuspecting_kill);
+					/* port: the blow that killed, for Glassed's log
+					(port/linux/game/glassed_events.c: it changes nothing) */
+					glassed_events_killing_blow(current_object_index, damage,
+						damage_definition->category == _damage_category_falling, head_hit);
 				}
 			}
 			object_damage_aftermath(
