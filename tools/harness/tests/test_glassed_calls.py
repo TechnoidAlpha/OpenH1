@@ -2,7 +2,8 @@
 the Marines' fight asks the drop's clock and not the players, the host works out each tick whether a person is near and
 tells each side again, and a hit on the two groups is asked whether it is held before its share is taken. The prize's
 line asks whether the prize is marked, not whether the Hunters fell, and the map's log names its marker. The beacon
-tone's reach is raised only in a Glassed game, and put back in the start and the reset."""
+tone's reach is raised only in a Glassed game, and put back in the start and the reset; the tone is started by the
+rule that keeps one sound to a call, and each tick ends the tones whose calls have stopped."""
 
 import re
 import sys
@@ -49,7 +50,8 @@ ORDERS = [
      "the prize's line does not ask the prize"),
     (SCREEN, "glassed_screen_log_model", ('{ "you", "squad", "beacon", "gulag", "pod", "hunter", "prize" };',),
      "a marker's kind has no name in the log"),
-    (SCREEN, "glassed_screen_calls_tick", ("glassed_screen_call_step(", "royale_audio_beacon_tone(&position);",
+    (SCREEN, "glassed_screen_calls_tick", ("glassed_screen_call_step(",
+                                           "royale_audio_beacon_tone(due.tone_beacon[index], &position);",
                                            "glassed_screen_call_told(", "A SQUAD IS CALLING A PELICAN"),
      "a call's tone or line is not asked of the rules"),
     (AUDIO, "royale_audio_start", ("royale_audio_call_give_back();", "csmemset(&royale_audio, 0",
@@ -57,6 +59,18 @@ ORDERS = [
      "the tone's reach is not raised in a Glassed game alone, or not put back first"),
     (AUDIO, "royale_audio_reset", ("royale_audio_call_give_back();", "csmemset(&royale_audio, 0"),
      "the tone's reach is not put back at the reset"),
+    (AUDIO, "royale_audio_beacon_tone", ("if (royale_audio_call_tone_step(tone, now, TRUE, tone->ringing && "
+                                         "sound_try_and_get(tone->sound)) !=\n\t\t_royale_audio_call_tone_start)",
+                                         "tone->sound = unattached_impulse_sound_new("),
+     "a tone's sound is started without asking whether one is going"),
+    (AUDIO, "royale_audio_call_tick", ("if (royale_audio_call_tone_step(tone, now, FALSE, tone->ringing && "
+                                       "sound_try_and_get(tone->sound)) ==\n\t\t\t_royale_audio_call_tone_stop)",
+                                       "sound_stop_impulse(tone->sound);"),
+     "a tone whose call has stopped is not ended"),
+    (AUDIO, "royale_audio_tick", ("if (!royale_audio.started || !royale_active())", "royale_audio_call_tick();"),
+     "the tones are not looked at each tick"),
+    (AUDIO, "royale_audio_stop_all", ("sound_stop_impulse(royale_audio.call_tones[beacon].sound);",),
+     "a tone still going is not ended with the game's other sounds"),
 ]
 
 
@@ -104,7 +118,15 @@ NEGATIVE_CONTROLS = {
     "line-by-the-fall": (AI, "glassed_ai_prize_line_due(royale_match_time(), glassed_ai.prize_since, marked,",
                          "glassed_ai_prize_line_due(royale_match_time(), glassed_ai.prize_since, glassed_ai.boss_down,",
                          "does not ask the prize"),
-    "tone-unasked": (SCREEN, "royale_audio_beacon_tone(&position);", ";", "tone or line"),
+    "tone-unasked": (SCREEN, "royale_audio_beacon_tone(due.tone_beacon[index], &position);", ";", "tone or line"),
+    "tone-every-pulse": (AUDIO, "if (royale_audio_call_tone_step(tone, now, TRUE, tone->ringing && "
+                         "sound_try_and_get(tone->sound)) !=\n\t\t_royale_audio_call_tone_start)", "if (FALSE)",
+                         "whether one is going"),
+    "tone-never-ended": (AUDIO, "\t\t\tsound_stop_impulse(tone->sound);\n", "", "is not ended"),
+    "tones-unwatched": (AUDIO, "\troyale_audio_call_tick();\n\tphase = royale_phase();", "\tphase = royale_phase();",
+                        "each tick"),
+    "tone-left-at-the-start": (AUDIO, "\t\t\tsound_stop_impulse(royale_audio.call_tones[beacon].sound);\n", "",
+                               "other sounds"),
     "reach-in-royale": (AUDIO, "if (royale_glassed())\n\t\troyale_audio_call_take();", "royale_audio_call_take();",
                         "Glassed game alone"),
     "reach-kept-at-start": (AUDIO, "royale_audio_call_give_back();\n\tcsmemset(&royale_audio, 0, sizeof(royale_audio));"

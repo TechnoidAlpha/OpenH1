@@ -1089,7 +1089,7 @@ static void glassed_screen_calls_tick(
 		if (!royale_glassed_beacon(due.tone_beacon[index], &position))
 			continue;
 		position.z += 0.5f;
-		royale_audio_beacon_tone(&position);
+		royale_audio_beacon_tone(due.tone_beacon[index], &position);
 		platform_log("glassed screen: t%ld call tone at beacon %d (%.1f, %.1f, %.1f)", now, due.tone_beacon[index],
 			position.x, position.y, position.z);
 	}
