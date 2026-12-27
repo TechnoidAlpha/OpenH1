@@ -57,6 +57,7 @@ static void royale_insertion_ride(long player_index, short reason, long at) { }
 static void royale_insertion_redeploy(long player_index) { }
 static void royale_request_spawn(long player_index) { fake_spawns[slot_of(player_index)]++; }
 static void error(short priority, char const *format, ...) { }
+static void platform_log(char const *format, ...) { }
 static struct player_datum *player_try_and_get(long player_index)
 {
 	return player_index == NONE ? NULL : &fake_players[slot_of(player_index)];

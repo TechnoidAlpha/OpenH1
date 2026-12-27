@@ -4,7 +4,8 @@ ROYALE_TEST_HOOKS.C (test)
 Royale's test settings (port/linux/game/royale.c's royale_test_setting and
 royale_debug_seconds, network_test.c's network_test_hooks): a network test's
 run takes HALO_ROYALE_* from the environment; a player's game (no
-debug.network_test) never does, whatever is set. test_royale_test_hooks.py
+debug.network_test) never does, whatever is set; and HALO_ROYALE_GULAG_KILL's
+kills (royale_gulag.c) are read strictly. test_royale_test_hooks.py
 takes the code (under_test.inc).
 */
 
@@ -75,6 +76,39 @@ int main(int argc, char **argv)
 			CHECK(!royale_test_bring_back_parse(refused[index], &second, &slot, &beacon), "\"%s\" read", refused[index]);
 			CHECK(second == -7 && slot == -7 && beacon == -7, "\"%s\" refused but written", refused[index]);
 		}
+		return 0;
+	}
+	/* HALO_ROYALE_GULAG_KILL=<second>:<slot>[,<second>:<slot>...]: whole
+	numbers in range, at most 16 kills; anything else refused, no one killed */
+	CASE("gulag_kill")
+	{
+		static char const *const refused[] = { "70", "70:", ":5", "70:x", "-1:2", " 70:5", "70:5 ", "70:128",
+			"86401:1", "70:5,", "70:5;80:1", "70:5,80", "70:5:1", "1234567890:1",
+			"1:1,1:1,1:1,1:1,1:1,1:1,1:1,1:1,1:1,1:1,1:1,1:1,1:1,1:1,1:1,1:1,1:1" };
+		struct royale_gulag_test_kill const *kills = royale_gulag.debug_kills;
+		short index;
+
+		setenv("HALO_ROYALE_GULAG_KILL", "70:5,80:127,86400:0", 1);
+		network_test_setting = "";
+		royale_gulag_test_kills_read();
+		CHECK(royale_gulag.debug_kill_count == 0, "a player's game took the kills");
+		network_test_setting = "log";
+		royale_gulag_test_kills_read();
+		CHECK(royale_gulag.debug_kill_count == 3 && kills[0].second == 70 && kills[0].slot == 5 &&
+			kills[1].second == 80 && kills[1].slot == 127 && kills[2].second == 86400 && kills[2].slot == 0,
+			"the kills read otherwise (%d)", royale_gulag.debug_kill_count);
+		setenv("HALO_ROYALE_GULAG_KILL", "1:1,1:1,1:1,1:1,1:1,1:1,1:1,1:1,1:1,1:1,1:1,1:1,1:1,1:1,1:1,1:1", 1);
+		royale_gulag_test_kills_read();
+		CHECK(royale_gulag.debug_kill_count == 16, "sixteen kills read as %d", royale_gulag.debug_kill_count);
+		for (index = 0; index < (short)(sizeof(refused) / sizeof(refused[0])); index++)
+		{
+			setenv("HALO_ROYALE_GULAG_KILL", refused[index], 1);
+			royale_gulag_test_kills_read();
+			CHECK(royale_gulag.debug_kill_count == 0, "\"%s\" read", refused[index]);
+		}
+		unsetenv("HALO_ROYALE_GULAG_KILL");
+		royale_gulag_test_kills_read();
+		CHECK(royale_gulag.debug_kill_count == 0, "kills with no switch");
 		return 0;
 	}
 	fprintf(stderr, "no case %s\n", case_name);

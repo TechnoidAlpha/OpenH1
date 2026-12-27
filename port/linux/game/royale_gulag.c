@@ -43,6 +43,8 @@ objects go to clients through the network.
 
 #include <stdlib.h>
 
+void platform_log(char const *format, ...);
+
 /* ---- the line and the arena (pure: tools/harness/tests/test_royale_gulag_queue.py) */
 
 void royale_gulag_queue_reset(
@@ -330,6 +332,16 @@ long royale_gulag_queue_read(
 /* a fighter this far past the arena's bounds goes back to their spawn */
 #define ROYALE_GULAG_BOUNDS_SLACK 0.25f
 
+/* (debug) HALO_ROYALE_GULAG_KILL's most kills, and latest match second */
+#define ROYALE_GULAG_MAXIMUM_TEST_KILLS 16
+#define ROYALE_GULAG_TEST_MAXIMUM_SECOND 86400
+
+struct royale_gulag_test_kill
+{
+	long second; /* the match second */
+	long slot; /* the player's */
+};
+
 static struct
 {
 	struct royale_gulag_queue queue;
@@ -358,10 +370,75 @@ static struct
 	(HALO_ROYALE_GULAG_DUEL: a hand player's way to a fight where a death is
 	not a down first), 0 for never */
 	long debug_duel_ticks;
+	/* (debug) the players the host kills, each at its match second
+	(HALO_ROYALE_GULAG_KILL) */
+	struct royale_gulag_test_kill debug_kills[ROYALE_GULAG_MAXIMUM_TEST_KILLS];
+	short debug_kill_count;
 } royale_gulag;
 
 static void royale_gulag_arm_fighters(void);
 static void royale_gulag_face_fighters(void);
+static long royale_gulag_player_of_slot(long slot);
+
+/* whole digits at the cursor, no more than the most: FALSE for none or more */
+static boolean royale_gulag_test_number(
+	char const **cursor,
+	long most,
+	long *number)
+{
+	long read = 0;
+	short digits = 0;
+
+	while (**cursor >= '0' && **cursor <= '9' && digits < 9)
+	{
+		read = read * 10 + (**cursor - '0');
+		(*cursor)++;
+		digits++;
+	}
+	*number = read;
+	return digits > 0 && read <= most;
+}
+
+/* (a test's: HALO_ROYALE_GULAG_KILL) "<second>:<slot>[,<second>:<slot>...]"
+read strictly: each part whole digits and no more than its limit, at most
+ROYALE_GULAG_MAXIMUM_TEST_KILLS kills. How many; 0 for anything else */
+static short royale_gulag_test_kills_parse(
+	char const *value,
+	struct royale_gulag_test_kill *kills)
+{
+	char const *cursor = value;
+	short count = 0;
+
+	for (;;)
+	{
+		if (count >= ROYALE_GULAG_MAXIMUM_TEST_KILLS ||
+			!royale_gulag_test_number(&cursor, ROYALE_GULAG_TEST_MAXIMUM_SECOND, &kills[count].second) ||
+			*cursor++ != ':' ||
+			!royale_gulag_test_number(&cursor, ROYALE_MAXIMUM_PLAYERS - 1, &kills[count].slot))
+		{
+			return 0;
+		}
+		count++;
+		if (!*cursor)
+			return count;
+		if (*cursor++ != ',')
+			return 0;
+	}
+}
+
+static void royale_gulag_test_kills_read(
+	void)
+{
+	char const *value = royale_test_setting("HALO_ROYALE_GULAG_KILL");
+
+	royale_gulag.debug_kill_count = value ? royale_gulag_test_kills_parse(value, royale_gulag.debug_kills) : 0;
+	if (value && !royale_gulag.debug_kill_count)
+	{
+		platform_log("royale gulag: HALO_ROYALE_GULAG_KILL=%s refused: not <second>:<slot>[,<second>:<slot>...] in whole "
+			"numbers (a slot below %d, at most %d kills); no one is killed", value, ROYALE_MAXIMUM_PLAYERS,
+			ROYALE_GULAG_MAXIMUM_TEST_KILLS);
+	}
+}
 
 static boolean royale_gulag_host(
 	void)
@@ -454,6 +531,7 @@ void royale_gulag_start(
 		value = royale_test_setting("HALO_ROYALE_GULAG_DUEL");
 		royale_gulag.debug_duel_ticks = value ? royale_seconds_to_ticks((real)atol(value)) : 0;
 	}
+	royale_gulag_test_kills_read();
 	csmemset(&royale_gulag.arena, 0, sizeof(royale_gulag.arena));
 	/* (no arena in the config, or an empty box: no gulag, deaths eliminate) */
 	royale_gulag.have_arena = bounds && royale_gulag_has_arena(bounds);
@@ -652,6 +730,20 @@ void royale_gulag_tick(
 			}
 			unit_kill(unit_index);
 		}
+	}
+	/* (debug: HALO_ROYALE_GULAG_KILL's players, each at its match second) */
+	for (side = 0; side < royale_gulag.debug_kill_count && royale_gulag_host(); side++)
+	{
+		struct royale_gulag_test_kill const *kill = &royale_gulag.debug_kills[side];
+		long unit_index;
+
+		if (royale_match_time() != royale_seconds_to_ticks((real)kill->second))
+			continue;
+		unit_index = royale_gulag_living_unit(royale_gulag_player_of_slot(kill->slot));
+		platform_log("royale gulag: test kill of slot %ld at match tick %ld%s", kill->slot, royale_match_time(),
+			unit_index == NONE ? ": no living unit" : "");
+		if (unit_index != NONE)
+			unit_kill(unit_index);
 	}
 	if (royale_gulag_host())
 	{
