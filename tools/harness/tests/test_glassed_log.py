@@ -162,6 +162,20 @@ def test_a_check_taken_out_is_seen(check):
     assert failed(module, BAD[check](good_match())) == []
 
 
+def test_a_gulag_out_left_out():
+    """one who landed with no word of being let out: check 5's, and check 10's, whose wait then has no end"""
+    module = reader()
+    lines = without(good_match(), "kind=gulag_out ")
+    assert failed(module, lines) == [5, 10]
+    [match] = module.split(lines)
+    assert module.check_5(match) == ["slot 2 was never let out of the GULAG"]
+
+
+def test_one_never_let_out_unsaid_is_seen():
+    fault = ("""faults.append(f"slot {event.get('slot')} was never let out of the GULAG")""", "pass")
+    assert failed(reader(fault), without(good_match(), "kind=gulag_out ")) == [10]
+
+
 def same_words(events_fault=None):
     """the lines of every kind, written by the game's own code, against the reader's keys"""
     module = reader()
