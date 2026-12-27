@@ -74,7 +74,7 @@ NEGATIVE_CONTROLS = {
                            "per_tick *= royale_beam_burns[slot].share, "
                            "royale_beam.status.damage_per_second *= royale_beam_burns[slot].share;"), "plain-status"),
     # Royale's players built up too, with no table
-    "royale-builds": (("if (royale_beam.fire.on && VALID_INDEX(slot, ROYALE_MAXIMUM_PLAYERS))",
+    "royale-builds": (("if (royale_beam_fire.on && VALID_INDEX(slot, ROYALE_MAXIMUM_PLAYERS))",
                        "if (VALID_INDEX(slot, ROYALE_MAXIMUM_PLAYERS))"), "royale-as-before"),
 }
 
@@ -131,7 +131,7 @@ def wiring(beam):
     start = function(beam, "royale_beam_start")
     if "csmemset(royale_beam_burns, 0, sizeof(royale_beam_burns));" not in start:
         found.append("a match starts with the last one's time in the fire")
-    if "if (glassed && glassed->fire_count > 0)\n\t\troyale_beam_fire_set(&royale_beam.fire, &glassed->fire," \
+    if "if (glassed && glassed->fire_count > 0)\n\t\troyale_beam_fire_set(&royale_beam_fire, &glassed->fire," \
             not in start:
         found.append("the island file's table is not taken")
     tick = function(beam, "royale_beam_tick")

@@ -52,6 +52,8 @@ def problems(files):
     for field in ("play_start", "contrail", "hum", "damage"):
         if f"royale_beam.{field} = NONE;" not in beam_reset:
             found.append(f"royale_beam_reset leaves {field}")
+    if "csmemset(&royale_beam_fire, 0, sizeof(royale_beam_fire));" not in beam_reset:
+        found.append("royale_beam_reset leaves the fire's table")
     if "csmemset(royale_beam_burns, 0, sizeof(royale_beam_burns));" not in beam_reset:
         found.append("royale_beam_reset leaves the players' time in the fire")
     return found
@@ -78,6 +80,10 @@ NEGATIVE_CONTROLS = {
     "reset-keeps-heat": ("royale_beam.c", "sizeof(royale_beam_burns));\n\troyale_beam.play_start = NONE;\n"
                          "\troyale_beam.contrail", "sizeof(royale_beam_burns[0]));\n\troyale_beam.play_start = NONE;\n"
                          "\troyale_beam.contrail"),
+    "reset-keeps-the-table": ("royale_beam.c", "sizeof(royale_beam_fire));\n\tcsmemset(royale_beam_burns, 0, "
+                              "sizeof(royale_beam_burns));\n\troyale_beam.play_start = NONE;\n\troyale_beam.contrail",
+                              "sizeof(royale_beam_fire.on));\n\tcsmemset(royale_beam_burns, 0, "
+                              "sizeof(royale_beam_burns));\n\troyale_beam.play_start = NONE;\n\troyale_beam.contrail"),
     "loot-reset-missing": ("royale_loot.c", "void royale_loot_reset(", "void royale_loot_forget("),
 }
 

@@ -42,11 +42,11 @@ static struct
 	long damage;
 	real damage_per_point;
 	struct { real damage_per_second; real front; } status;
-	struct royale_beam_fire fire;
 	long fire_death_ticks[ROYALE_MAXIMUM_PLAYERS];
 	real ticks_per_second;
 	long ticks;
 } royale_beam;
+static struct royale_beam_fire royale_beam_fire;
 static struct royale_beam_burn royale_beam_burns[ROYALE_MAXIMUM_PLAYERS];
 
 /* the players: an id of 0 where there is none */
@@ -143,6 +143,7 @@ static void world(void)
 	long slot;
 
 	memset(&royale_beam, 0, sizeof(royale_beam));
+	memset(&royale_beam_fire, 0, sizeof(royale_beam_fire));
 	memset(royale_beam_burns, 0, sizeof(royale_beam_burns));
 	memset(ids, 0, sizeof(ids));
 	memset(units, 0, sizeof(units));
@@ -156,7 +157,7 @@ static void world(void)
 	royale_beam.ticks_per_second = 30.0f;
 	for (slot = 0; slot < ROYALE_MAXIMUM_PLAYERS; slot++)
 		royale_beam.fire_death_ticks[slot] = NONE;
-	royale_beam_fire_set(&royale_beam.fire, &file, royale_beam.ticks_per_second);
+	royale_beam_fire_set(&royale_beam_fire, &file, royale_beam.ticks_per_second);
 }
 
 static void stand(long slot, boolean inside)
@@ -191,7 +192,7 @@ static real share_of(long slot)
 /* the share the fire took as a share of what the time in it alone gives */
 static real lighter(long slot)
 {
-	return share_of(slot) / royale_beam_build_share(&royale_beam.fire, royale_beam_burns[slot].heat);
+	return share_of(slot) / royale_beam_build_share(&royale_beam_fire, royale_beam_burns[slot].heat);
 }
 
 /* the fire's damage to a slot, in seconds of the stage's */
@@ -224,7 +225,7 @@ int main(int argc, char **argv)
 		run_ticks(600);
 		CHECK(royale_beam_burns[0].inside == 600, "the count %ld, not stopped at 20 s", royale_beam_burns[0].inside);
 		CHECK(share_of(0) == 2.0f, "past 20 s: %.3f", share_of(0));
-		CHECK(royale_beam_build_share(&royale_beam.fire, 900) == 2.0f, "%s", "more than the most");
+		CHECK(royale_beam_build_share(&royale_beam_fire, 900) == 2.0f, "%s", "more than the most");
 		world();
 		join(0, 1, TRUE);
 		while (taken[0] < 1.0 && ticks < 3000)
@@ -520,7 +521,7 @@ int main(int argc, char **argv)
 		long tick;
 
 		world();
-		memset(&royale_beam.fire, 0, sizeof(royale_beam.fire));
+		memset(&royale_beam_fire, 0, sizeof(royale_beam_fire));
 		join(0, 1, TRUE);
 		for (tick = 0; tick < 700; tick++)
 		{
