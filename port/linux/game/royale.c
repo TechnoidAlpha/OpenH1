@@ -2111,8 +2111,6 @@ static void royale_log_results(
 {
 	short squad;
 
-	/* (every machine, each tick: its pools' highest counts and late lines) */
-	pool_watch_tick(royale.rules.match_time, royale.rules.play_start);
 	if (royale.results_logged || royale.rules.phase < ROYALE_RULES_PHASE_RESULTS)
 		return;
 	royale.results_logged = TRUE;
@@ -2177,6 +2175,9 @@ static void royale_update(
 	glassed_ai_tick();
 	glassed_screen_tick();
 	csmemset(royale.action_held, 0, sizeof(royale.action_held));
+	/* (every machine, each tick, after what it made: its pools' highest counts
+	and late lines) */
+	pool_watch_tick(royale.rules.match_time, royale.rules.play_start);
 }
 
 static void royale_player_killed_player(

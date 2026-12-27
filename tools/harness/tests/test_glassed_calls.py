@@ -16,10 +16,17 @@ from harness import function, mutated, read  # noqa: E402
 AI = "port/linux/game/glassed_ai.c"
 SCREEN = "port/linux/game/glassed_screen.c"
 AUDIO = "port/linux/game/royale_audio.c"
-FILES = (AI, SCREEN, AUDIO)
+ROYALE = "port/linux/game/royale.c"
+FILES = (AI, SCREEN, AUDIO, ROYALE)
 
 # what must be there, each once and in this order: the file, the function, the lines, and what is wrong without them
 ORDERS = [
+    (ROYALE, "royale_start_lanes", ("pool_watch_start();", "royale_events_start();"),
+     "the pool watch or the match log is not started"),
+    (ROYALE, "royale_update", ("glassed_screen_tick();",
+                               "pool_watch_tick(royale.rules.match_time, royale.rules.play_start);"),
+     "the pools are not counted after the tick's work"),
+    (ROYALE, "royale_log_results", ("pool_watch_end();",), "the pools' last lines are not written"),
     (AI, "glassed_ai_fight_start", ("glassed_ai_marines_drop_start(royale_phase() == ROYALE_PHASE_INSERTION, "
                                     "royale_phase_time(),", "glassed_ai.fight = TRUE;", "glassed_ai_fight_tell();"),
      "the fight does not start by the drop's clock"),
@@ -80,6 +87,11 @@ def test_every_line_is_in_its_place():
 
 # a fault, the file it is in, and the words of the one problem it must be seen as
 NEGATIVE_CONTROLS = {
+    "pools-unstarted": (ROYALE, "\tpool_watch_start();\n", "", "is not started"),
+    "events-unstarted": (ROYALE, "\troyale_events_start();\n}", "}", "is not started"),
+    "pools-uncounted": (ROYALE, "\tpool_watch_tick(royale.rules.match_time, royale.rules.play_start);\n", "",
+                        "after the tick's work"),
+    "pools-unended": (ROYALE, "\tpool_watch_end();\n", "", "last lines"),
     "start-by-players": (AI, "if (!glassed_ai_marines_drop_start(", "if (!glassed_ai_marines_near(", "drop's clock"),
     "people-not-weighed": (AI, "glassed_ai_marines_near(TRUE, person, any_people,",
                            "glassed_ai_marines_near(TRUE, person, FALSE,", "asked of the people"),
