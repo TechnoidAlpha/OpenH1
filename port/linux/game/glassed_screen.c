@@ -78,8 +78,6 @@ plain values: tools/harness/tests/test_glassed_screen.py. */
 #include <string.h>
 
 void platform_log(char const *format, ...);
-/* royale.c's: a call held at a beacon, by its index */
-boolean royale_beacon_call_get(short index, long *slot, short *beacon, long *start);
 
 /* (every pod of the loot's plan and every beacon of the island's has its
 place in the model) */

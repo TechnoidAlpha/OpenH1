@@ -139,7 +139,7 @@ real glassed_ai_marines_damage(short attacker_team, short victim_team, short ene
 /* whether a player is near the fight: on the ground, within the radius, and a
 person (in a match with no people at all, a bot counts too) */
 boolean glassed_ai_marines_near(boolean on_ground, boolean person, boolean any_people, real distance, real radius);
-/* whether the fight starts now: linger of start_ticks into the drop, at once
+/* whether the fight starts now: start_ticks into the drop, at once
 once the drop is over */
 boolean glassed_ai_marines_drop_start(boolean inserting, long phase_ticks, long start_ticks);
 /* whether the fight is held: nobody yet near (near_time NONE), or nobody for

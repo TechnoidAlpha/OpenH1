@@ -1152,6 +1152,19 @@ int main(int argc, char **argv)
 				row++;
 			}
 		}
+		/* (alone, with a beacon called: it shows on the map, and the key says
+		what it is) */
+		fake_alone = TRUE;
+		fake_gulag = TRUE;
+		fake_covenant_off = FALSE;
+		fake_fire(0.0f, 100 * TICKS);
+		fake_input.beacon_count = 1;
+		fake_input.beacon_x[0] = 60.0f;
+		fake_input.beacon_called[0] = TRUE;
+		fake_model_make();
+		fake_draw(853.0f, 480.0f);
+		CHECK(fake_times_said("PELICAN BEACON") == 1, "a called beacon in the key %ld times, alone",
+			fake_times_said("PELICAN BEACON"));
 		return 0;
 	}
 	CASE("gulag-off")

@@ -3230,8 +3230,9 @@ void glassed_ai_new_map(
 		return;
 	glassed_ai.marines = TRUE;
 	platform_log("glassed ai: the Marines on (the gametype's MARINES): %s the island file's Marines and the squad they"
-		" fight at the drop; no enemies of that squad until a player on the ground comes near, nor of a player until"
-		" that player hurts one", network_game_distributed_client() ? "the host places" : "this machine places");
+		" fight at the drop; enemies of that squad from two seconds into it, the fight held until a person is near, and"
+		" of a player only once that player hurts one",
+		network_game_distributed_client() ? "the host places" : "this machine places");
 	platform_log("glassed ai: the Marines' fight starts at the drop and is held until a person is near (bots count only"
 		" in a match with no people)");
 }

@@ -1141,8 +1141,16 @@ static boolean glassed_map_key_has(
 	switch (kind)
 	{
 	case GLASSED_SCREEN_MARKER_SQUAD:
-	case GLASSED_SCREEN_MARKER_BEACON:
 		return model->have_squadmate;
+	case GLASSED_SCREEN_MARKER_BEACON:
+	{
+		/* (one with no squad-mate still has a called beacon on the map) */
+		short index = 0;
+
+		while (index < model->count && model->markers[index].kind != GLASSED_SCREEN_MARKER_BEACON)
+			index++;
+		return model->have_squadmate || index < model->count;
+	}
 	case GLASSED_SCREEN_MARKER_GULAG:
 		return model->have_gulag;
 	case GLASSED_SCREEN_MARKER_HUNTERS:

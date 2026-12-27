@@ -2329,9 +2329,6 @@ boolean royale_winners_label(
 	return TRUE;
 }
 
-/* (royale_beam.c's) the fire on a player is told of their hits */
-void royale_beam_player_hurt(long attacker, long victim);
-
 /* the game calls this on the host alone, for every hit with a player on both
 sides, the killing one too */
 static void royale_player_damaged_player(

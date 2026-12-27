@@ -89,6 +89,8 @@ NEGATIVE_CONTROLS = {
                       "the HUD says 1 times that a gulag off"),
     # (the key) a squad-mate and the beacons for one who has none, and the Hunters with no Covenant
     "key-alone": (("return model->have_squadmate;", "return TRUE;"), "key-parts", "SQUAD-MATE in the key 1 times"),
+    "called-beacon-unkeyed": (("return model->have_squadmate || index < model->count;", "return model->have_squadmate;"),
+                              "key-parts", "a called beacon in the key"),
     "key-covenant": (("return model->have_hunters;", "return TRUE;"), "key-parts", "HUNTERS in the key 1 times"),
     # (the beam's arrow) pointing back, or left in the middle
     "beam-back": (("*turn = glassed_map_turn(dx, dy);", "*turn = glassed_map_turn(-dx, -dy);"), "beam", "the arrow points"),

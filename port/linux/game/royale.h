@@ -311,8 +311,9 @@ struct royale_glassed_covenant
 own encounters, by name, which the host places whole at its own starting
 spots at the drop when the gametype's MARINES is on (glassed_ai.c), and the
 Covenant's squad (one of the file's) it fights, which every such match then
-draws. The fight waits until a player on the ground comes within
-start_radius of the two groups' middle, and a hit by either side's AI on the
+draws. The fight starts two seconds into the drop and is held until a player
+on the ground (a person; a bot too in a match with no people) is within
+start_radius of the two groups' middle; a hit by either side's AI on the
 other's does ai_damage of its damage */
 struct royale_glassed_marines
 {
@@ -474,6 +475,9 @@ boolean royale_beacon_returning(long player_index);
 /* (Glassed's) the player is out, and their living squadmate may still call
 them back: the squad's call not spent, a beacon still lit */
 boolean royale_beacon_may_return(long player_index);
+/* (glassed_screen.c's) the call held at an index of the calls: its caller's
+slot, beacon and the match tick it began; FALSE (nothing set) for none */
+boolean royale_beacon_call_get(short index, long *slot, short *beacon, long *start);
 /* reads port/assets/royale/<map_name>.toml into config: FALSE (config at its
 defaults) if there is none or it does not parse */
 boolean royale_map_config_load(char const *map_name, struct royale_map_config *config);
@@ -657,6 +661,9 @@ short royale_beam_surges_started(void);
 /* (bots, Glassed's) the match tick of a player's last death by fire, NONE if
 none (the host's: its damage is dealt there) */
 long royale_beam_fire_death_tick(long player_index);
+/* (royale.c's, the host's, for every hit with a player on both sides) the fire
+on a player is told of their hits */
+void royale_beam_player_hurt(long attacker, long victim);
 
 /* (bots) insertion lane: an IN_PELICAN player's Pelican, FALSE if none */
 boolean royale_insertion_pelican_position(long player_index, real_point3d *position, real_vector3d *velocity);

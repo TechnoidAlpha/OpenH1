@@ -24,7 +24,8 @@ ORDERS = [
                                     "royale_phase_time(),", "glassed_ai.fight = TRUE;", "glassed_ai_fight_tell();"),
      "the fight does not start by the drop's clock"),
     (AI, "glassed_ai_fight_near", ("any_people |= !player->quit_out_of_game && !bots_player_is_bot(",
-                                   "person = !bots_player_is_bot(", "glassed_ai.near_time = royale_match_time();"),
+                                   "person = !bots_player_is_bot(", "glassed_ai_marines_near(TRUE, person, any_people,",
+                                   "glassed_ai.near_time = royale_match_time();"),
      "who is near the fight is not asked of the people"),
     (AI, "glassed_ai_covenant_tick", ("glassed_ai_fight_start(second);", "glassed_ai_fight_near(second);",
                                       "glassed_ai_fight_end(second);", "glassed_ai_marines_retell(",
@@ -80,6 +81,8 @@ def test_every_line_is_in_its_place():
 # a fault, the file it is in, and the words of the one problem it must be seen as
 NEGATIVE_CONTROLS = {
     "start-by-players": (AI, "if (!glassed_ai_marines_drop_start(", "if (!glassed_ai_marines_near(", "drop's clock"),
+    "people-not-weighed": (AI, "glassed_ai_marines_near(TRUE, person, any_people,",
+                           "glassed_ai_marines_near(TRUE, person, FALSE,", "asked of the people"),
     "bots-as-people": (AI, "person = !bots_player_is_bot(iterator.datum_index);", "person = TRUE;", "asked of the people"),
     "near-never-asked": (AI, "\t\t\tif (glassed_ai.fight)\n\t\t\t\tglassed_ai_fight_near(second);\n", "",
                          "nothing looks who is near"),
