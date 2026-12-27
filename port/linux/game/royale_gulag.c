@@ -129,6 +129,35 @@ static short royale_gulag_queue_opponent_place(
 	return NONE;
 }
 
+void royale_gulag_queue_plan(
+	struct royale_gulag_queue const *queue,
+	short *fights_before)
+{
+	short place;
+	short other;
+	short fights = 0;
+
+	for (place = 0; place < ROYALE_MAXIMUM_PLAYERS; place++)
+		fights_before[place] = NONE;
+	for (place = 0; place < queue->waiting_count; place++)
+	{
+		byte squad;
+
+		if (fights_before[place] != NONE)
+			continue;
+		squad = queue->squad[DATUM_INDEX_TO_ABSOLUTE_INDEX(queue->waiting[place])];
+		for (other = place + 1; other < queue->waiting_count; other++)
+		{
+			if (fights_before[other] == NONE &&
+				(squad == 0xFF || queue->squad[DATUM_INDEX_TO_ABSOLUTE_INDEX(queue->waiting[other])] != squad))
+			{
+				fights_before[place] = fights_before[other] = fights++;
+				break;
+			}
+		}
+	}
+}
+
 void royale_gulag_queue_step(
 	struct royale_gulag_queue *queue,
 	long alone_limit_ticks,

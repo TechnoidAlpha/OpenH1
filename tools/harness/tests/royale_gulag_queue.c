@@ -55,6 +55,30 @@ static void enter(long player)
 	CHECK(royale_gulag_queue_enter(&queue, player, TRUE), "player %ld kept out of an open gulag", player & 0xFFFF);
 }
 
+/* a line of players with these squads ('-' none) has these fights before
+each place ('-' nobody to fight) */
+static void plan(char const *squads, char const *fights)
+{
+	short fights_before[ROYALE_MAXIMUM_PLAYERS];
+	short place;
+
+	royale_gulag_queue_reset(&queue);
+	for (place = 0; squads[place]; place++)
+	{
+		if (squads[place] != '-')
+			queue.squad[place] = (byte)(squads[place] - 'A');
+		enter(P(place));
+	}
+	royale_gulag_queue_plan(&queue, fights_before);
+	for (place = 0; squads[place]; place++)
+	{
+		short expected = fights[place] == '-' ? NONE : (short)(fights[place] - '0');
+
+		CHECK(fights_before[place] == expected, "line %s: place %d has %d fights before it, not %d", squads, place,
+			fights_before[place], expected);
+	}
+}
+
 int main(int argc, char **argv)
 {
 	const char *case_name = argc > 1 ? argv[1] : "";
@@ -314,6 +338,22 @@ int main(int argc, char **argv)
 					"a gulag open with no arena in phase %d", phase);
 			}
 		}
+		return 0;
+	}
+	/* (Glassed) the whole line paired: who fights in which fight, and who has
+	nobody */
+	CASE("plan")
+	{
+		plan("", "");
+		plan("-", "-");
+		plan("--", "00");
+		plan("-----", "0011-");
+		plan("AA", "--");
+		plan("AAB", "0-0");
+		plan("AABB", "0101");
+		plan("ABBA", "0011");
+		plan("AABCC", "0101-");
+		plan("BAAB", "0011");
 		return 0;
 	}
 	fprintf(stderr, "no case %s\n", case_name);

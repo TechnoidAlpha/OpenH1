@@ -58,6 +58,11 @@ boolean royale_gulag_queue_enter(struct royale_gulag_queue *queue, long player_i
 /* once a tick: at most one event (a fight starts, a default win, time up) */
 void royale_gulag_queue_step(struct royale_gulag_queue *queue, long alone_limit_ticks, long fight_limit_ticks,
 	struct royale_gulag_event *event);
+/* the whole line paired, as the fights will come: the first in line with the
+first one behind who is not their squadmate, and so on. For each place in the
+line, the fights before theirs (0: the next to start), NONE for one with
+nobody to fight; fights_before holds ROYALE_MAXIMUM_PLAYERS */
+void royale_gulag_queue_plan(struct royale_gulag_queue const *queue, short *fights_before);
 /* a fighter died: the fight is over and their opponent (returned) won;
 NONE if they weren't fighting */
 long royale_gulag_queue_fighter_died(struct royale_gulag_queue *queue, long player_index);

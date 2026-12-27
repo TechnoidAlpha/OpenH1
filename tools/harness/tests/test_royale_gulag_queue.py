@@ -11,10 +11,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from harness import CHECK_FAILED, build, constant, enum_with, function, mutated, read, run, structure  # noqa: E402
 
 CASES = ["arrival-order", "once-per-match", "win-by-default", "time-up", "leave", "every-player", "network",
-         "squadmates", "squadmates-alone", "open-rule", "played"]
+         "squadmates", "squadmates-alone", "open-rule", "played", "plan"]
 
 FUNCTIONS = ["royale_gulag_queue_reset", "royale_gulag_queue_enter", "royale_gulag_queue_pop",
-             "royale_gulag_queue_take", "royale_gulag_queue_opponent_place", "royale_gulag_queue_step", "royale_gulag_queue_side", "royale_gulag_queue_opponent",
+             "royale_gulag_queue_take", "royale_gulag_queue_opponent_place", "royale_gulag_queue_plan",
+             "royale_gulag_queue_step", "royale_gulag_queue_side", "royale_gulag_queue_opponent",
              "royale_gulag_queue_place", "royale_gulag_queue_fighter_died", "royale_gulag_queue_leave",
              "royale_gulag_queue_slot_byte", "royale_gulag_queue_write", "royale_gulag_queue_read",
              "royale_gulag_open_rule", "royale_gulag_has_arena", "royale_gulag_played"]
@@ -43,6 +44,13 @@ NEGATIVE_CONTROLS = {
     # (Glassed) a player with only their squadmate in line never alone: they wait for ever
     "squadmates-never-alone": (("else if (queue->waiting_count >= 1)", "else if (queue->waiting_count == 1)"),
                                "squadmates-alone"),
+    # (Glassed) the plan's pairs made whatever the squads
+    "plan-squads-ignored": (("queue->squad[DATUM_INDEX_TO_ABSOLUTE_INDEX(queue->waiting[other])] != squad))",
+                             "queue->squad[DATUM_INDEX_TO_ABSOLUTE_INDEX(queue->waiting[other])] != squad || squad < 0xFF))"),
+                            "plan"),
+    # (Glassed) the next fight taken to be the first two places', whoever they are
+    "plan-by-place": (("fights_before[place] = fights_before[other] = fights++;",
+                       "fights_before[place] = place / 2, fights_before[other] = other / 2, fights++;"), "plan"),
     # (Glassed) the gulag shut for the endgame as Royale's is
     "glassed-endgame-shut": (("phase == ROYALE_PHASE_PLAY || phase == ROYALE_PHASE_ENDGAME);",
                               "phase == ROYALE_PHASE_PLAY);"), "open-rule"),
