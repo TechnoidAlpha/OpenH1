@@ -615,8 +615,11 @@ static boolean duel_initialize_for_new_map(
 		duel.hud_log = value && strcmp(value, "false") != 0 && strcmp(value, "0") != 0;
 	}
 	/* (no lives: a player waiting in line is never out of them, so the game
-	ends at Slayer's score to win alone, which Duel keeps as the variant's) */
+	ends at Slayer's score to win alone, which Duel keeps as the variant's.
+	No odd man out: the engine would call a player with no unit, as one in
+	line is, the odd man out, and count them out of the game) */
 	variant->universal_variant.lives = 0;
+	variant->universal_variant.odd_man_out = FALSE;
 	platform_log("duel: match starts, score to win %ld, fight %ld s", variant->universal_variant.score_to_win,
 		duel.timing.fight_ticks / TICKS_PER_SECOND);
 	return duel.slayer.initialize_for_new_map ? duel.slayer.initialize_for_new_map() : TRUE;
