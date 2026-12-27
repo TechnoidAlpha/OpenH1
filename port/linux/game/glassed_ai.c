@@ -201,16 +201,6 @@ void network_damage_deal_as_report(struct damage_data *damage, long object_index
 #define GLASSED_AI_MAXIMUM_TRACKED 64
 /* the match second every machine counts its Covenant's units at */
 #define GLASSED_AI_COUNT_SECOND 60
-/* the followed units' groups: a Covenant squad, the squad the Marines fight,
-the Marines */
-enum
-{
-	_glassed_ai_group_squad = 0,
-	_glassed_ai_group_fought,
-	_glassed_ai_group_marines,
-	_glassed_ai_group_boss,
-	NUMBER_OF_GLASSED_AI_GROUPS
-};
 /* the boss's units the host follows and sends (b30's Hunters: two) */
 #define GLASSED_AI_BOSS_UNITS 2
 /* the boss's part of the host's state: its fall, the killer's slot + 1,
@@ -451,6 +441,19 @@ static boolean glassed_ai_is_marine(
 			return glassed_ai.tracked_group[tracked] == _glassed_ai_group_marines;
 	}
 	return FALSE;
+}
+
+short glassed_ai_unit_group(
+	long object_index)
+{
+	short tracked;
+
+	for (tracked = 0; tracked < glassed_ai.tracked_count; tracked++)
+	{
+		if (glassed_ai.tracked_unit[tracked] == object_index)
+			return glassed_ai.tracked_group[tracked];
+	}
+	return NONE;
 }
 
 /* a player's unit, if it lives */

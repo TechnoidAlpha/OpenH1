@@ -23,6 +23,14 @@ of the fire in one hit: nothing unless the fire burns players now (PLAY and
 ENDGAME) and the unit lives, behind the front. TRUE when this ended it */
 boolean royale_beam_burn_unit(long unit_index, real seconds);
 
+/* the sweep's stage now (from 0, its last once done), NONE before PLAY */
+short royale_beam_stage_now(void);
+/* (a ring's) the tick of the sweep, counted from PLAY's start, its last
+surge starts at; NONE with no surges or no beam */
+long royale_beam_last_surge_start(void);
+/* the damage effect's tag the fire hits with, NONE with no beam */
+long royale_beam_damage_definition(void);
+
 /* the HUD's (royale_hud.c): the beam's stage as every machine has it (from
 the synced match clock); FALSE while no beam sweeps */
 struct royale_beam_hud_state

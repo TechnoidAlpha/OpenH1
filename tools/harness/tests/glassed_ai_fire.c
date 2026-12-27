@@ -315,6 +315,25 @@ int main(int argc, char **argv)
 	const char *case_name = argc > 1 ? argv[1] : "";
 	long index;
 
+	CASE("unit-group")
+	{
+		long squad, fought, marine, boss;
+
+		set_up(0.03f);
+		squad = follow(-10.0f, 100.0f, 0.0f, _glassed_ai_group_squad);
+		fought = follow(-10.0f, 100.0f, 0.0f, _glassed_ai_group_fought);
+		marine = follow(-10.0f, 100.0f, 0.0f, _glassed_ai_group_marines);
+		boss = follow(-10.0f, 100.0f, 0.0f, _glassed_ai_group_boss);
+		CHECK(glassed_ai_unit_group(squad) == _glassed_ai_group_squad &&
+			glassed_ai_unit_group(fought) == _glassed_ai_group_fought &&
+			glassed_ai_unit_group(marine) == _glassed_ai_group_marines &&
+			glassed_ai_unit_group(boss) == _glassed_ai_group_boss, "a followed unit's group read otherwise");
+		units[marine].object.damage_flags |= FLAG(_object_dead_bit);
+		CHECK(glassed_ai_unit_group(marine) == _glassed_ai_group_marines, "a dead unit's group lost");
+		CHECK(glassed_ai_unit_group(boss + 1) == NONE && glassed_ai_unit_group(NONE) == NONE,
+			"a group for an object not followed");
+		return 0;
+	}
 	CASE("burns")
 	{
 		long hunter_ticks = (long)(TICKS_PER_SECOND / (0.03f * GLASSED_AI_BOSS_FIRE_SHARE));

@@ -1027,32 +1027,71 @@ boolean royale_beam_ring_point(
 	return TRUE;
 }
 
-/* (a ring's) the ticks since its closing surge started, NONE before it (or
-with none) */
-static long royale_beam_gulag_closed_ticks(
-	void)
+/* (a ring's) the tick of the sweep its surge of that number (1 the first)
+starts at, NONE with no such surge */
+static long royale_beam_surge_start(
+	short number)
 {
 	short index;
-	short number = 0;
+	short found = 0;
 
-	if (!royale_beam_sweeping() || royale_beam.geometry.shape != ROYALE_BEAM_RING || royale_beam.gulag_surge <= 0)
+	if (royale_beam.geometry.shape != ROYALE_BEAM_RING || number <= 0)
 		return NONE;
 	for (index = 0; index < royale_beam.stage_count; index++)
 	{
-		if ((royale_beam.surges & FLAG(index)) && ++number == royale_beam.gulag_surge)
+		if ((royale_beam.surges & FLAG(index)) && ++found == number)
 		{
-			long start = royale_beam_stage_move_start(royale_beam.stages, royale_beam.stage_count,
+			return royale_beam_stage_move_start(royale_beam.stages, royale_beam.stage_count,
 				royale_beam.ticks_per_second, index);
-
-			return royale_beam.ticks >= start ? royale_beam.ticks - start : NONE;
 		}
 	}
 	return NONE;
 }
 
+/* (a ring's) the ticks since its closing surge started, NONE before it (or
+with none) */
+static long royale_beam_gulag_closed_ticks(
+	void)
+{
+	long start;
+
+	if (!royale_beam_sweeping())
+		return NONE;
+	start = royale_beam_surge_start(royale_beam.gulag_surge);
+	return start != NONE && royale_beam.ticks >= start ? royale_beam.ticks - start : NONE;
+}
+
 boolean royale_beam_gulag_closed(void)
 {
 	return royale_beam_gulag_closed_ticks() != NONE;
+}
+
+short royale_beam_surges_started(void)
+{
+	short number = 0;
+	long start;
+
+	if (!royale_beam_sweeping())
+		return 0;
+	while ((start = royale_beam_surge_start((short)(number + 1))) != NONE && royale_beam.ticks >= start)
+		number++;
+	return number;
+}
+
+short royale_beam_stage_now(void)
+{
+	/* (the sweep done: still its last stage) */
+	return royale_beam_sweeping() ? (short)MIN(royale_beam.status.stage, royale_beam.stage_count - 1) : NONE;
+}
+
+long royale_beam_last_surge_start(void)
+{
+	return royale_beam.running ? royale_beam_surge_start(royale_beam.surge_count) : NONE;
+}
+
+long royale_beam_damage_definition(void)
+{
+	return royale_beam.running ? royale_beam.damage : NONE;
 }
 
 /* ---- the front's geometry */

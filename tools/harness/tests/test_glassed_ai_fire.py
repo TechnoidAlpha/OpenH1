@@ -15,10 +15,18 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from harness import CHECK_FAILED, build, enum_with, function, mutated, read, run, structure  # noqa: E402
 
-CASES = ["burns", "once-a-second", "spread", "players-safe", "host-only", "flag", "last-hunter"]
+CASES = ["burns", "once-a-second", "spread", "players-safe", "host-only", "flag", "last-hunter",
+         "unit-group"]
 
 # the code taken apart, and the case that must catch each fault
 NEGATIVE_CONTROLS = {
+    # a followed unit's group read as the first one's
+    "group-of-the-first": (("return glassed_ai.tracked_group[tracked];\n", "return glassed_ai.tracked_group[0];\n"),
+                           "unit-group"),
+    # an object not followed taken for a squad's
+    "unfollowed-is-a-squad": (("return glassed_ai.tracked_group[tracked];\n\t}\n\treturn NONE;",
+                               "return glassed_ai.tracked_group[tracked];\n\t}\n\treturn _glassed_ai_group_squad;"),
+                              "unit-group"),
     # every unit burnt on one tick: a surge over them all ends them all at once
     "all-at-once": (("(time + tracked) % TICKS_PER_SECOND", "time % TICKS_PER_SECOND"), "spread"),
     # a second's share each tick
@@ -79,7 +87,7 @@ def generated(fault=None):
         define(ai, "GLASSED_AI_BOSS_UNITS"),
         define(ai, "GLASSED_AI_BOSS_STATE_BYTES"),
         define(ai, "GLASSED_AI_BOSS_PRIZE_SEED"),
-        enum_with(ai, "_glassed_ai_group_squad"),
+        enum_with(read("port/linux/game/glassed_ai.h"), "_glassed_ai_group_squad"),
         re.search(r"^static struct\n\{\n.*?\n\} glassed_ai;\n", ai, re.M | re.S).group(0),
     ]) + "\n"
     code = "\n".join([function(rules, name) for name in [
@@ -90,7 +98,8 @@ def generated(fault=None):
                          "glassed_ai_absolute", "glassed_ai_tracked_unit", "glassed_ai_boss_index", "glassed_ai_fire",
                          "glassed_ai_boss_dead", "glassed_ai_boss_last", "glassed_ai_boss_feed", "glassed_ai_boss_death",
                          "glassed_ai_deaths", "glassed_ai_boss_tick", "glassed_ai_boss_take", "glassed_ai_write_four",
-                         "glassed_ai_read_four", "glassed_ai_write_network_state", "glassed_ai_read_network_state"]])
+                         "glassed_ai_read_four", "glassed_ai_write_network_state", "glassed_ai_read_network_state",
+                         "glassed_ai_unit_group"]])
     if fault:
         code = mutated(code, *fault)
     return (("under_test_header.inc", header), ("under_test.inc", code))

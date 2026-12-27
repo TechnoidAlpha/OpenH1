@@ -50,6 +50,19 @@ short glassed_ai_covenant_units(long const **units);
 it lives now (every machine's: a client's from the host's state), by the
 unit's own index (0 the first Hunter), at most maximum; how many */
 short glassed_ai_boss_places(real_point3d *places, boolean *living, short maximum);
+/* the followed units' groups: a Covenant squad, the squad the Marines fight,
+the Marines, the boss */
+enum
+{
+	_glassed_ai_group_squad = 0,
+	_glassed_ai_group_fought,
+	_glassed_ai_group_marines,
+	_glassed_ai_group_boss,
+	NUMBER_OF_GLASSED_AI_GROUPS
+};
+/* the group of one of the followed units (dead ones too), NONE for any other
+object */
+short glassed_ai_unit_group(long object_index);
 /* bots.c's: the Marines have turned on the player (a Glassed game's Marines
 on, and the player has hurt one) */
 boolean glassed_ai_marines_turned_on(long player_index);

@@ -613,6 +613,9 @@ boolean royale_beam_ring_point(real_point2d *point);
 /* (gulag) a ring's surge that closes the gulag (Glassed's
 gulag_closes_at_surge) has started: FALSE for a line, or before it */
 boolean royale_beam_gulag_closed(void);
+/* (a ring's) how many of its surges have started: 0 before PLAY, or for a
+line */
+short royale_beam_surges_started(void);
 /* (bots, Glassed's) the match tick of a player's last death by fire, NONE if
 none (the host's: its damage is dealt there) */
 long royale_beam_fire_death_tick(long player_index);

@@ -20,10 +20,24 @@ from harness import CHECK_FAILED, build, enum_with, function, mutated, read, run
 
 CASES = ["hold", "move", "end", "depth", "damage", "side", "line-questions", "ring-status", "ring-point",
          "ring-questions", "ring-arc", "gulag-no-fire", "land-reach", "land-sweep", "land-refuge", "hud-away", "margin-ahead",
-         "door-keep", "door-apart", "glow-bands"]
+         "door-keep", "door-apart", "glow-bands", "readers"]
 
 # the code taken apart, and the case that must catch each fault
 NEGATIVE_CONTROLS = {
+    # (the readers) a surge not counted on the tick it starts
+    "surge-counted-late": (("!= NONE && royale_beam.ticks >= start)", "!= NONE && royale_beam.ticks > start)"), "readers"),
+    # the stage count given as a stage once the sweep is done
+    "stage-past-the-last": (("(short)MIN(royale_beam.status.stage, royale_beam.stage_count - 1)",
+                             "royale_beam.status.stage"), "readers"),
+    # the first surge given as the last
+    "last-surge-the-first": (("royale_beam_surge_start(royale_beam.surge_count)", "royale_beam_surge_start(1)"),
+                             "readers"),
+    # the gulag closed a surge early
+    "gulag-closes-early": (("royale_beam_surge_start(royale_beam.gulag_surge)",
+                            "royale_beam_surge_start((short)(royale_beam.gulag_surge - 1))"), "readers"),
+    # a damage tag given with no beam
+    "damage-with-no-beam": (("return royale_beam.running ? royale_beam.damage : NONE;", "return royale_beam.damage;"),
+                            "readers"),
     # the hold skipped: the front moves from the first tick
     "no-hold": (("if (ticks < hold)", "if (FALSE)"), "hold"),
     # the move's progress from the wrong end
@@ -172,11 +186,16 @@ def generated(fault=None):
         function(source, "royale_beam_glow_band"),
     ])
     ahead = function(source, "royale_beam_margin_ahead")
+    readers = "\n".join(function(source, name) for name in [
+        "royale_beam_sweeping", "royale_beam_surge_start", "royale_beam_gulag_closed_ticks", "royale_beam_surges_started",
+        "royale_beam_stage_now", "royale_beam_last_surge_start", "royale_beam_damage_definition"])
     if fault and fault[0] in ahead:
         ahead = mutated(ahead, *fault)
+    elif fault and fault[0] in readers:
+        readers = mutated(readers, *fault)
     elif fault:
         code = mutated(code, *fault)
-    return (("under_test.inc", code), ("under_test_ahead.inc", ahead))
+    return (("under_test.inc", code), ("under_test_ahead.inc", ahead), ("under_test_readers.inc", readers))
 
 
 @pytest.mark.parametrize("case", CASES)

@@ -97,6 +97,11 @@ static struct
 	long surges;
 	real ticks_per_second;
 	struct royale_beam_status status;
+	short surge_count;
+	short gulag_surge;
+	long play_start;
+	long ticks;
+	long damage;
 } royale_beam;
 static long play_start_time = NONE;
 static long match_time;
@@ -120,6 +125,16 @@ static real royale_beam_margin(real_point3d const *point, boolean target)
 }
 
 #include "under_test_ahead.inc"
+#include "under_test_readers.inc"
+
+/* the ring's sweep at a tick of PLAY, as royale_beam_tick keeps it */
+static void sweep_at(long tick)
+{
+	royale_beam.play_start = 1;
+	royale_beam.ticks = tick;
+	royale_beam_ring_status_at(royale_beam.stages, royale_beam.stage_count, royale_beam.surges,
+		royale_beam.ticks_per_second, tick, &royale_beam.status);
+}
 
 static short land_grid(struct bots_royale_land const *land, real step, real_point2d *points, short most)
 {
@@ -188,6 +203,51 @@ int main(int argc, char **argv)
 	const char *case_name = argc > 1 ? argv[1] : "";
 	struct royale_beam_status status;
 
+	CASE("readers")
+	{
+		/* the surges at 2:30, 4:00, 5:30 and 6:45, the third closing the gulag */
+		static long const tick[] = { 0, 4499, 4500, 9899, 9900, 12149, 12150, 20000 };
+		static short const started[] = { 0, 0, 1, 2, 3, 3, 4, 4 };
+		static short const stage[] = { 0, 0, 1, 4, 5, 6, 7, 7 };
+		short index;
+
+		memset(&royale_beam, 0, sizeof(royale_beam));
+		CHECK(royale_beam_stage_now() == NONE && royale_beam_last_surge_start() == NONE &&
+			royale_beam_damage_definition() == NONE && royale_beam_surges_started() == 0, "a beam read with none");
+		royale_beam.running = TRUE;
+		royale_beam.geometry.shape = ROYALE_BEAM_RING;
+		royale_beam.stage_count = 8;
+		memcpy(royale_beam.stages, ring_stages, sizeof(ring_stages));
+		royale_beam.surges = RING_SURGES;
+		royale_beam.surge_count = 4;
+		royale_beam.gulag_surge = 3;
+		royale_beam.ticks_per_second = 30.0f;
+		royale_beam.damage = 7;
+		royale_beam.play_start = NONE;
+		CHECK(royale_beam_stage_now() == NONE, "a stage before PLAY");
+		CHECK(royale_beam_surges_started() == 0, "a surge before PLAY");
+		CHECK(royale_beam_damage_definition() == 7, "the damage's tag %ld", royale_beam_damage_definition());
+		CHECK(royale_beam_last_surge_start() == 12150, "the last surge at %ld, not 12150",
+			royale_beam_last_surge_start());
+		for (index = 0; index < (short)NUMBEROF(tick); index++)
+		{
+			sweep_at(tick[index]);
+			CHECK(royale_beam_surges_started() == started[index], "%d surges started at tick %ld, not %d",
+				royale_beam_surges_started(), tick[index], started[index]);
+			CHECK(royale_beam_stage_now() == stage[index], "stage %d at tick %ld, not %d", royale_beam_stage_now(),
+				tick[index], stage[index]);
+			CHECK(royale_beam_gulag_closed_ticks() == (tick[index] >= 9900 ? tick[index] - 9900 : NONE),
+				"the gulag closed %ld ticks at tick %ld", royale_beam_gulag_closed_ticks(), tick[index]);
+		}
+		sweep_at(30000);
+		CHECK(royale_beam_stage_now() == 7, "stage %d once the sweep is done", royale_beam_stage_now());
+		royale_beam.geometry.shape = ROYALE_BEAM_LINE;
+		royale_beam.surges = 0;
+		royale_beam.surge_count = 0;
+		CHECK(royale_beam_surges_started() == 0 && royale_beam_last_surge_start() == NONE &&
+			royale_beam_gulag_closed_ticks() == NONE, "a line's surges read");
+		return 0;
+	}
 	CASE("hold")
 	{
 		royale_beam_status_at(stages, 2, 30.0f, 0, &status);
