@@ -3,7 +3,10 @@ game_allegiance.c, game_engine.c), where a merge can lose it with nothing to say
 (test_glassed_ai_rules.py) would still pass. Each is there once, in its function, in its place: what a dead guard holds
 rationed before it drops it; the two sides' share of a hit after the game's own scaling and before it is dealt; who is an
 enemy asked before the game's table; a player's team never the Covenant's. And the Marines turn on the player who hit one
-of them, no other, and for no other group's sake."""
+of them, no other, and for no other group's sake.
+
+And one that is not Glassed's own, but a ping of Glassed's reaches it: a squad-mate's feed draws its weapon in a slot
+past the local players, and the director must never be asked of that slot (it halts the game)."""
 
 import re
 import sys
@@ -19,12 +22,16 @@ DAMAGE = "source/objects/damage.c"
 ALLEGIANCE = "source/game/game_allegiance.c"
 ENGINE = "source/game/game_engine.c"
 AI = "port/linux/game/glassed_ai.c"
-FILES = (UNITS, DAMAGE, ALLEGIANCE, ENGINE, AI)
+WEAPONS = "source/interface/first_person_weapons.c"
+FILES = (UNITS, DAMAGE, ALLEGIANCE, ENGINE, AI, WEAPONS)
 
 DROPS = "\tglassed_ai_unit_drops(unit_index);\n"
 SHARE = "\tglassed_ai_damage(damage->owner_team_index, object_index, &total_damage);\n"
 ENEMY = "short glassed = glassed_ai_team_is_enemy(our_team_index, other_team_index);"
 TEAM = "long team_index = glassed_ai_free_for_all_team(DATUM_INDEX_TO_ABSOLUTE_INDEX(player_index));"
+FEED = "!FIRST_PERSON_WEAPON_FEED_SLOT(local_player_index) &&\n\t\t\t\t"
+PORT = "first_person_weapon_port_first_person(local_player_index) &&\n\t\t\t\t"
+EYES = "dead_spectate_eyes_unit(local_player_index)==NONE;"
 
 # what must be there, in order: the file, the function, the lines (each once), and what is wrong without them
 ORDERS = [
@@ -44,6 +51,8 @@ ORDERS = [
      "the Marines do not turn on the player who hit one of them, or turn for another group"),
     (AI, "glassed_ai_covenant_tick", ("if (glassed_ai.marines_placed)", "\t\t\tglassed_ai_provoke_scan();\n"),
      "nothing looks for a player who hits a Marine"),
+    (WEAPONS, "first_person_weapon_update", ("boolean in_first_person= " + FEED + PORT + EYES,),
+     "a feed's slot is asked of the director"),
 ]
 
 
@@ -88,6 +97,8 @@ NEGATIVE_CONTROLS = {
     "scan-any-group": (AI, "if (glassed_ai.tracked_group[tracked] != _glassed_ai_group_marines || glassed_ai.tracked_body_read[tracked] ||",
                        "if (glassed_ai.tracked_body_read[tracked] ||", "the player who hit"),
     "scan-never": (AI, "\t\t\tglassed_ai_provoke_scan();\n", "", "nothing looks"),
+    "feed-unguarded": (WEAPONS, FEED + PORT, PORT, "feed's slot"),
+    "feed-guard-late": (WEAPONS, FEED + PORT, PORT + FEED, "feed's slot"),
 }
 
 
